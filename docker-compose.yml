@@ -65,7 +65,7 @@ services:
         condition: service_healthy
 
   redis:
-    image: redis:8.10-alpine@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3
+    image: redis:8.12-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
     ports:
       - "6379:6379"
     healthcheck:
@@ -75,7 +75,7 @@ services:
       retries: 5
 
   rustfs:
-    image: rustfs/rustfs:latest@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+    image: rustfs/rustfs:latest@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     environment:
       RUSTFS_ACCESS_KEY: rustfsadmin
       RUSTFS_SECRET_KEY: rustfsadmin
@@ -86,7 +86,7 @@ services:
       - rustfsdata:/data
 
   bucket-init:
-    image: amazon/aws-cli:latest@sha256:b0102d2269f87d8531d931c1a59e248101ace586886e6c077058d94c1c37b846
+    image: amazon/aws-cli:latest@sha256:c7a60ac0fef85519ad0c0a29aa7e7a50d6c80e52671139e0a75eb54e91f9e0dc
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
@@ -106,7 +106,7 @@ services:
     restart: "no"
 
   platform:
-    image: kingsleyh/cufflink-platform:latest@sha256:c84c2ba733754f758fca27319dd66285a9ea5427d655e7061f9c376ed2152ae9
+    image: kingsleyh/cufflink-platform:latest@sha256:240c9c08b55d9a056aeff736bc6964f27b8677e6351b4cb0ece4cdba868eb164
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -145,7 +145,7 @@ services:
         condition: service_started
 
   wasm-worker:
-    image: kingsleyh/cufflink-worker:latest@sha256:a5063ee3f135f75965f6890516fde39be5baa78e5d47beba37669ca2e9adbdb7
+    image: kingsleyh/cufflink-worker:latest@sha256:a7c3f74514f445722b2d9eaad89da6aea314e14df14b94d8cf25335209f40589
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -184,7 +184,7 @@ services:
     restart: "no"
 
   otel-collector:
-    image: &collector otel/opentelemetry-collector-contrib:0.165.0@sha256:e40d61f10c9a617cca1ffd1be4d7e2b3a4b0f0001798ff07e58cabe82e618cea
+    image: &collector otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
     volumes:
       - ./infra/monitoring/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
     ports:
@@ -235,7 +235,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:13.3.1@sha256:0615ec4fbd4072004b7d86b46ded63013a74b7d6eb1119273dd89e8fa25c13cf
+    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
     volumes:
       - ./infra/monitoring/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
       - ./infra/monitoring/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
@@ -252,7 +252,7 @@ services:
       - loki
 
   web-runner:
-    image: kingsleyh/cufflink-web-runner:latest@sha256:38dcc2e5cf3d2244532dce2c57c823ec8e16bbbee844dcece0f48f144300f409
+    image: kingsleyh/cufflink-web-runner:latest@sha256:649bb97cb32a34b3b8e9d0076447dacf63d63ff0b7f68c227fc144791778b25e
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -289,7 +289,7 @@ services:
         condition: service_started
 
   ext-runner:
-    image: kingsleyh/cufflink-ext-runner:latest@sha256:5cf7ad05c51bc1b8ced99d9bf4db3e7969cc5d901982a51f1c1a60fd76363b8e
+    image: kingsleyh/cufflink-ext-runner:latest@sha256:6b20d63e0a72fdd595ab6d67adf2bf334fff5df61450e43c5a67712b2934aecc
     profiles: ["ext-runner"]
     stop_grace_period: 50s
     platform: linux/amd64
