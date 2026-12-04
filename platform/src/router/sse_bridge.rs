@@ -9,6 +9,7 @@ use crate::wasm_runtime::{Class, CompiledModule, GuestOutput, InvocationKind};
 use crate::AppState;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
+use cufflink_telemetry::{scoped_span, Kind};
 use cufflink_types::host::request::GuestRequest;
 use cufflink_types::SseRouteDef;
 use futures_util::{FutureExt, StreamExt};
@@ -19,6 +20,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::Instrument;
 
 const MAX_BUFFERED: usize = 1000;
 const MAX_RETAINED_BYTES: usize = STEP;
@@ -537,33 +539,63 @@ impl Delivery {
             let event = SseEvent::data_only(String::from_utf8_lossy(&message.payload).into_owned());
             return (!send_all(tx, &[event], &uncharged()).await).then_some(Closed::Client);
         };
-        match reducer.reduce(&self.state, message).await {
-            Ok((reduction, hold)) => {
-                counted("reduced");
-                let Reduction {
-                    events,
-                    state,
-                    close,
-                } = reduction;
-                let state = state_fits(&state).then_some(state);
-                if !send_all(tx, &events, &Arc::new(hold)).await {
-                    return Some(Closed::Client);
-                }
-                let Some(state) = state else {
-                    tracing::warn!(
-                        handler = %reducer.handler,
-                        "Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"
-                    );
-                    return Some(Closed::Reducer);
-                };
-                self.state = state;
-                close.then_some(Closed::Reducer)
+        let span = reduction_span(&reducer.service.identity(), &reducer.handler, message);
+        reduced(reducer, &mut self.state, message, tx)
+            .instrument(span)
+            .await
+    }
+}
+
+fn reduction_span(
+    identity: &ServiceIdentity,
+    handler: &str,
+    message: &async_nats::Message,
+) -> tracing::Span {
+    crate::telemetry::continuing(
+        scoped_span!(
+            parent: None,
+            "sse_event",
+            identity.scope(None).running(Kind::SseReducer, handler),
+            otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
+            otel.kind = "consumer",
+            messaging.subject = %message.subject,
+        ),
+        message.headers.as_ref(),
+    )
+}
+
+async fn reduced(
+    reducer: &Reducer,
+    state: &mut Value,
+    message: &async_nats::Message,
+    tx: &Sender,
+) -> Option<Closed> {
+    match reducer.reduce(state, message).await {
+        Ok((reduction, hold)) => {
+            counted("reduced");
+            let Reduction {
+                events,
+                state: reduced,
+                close,
+            } = reduction;
+            let reduced = state_fits(&reduced).then_some(reduced);
+            if !send_all(tx, &events, &Arc::new(hold)).await {
+                return Some(Closed::Client);
             }
-            Err(error) => {
-                counted("reducer_error");
-                tracing::warn!(handler = %reducer.handler, %error, "Event-stream reducer failed; message dropped");
-                None
-            }
+            let Some(reduced) = reduced else {
+                tracing::warn!(
+                    handler = %reducer.handler,
+                    "Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"
+                );
+                return Some(Closed::Reducer);
+            };
+            *state = reduced;
+            close.then_some(Closed::Reducer)
+        }
+        Err(error) => {
+            counted("reducer_error");
+            tracing::warn!(handler = %reducer.handler, %error, "Event-stream reducer failed; message dropped");
+            None
         }
     }
 }
@@ -782,6 +814,15 @@ mod tests {
         assert_eq!(schedule.next(), (start + secs(3), Tick::Timeout));
         let quiet = Schedule::new(start, secs(300), None);
         assert_eq!(quiet.next(), (start + secs(300), Tick::Timeout));
+    }
+
+    #[test]
+    fn a_reduced_message_starts_its_own_trace_under_its_stream() {
+        let identity = crate::schedules::tests::identity("acme", "receipts");
+        let message = message("{}");
+        assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
+            reduction_span(&identity, "on_progress", &message)
+        }));
     }
 
     fn message(payload: &str) -> async_nats::Message {

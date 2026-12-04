@@ -336,7 +336,7 @@ async fn run(state: Arc<AppState>, inner: Arc<Inner>) {
         let ended = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            ended = pass(&state, &mut memory).instrument(tracing::info_span!("reconcile")) => ended,
+            ended = pass(&state, &mut memory) => ended,
         };
         metrics::counter!(
             "cufflink_consumer_reconcile_runs_total",
@@ -347,7 +347,10 @@ async fn run(state: Arc<AppState>, inner: Arc<Inner>) {
         failed_passes = match &ended {
             Ok(_) => 0,
             Err(e) => {
-                warn!(error = %format!("{e:#}"), "A consumer reconcile pass failed; retrying");
+                crate::telemetry::failing(
+                    &reconcile_span(None),
+                    || warn!(error = %format!("{e:#}"), "A consumer reconcile pass failed; retrying"),
+                );
                 failed_passes.saturating_add(1)
             }
         };
@@ -622,11 +625,12 @@ async fn pass(state: &Arc<AppState>, memory: &mut Memory) -> eyre::Result<Next> 
             failed.insert(service);
             continue;
         }
-        match act(state, &actions).await {
+        let span = reconcile_span(Some(&service));
+        match act(state, &actions).instrument(span.clone()).await {
             Ok(Next::Again) => next = Next::Again,
             Ok(Next::Wait) => {}
             Err(e) => {
-                memory.failed(&service, &format!("{e:#}"));
+                crate::telemetry::failing(&span, || memory.failed(&service, &format!("{e:#}")));
                 failed.insert(service);
             }
         }
@@ -634,6 +638,20 @@ async fn pass(state: &Arc<AppState>, memory: &mut Memory) -> eyre::Result<Next> 
     let succeeded = registered.difference(&failed).cloned().collect();
     memory.settle(&succeeded, &registered);
     Ok(next)
+}
+
+fn reconcile_span(service: Option<&ServiceKey>) -> tracing::Span {
+    let span = tracing::info_span!(
+        "reconcile",
+        tenant = tracing::field::Empty,
+        service = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    if let Some((tenant, name)) = service {
+        span.record("tenant", tenant.as_str());
+        span.record("service", name.as_str());
+    }
+    span
 }
 
 fn report_outside(
@@ -794,6 +812,62 @@ mod tests {
     use uuid::Uuid;
 
     const STREAM: &str = "DW_DEFAULT";
+
+    #[test]
+    fn a_service_that_fails_to_reconcile_is_an_error_trace_holding_its_line() {
+        use crate::telemetry::support::{exported_by, log_trace, span_trace};
+        let service: ServiceKey = ("acme".into(), "stock-service".into());
+        let exported = exported_by(|| {
+            let span = reconcile_span(Some(&service));
+            crate::telemetry::failing(&span, || {
+                Memory::default().failed(&service, "the stream is gone")
+            });
+        });
+        let reconcile = exported.span("reconcile");
+        assert!(matches!(
+            reconcile.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert_eq!(
+            reconcile.parent_span_id,
+            opentelemetry::trace::SpanId::INVALID
+        );
+        let attribute = |name: &str| {
+            reconcile
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == name)
+                .map(|attribute| attribute.value.as_str().into_owned())
+        };
+        assert_eq!(attribute("tenant").as_deref(), Some("acme"));
+        assert_eq!(attribute("service").as_deref(), Some("stock-service"));
+        assert_eq!(
+            log_trace(
+                exported.log("The service's consumers could not be reconciled: the stream is gone")
+            ),
+            Some(span_trace(reconcile))
+        );
+    }
+
+    #[test]
+    fn a_failed_pass_names_no_service() {
+        let exported = crate::telemetry::support::exported_by(|| {
+            crate::telemetry::failing(&reconcile_span(None), || warn!("a pass failed"))
+        });
+        let reconcile = exported.span("reconcile");
+        assert!(matches!(
+            reconcile.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert!(reconcile
+            .attributes
+            .iter()
+            .all(|attribute| !matches!(attribute.key.as_str(), "tenant" | "service")));
+        assert_eq!(
+            crate::telemetry::support::log_trace(exported.log("a pass failed")),
+            Some(crate::telemetry::support::span_trace(reconcile))
+        );
+    }
 
     fn subscription(handler: &str) -> SubscriptionDefinition {
         SubscriptionDefinition::new("dw.{tenant}.stocks.created", handler, HandlerType::Wasm)

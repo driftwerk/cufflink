@@ -124,6 +124,11 @@ pub fn request_span(
     span
 }
 
+pub fn failing<T>(span: &tracing::Span, report: impl FnOnce() -> T) -> T {
+    span.record("otel.status_code", "ERROR");
+    span.in_scope(report)
+}
+
 pub fn record_response(span: &tracing::Span, status: axum::http::StatusCode) {
     span.record("http.response.status_code", status.as_u16());
     if status.is_server_error() {
@@ -178,6 +183,14 @@ pub fn context_from_nats_headers(
     context_from_map(&carrier)
 }
 
+pub fn continuing(span: tracing::Span, headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
+    if let Some(parent) = headers.and_then(context_from_nats_headers) {
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        let _ = span.set_parent(parent);
+    }
+    span
+}
+
 pub fn traced_nats_headers() -> async_nats::HeaderMap {
     let mut carrier = std::collections::HashMap::new();
     inject_current_context(&mut carrier);
@@ -189,24 +202,44 @@ pub fn traced_nats_headers() -> async_nats::HeaderMap {
 }
 
 #[cfg(test)]
-pub(crate) fn is_a_root_under_a_pump(message_span: impl FnOnce() -> tracing::Span) -> bool {
-    use tracing_subscriber::registry::LookupSpan;
-    tracing::subscriber::with_default(tracing_subscriber::registry(), || {
-        let _pump = tracing::info_span!("task", task = "pump").entered();
-        message_span()
-            .with_subscriber(|(id, dispatch)| {
-                dispatch
-                    .downcast_ref::<tracing_subscriber::Registry>()
-                    .and_then(|registry| registry.span(id))
-                    .is_some_and(|span| span.parent().is_none())
-            })
-            .unwrap_or(false)
-    })
-}
+#[path = "../../telemetry/tests/support/mod.rs"]
+pub(crate) mod support;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_span_continues_the_trace_its_headers_carry_and_starts_one_without() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let trace = "0af7651916cd43dd8448eb211c80319c";
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            format!("00-{trace}-00f067aa0ba902b7-01").as_str(),
+        );
+        let exported = support::exported_by(|| {
+            drop(continuing(
+                tracing::info_span!(parent: None, "carried"),
+                Some(&headers),
+            ));
+            drop(continuing(tracing::info_span!(parent: None, "bare"), None));
+        });
+        assert_eq!(
+            exported.span("carried").span_context.trace_id().to_string(),
+            trace
+        );
+        assert_ne!(
+            exported.span("bare").span_context.trace_id().to_string(),
+            trace
+        );
+        assert_eq!(
+            exported.span("bare").parent_span_id,
+            opentelemetry::trace::SpanId::INVALID
+        );
+    }
 
     #[test]
     fn api_paths_keep_method_and_collapse_ids() {

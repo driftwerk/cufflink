@@ -4,7 +4,7 @@ use crate::wasm_runtime::WasmEngine;
 use async_nats::Client;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
 use uuid::Uuid;
 
 const DEPLOY_READY_SUBJECT: &str = "cufflink.platform.deploy.ready";
@@ -38,7 +38,7 @@ pub async fn publish_deploy_ready(nats: &Client, event: &DeployReady) {
     if let Err(e) = crate::nats_conn::publish_bounded(
         nats,
         DEPLOY_READY_SUBJECT.to_string(),
-        None,
+        Some(crate::telemetry::traced_nats_headers()),
         payload.into(),
     )
     .await
@@ -82,56 +82,73 @@ pub fn start_listener(
             let Some(msg) = msg else {
                 break;
             };
-            let event: DeployReady = match serde_json::from_slice(&msg.payload) {
-                Ok(e) => e,
-                Err(e) => {
-                    warn!(error = %e, "Failed to decode deploy-ready event");
-                    continue;
-                }
-            };
-
-            let expected = match crate::repo::deployments::execution_context(
-                &db,
-                event.service_id,
-                event.version,
-            )
-            .await
-            {
-                Ok(Some(context)) => context.wasm_hash,
-                Ok(None) => {
-                    warn!(
-                        service = %event.service_name,
-                        version = event.version,
-                        "Deploy-ready event for an unknown deployment"
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    warn!(error = %e, "Deployment lookup for deploy-ready event failed");
-                    continue;
-                }
-            };
-            match engine
-                .get_module(event.service_id, event.version, expected.as_deref())
-                .await
-            {
-                Some(_) => {
-                    info!(
-                        service = %event.service_name,
-                        version = event.version,
-                        "Pre-warmed WASM module from fan-out"
-                    );
-                }
-                None => {
-                    error!(
-                        service = %event.service_name,
-                        version = event.version,
-                        "WASM module not retrievable after deploy-ready event"
-                    );
-                }
-            }
+            prewarm(&db, &engine, &msg)
+                .instrument(deploy_ready_span(msg.headers.as_ref()))
+                .await;
         }
 
         warn!("Deploy fan-out listener stopped");
     });
+}
+
+fn deploy_ready_span(headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
+    crate::telemetry::continuing(tracing::info_span!(parent: None, "deploy_ready"), headers)
+}
+
+async fn prewarm(db: &deadpool_postgres::Pool, engine: &WasmEngine, msg: &async_nats::Message) {
+    let event: DeployReady = match serde_json::from_slice(&msg.payload) {
+        Ok(event) => event,
+        Err(e) => {
+            warn!(error = %e, "Failed to decode deploy-ready event");
+            return;
+        }
+    };
+    let expected = match crate::repo::deployments::execution_context(
+        db,
+        event.service_id,
+        event.version,
+    )
+    .await
+    {
+        Ok(Some(context)) => context.wasm_hash,
+        Ok(None) => {
+            warn!(
+                service = %event.service_name,
+                version = event.version,
+                "Deploy-ready event for an unknown deployment"
+            );
+            return;
+        }
+        Err(e) => {
+            warn!(error = %e, "Deployment lookup for deploy-ready event failed");
+            return;
+        }
+    };
+    match engine
+        .get_module(event.service_id, event.version, expected.as_deref())
+        .await
+    {
+        Some(_) => info!(
+            service = %event.service_name,
+            version = event.version,
+            "Pre-warmed WASM module from fan-out"
+        ),
+        None => error!(
+            service = %event.service_name,
+            version = event.version,
+            "WASM module not retrievable after deploy-ready event"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_deploy_ready_message_starts_its_own_trace_under_its_listener() {
+        assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
+            deploy_ready_span(None)
+        }));
+    }
 }

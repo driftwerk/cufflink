@@ -28,7 +28,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, info_span, warn, Instrument, Span};
 use uuid::Uuid;
 
 const HEALTH_FAILURES: u32 = 3;
@@ -249,7 +249,7 @@ impl Fleet {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             let retry = self.shared.next_retry(Instant::now());
-            tokio::select! {
+            let reconciling = tokio::select! {
                 biased;
                 () = stop.cancelled() => break,
                 () = self.shared.changed.notified() => {
@@ -258,14 +258,16 @@ impl Fleet {
                 }
                 Some(event) = events.next() => {
                     let coalesced = std::iter::from_fn(|| events.next().now_or_never().flatten()).count();
-                    debug!(subject = %event.subject, coalesced, "A deploy event brings the reconcile forward");
+                    let span = reconcile_span();
+                    span.in_scope(|| debug!(subject = %event.subject, coalesced, "A deploy event brings the reconcile forward"));
+                    span
                 }
-                _ = ticks.tick() => {}
-                () = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => {}
-            }
+                _ = ticks.tick() => Span::none(),
+                () = tokio::time::sleep_until(retry.unwrap_or_else(Instant::now)), if retry.is_some() => reconcile_span(),
+            };
             tokio::select! {
                 () = stop.cancelled() => break,
-                done = self.reconcile() => match done {
+                done = self.reconcile().instrument(reconciling) => match done {
                     Reconciled::Converged => reconciled.store(true, Ordering::SeqCst),
                     Reconciled::KeyRefused => reconciled.store(false, Ordering::SeqCst),
                     Reconciled::Unread => {}
@@ -685,6 +687,10 @@ impl Fleet {
     }
 }
 
+fn reconcile_span() -> Span {
+    info_span!(parent: None, "reconcile")
+}
+
 async fn watch(
     children: Arc<Supervisor<NativeChildren>>,
     deployment: Arc<Deployment>,
@@ -726,6 +732,11 @@ mod tests {
     use tempfile::TempDir;
 
     const NO_NATS: &str = "nats://127.0.0.1:1";
+
+    #[test]
+    fn a_reconcile_brought_forward_starts_its_own_trace_under_its_loop() {
+        assert!(crate::support::is_a_root_under_a_task(reconcile_span));
+    }
 
     fn echo_extensions() -> BTreeSet<String> {
         ["echo.fail", "echo.reply", "echo.sleep"]

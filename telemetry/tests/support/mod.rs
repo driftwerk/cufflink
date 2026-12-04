@@ -9,9 +9,10 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use tracing::Subscriber;
+use tracing::{Span, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{EnvFilter, Registry};
 
 #[derive(Debug)]
 struct Kept<T>(Arc<Mutex<Vec<T>>>);
@@ -234,4 +235,30 @@ pub fn pairs(scope: &[(&str, &str)]) -> Vec<(String, String)> {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Framing {
+    pub name: &'static str,
+    pub target: &'static str,
+    pub root: bool,
+}
+
+pub fn framing(span: &Span) -> Option<Framing> {
+    span.with_subscriber(|(id, dispatch)| {
+        let span = dispatch.downcast_ref::<Registry>()?.span(id)?;
+        Some(Framing {
+            name: span.name(),
+            target: span.metadata().target(),
+            root: span.parent().is_none(),
+        })
+    })
+    .flatten()
+}
+
+pub fn is_a_root_under_a_task(open: impl FnOnce() -> Span) -> bool {
+    tracing::subscriber::with_default(Registry::default(), || {
+        let _task = tracing::info_span!("task", task = "listener").entered();
+        framing(&open()).is_some_and(|framing| framing.root)
+    })
 }

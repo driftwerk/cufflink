@@ -363,20 +363,18 @@ fn subscription_span(
     subject: &str,
     headers: Option<&HeaderMap>,
 ) -> tracing::Span {
-    let span = scoped_span!(
-        parent: None,
-        "subscription",
-        identity.scope(None).running(Kind::Subscription, handler),
-        otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
-        otel.kind = "consumer",
-        otel.status_code = tracing::field::Empty,
-        messaging.subject = %subject,
-    );
-    if let Some(parent) = headers.and_then(crate::telemetry::context_from_nats_headers) {
-        use tracing_opentelemetry::OpenTelemetrySpanExt;
-        let _ = span.set_parent(parent);
-    }
-    span
+    crate::telemetry::continuing(
+        scoped_span!(
+            parent: None,
+            "subscription",
+            identity.scope(None).running(Kind::Subscription, handler),
+            otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
+            otel.kind = "consumer",
+            otel.status_code = tracing::field::Empty,
+            messaging.subject = %subject,
+        ),
+        headers,
+    )
 }
 
 async fn consume(
@@ -1116,7 +1114,7 @@ mod tests {
     #[test]
     fn a_message_starts_its_own_trace_under_its_pump() {
         let identity = crate::schedules::tests::identity("acme", "notes");
-        assert!(crate::telemetry::is_a_root_under_a_pump(|| {
+        assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
             subscription_span(&identity, "on_book", "dw.acme.books.created", None)
         }));
     }

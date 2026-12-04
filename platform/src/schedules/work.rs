@@ -391,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_fire_starts_its_own_trace_under_its_pump() {
-        assert!(crate::telemetry::is_a_root_under_a_pump(|| {
+        assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
             fire_span(
                 &identity("default", "order-service"),
                 &ScheduleRun::of(&schedule()),

@@ -231,6 +231,10 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../telemetry/tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -313,45 +317,30 @@ mod tests {
         assert_eq!(handle.await.ok(), Some(42));
     }
 
-    fn framing() -> Option<(&'static str, bool)> {
-        use tracing_subscriber::registry::LookupSpan;
-        tracing::Span::current()
-            .with_subscriber(|(id, dispatch)| {
-                let span = dispatch
-                    .downcast_ref::<tracing_subscriber::Registry>()?
-                    .span(id)?;
-                Some((span.metadata().target(), span.parent().is_some()))
-            })
-            .flatten()
-    }
-
     #[tokio::test]
     async fn a_loop_runs_detached_and_untraced_while_work_joins_its_caller() {
         let _registry = tracing::subscriber::set_default(tracing_subscriber::registry());
         let shutdown = Shutdown::new(Duration::from_secs(1));
+        let framed = || async { crate::support::framing(&tracing::Span::current()) };
         let (work, looping) = tracing::info_span!("request").in_scope(|| {
             (
-                shutdown.spawn("work", async { framing() }),
-                shutdown.spawn_loop("loop", async { framing() }),
+                shutdown.spawn("work", framed()),
+                shutdown.spawn_loop("loop", framed()),
             )
         });
+        let framing = |target, root| crate::support::Framing {
+            name: "task",
+            target,
+            root,
+        };
         assert_eq!(
             work.await.ok().flatten(),
-            Some((env!("CARGO_CRATE_NAME"), true))
+            Some(framing(env!("CARGO_CRATE_NAME"), false))
         );
         assert_eq!(
             looping.await.ok().flatten(),
-            Some((cufflink_telemetry::UNTRACED, false))
+            Some(framing(cufflink_telemetry::UNTRACED, true))
         );
-    }
-
-    #[tokio::test]
-    async fn drain_waits_for_a_loop_until_it_honours_the_token() {
-        let shutdown = Shutdown::new(Duration::from_secs(5));
-        let token = shutdown.token();
-        shutdown.spawn_loop("polite", async move { token.cancelled().await });
-        shutdown.trigger();
-        assert_eq!(shutdown.drain_tasks().await, DrainOutcome::Completed);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

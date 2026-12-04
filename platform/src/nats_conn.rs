@@ -625,7 +625,7 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
             _ = tokio::time::sleep_until(resubscribe_at), if !listening => Wake::Resubscribe,
             _ = ticker.tick() => Wake::Tick,
         };
-        match wake {
+        let reloading = match wake {
             Wake::Resubscribe => continue,
             Wake::SubscriptionEnded => {
                 tracing::warn!(task, subject, "Change subscription ended; resubscribing");
@@ -633,15 +633,17 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
                 resubscribe_at = tokio::time::Instant::now();
                 continue;
             }
-            Wake::Notified => tracing::info!(task, "Change notification received, reloading"),
-            Wake::Tick => {}
-        }
+            Wake::Notified => {
+                let span = tracing::info_span!("reload", task);
+                span.in_scope(|| tracing::info!(task, "Change notification received, reloading"));
+                span
+            }
+            Wake::Tick => tracing::Span::none(),
+        };
         if let Some(subscriber) = subscriber.as_mut() {
             drain_ready(subscriber);
         }
-        reload()
-            .instrument(tracing::info_span!("reload", task))
-            .await;
+        reload().instrument(reloading).await;
     }
 }
 
@@ -649,9 +651,18 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn a_reload_runs_in_a_reload_span() {
+    async fn first_reload_framed(
+        interval: Duration,
+        notified: bool,
+    ) -> Option<crate::telemetry::support::Framing> {
         let _registry = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let (notify, notifications) = tokio::sync::mpsc::unbounded_channel();
+        if notified {
+            notify.send(()).expect("the loop listens");
+        }
+        let mut changes = Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+            notifications,
+        ));
         let (reloaded, mut reloads) = tokio::sync::mpsc::unbounded_channel();
         let token = tokio_util::sync::CancellationToken::new();
         let task = tokio::spawn(reload_loop(
@@ -659,20 +670,39 @@ mod tests {
             ReloadSource {
                 task: "test",
                 subject: "test.changed",
-                interval: Duration::from_millis(20),
+                interval,
             },
-            || async { Err::<futures_util::stream::Pending<()>, _>("no NATS") },
+            move || std::future::ready(changes.take().ok_or("subscribed once")),
             move || {
                 let reloaded = reloaded.clone();
                 async move {
-                    let _ = reloaded.send(tracing::Span::current().metadata().map(|m| m.name()));
+                    let _ = reloaded
+                        .send(crate::telemetry::support::framing(&tracing::Span::current()));
                 }
             },
         ));
-        let spans = [reloads.recv().await, reloads.recv().await];
+        let framed = reloads.recv().await.flatten();
         token.cancel();
         task.await.expect("loop ends on cancel");
-        assert_eq!(spans, [Some(Some("reload")), Some(Some("reload"))]);
+        drop(notify);
+        framed
+    }
+
+    #[tokio::test]
+    async fn a_notified_reload_is_a_unit_of_work_and_a_timed_one_is_not() {
+        let reload = Some(crate::telemetry::support::Framing {
+            name: "reload",
+            target: module_path!().trim_end_matches("::tests"),
+            root: true,
+        });
+        assert_eq!(
+            first_reload_framed(Duration::from_secs(3600), true).await,
+            reload
+        );
+        assert_eq!(
+            first_reload_framed(Duration::from_millis(20), false).await,
+            None
+        );
     }
 
     #[tokio::test]

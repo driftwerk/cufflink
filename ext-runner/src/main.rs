@@ -20,6 +20,10 @@ mod restart;
 mod socket;
 mod status;
 
+#[cfg(test)]
+#[path = "../../telemetry/tests/support/mod.rs"]
+mod support;
+
 use config::Config;
 use cufflink_types::ext::{deploy_subject, undeploy_subject};
 use fleet::{Fleet, Sources};
