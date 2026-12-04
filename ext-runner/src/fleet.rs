@@ -1,7 +1,7 @@
 use crate::apps::{self, Kept};
 use crate::child::{identity, NativeChildren, Starts};
 use crate::config::Config;
-use crate::deployment::{self, Deployment, Desired};
+use crate::deployment::{self, Deployment, Desired, Unreadable};
 use crate::plan::{forgotten, plan, Action};
 use crate::ready::{self, Mismatch};
 use crate::relay::{Destination, Relay, Target};
@@ -15,7 +15,7 @@ use cufflink_supervisor::{
     child_env, locked, runner_env, Exit, ExitReason, Launch, StartError, Stop, Supervised,
     Supervisor, Unready,
 };
-use cufflink_telemetry::Component;
+use cufflink_telemetry::{failing, Component};
 use futures_util::future::{join_all, OptionFuture};
 use futures_util::{FutureExt, Stream, StreamExt};
 use serde_json::{json, Value};
@@ -28,7 +28,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_util::sync::{CancellationToken, DropGuard};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, info_span, warn, Instrument, Span};
 use uuid::Uuid;
 
 const HEALTH_FAILURES: u32 = 3;
@@ -49,7 +49,7 @@ impl Background {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let stop = CancellationToken::new();
-        let task = shutdown.spawn(name, work(stop.clone()));
+        let task = shutdown.spawn_loop(name, work(stop.clone()));
         Self {
             stop: stop.drop_guard(),
             task,
@@ -275,24 +275,41 @@ impl Fleet {
     }
 
     async fn reconcile(&self) -> Reconciled {
+        let mut pass = Span::none();
         let (desired, reconciled) = match deployment::desired(&self.sources.platform).await {
             Ok(desired) => {
                 if self.key_refused.swap(false, Ordering::SeqCst) {
-                    info!("The platform accepts the runner key");
+                    traced(&mut pass).in_scope(|| info!("The platform accepts the runner key"));
                 }
                 (desired, Reconciled::Converged)
             }
             Err(e) if key_refused(&e) => {
                 if !self.key_refused.swap(true, Ordering::SeqCst) {
-                    error!(error = %e, "The runner key is not this runner's; stopping every native service and leaving its call subjects until a key the platform accepts is in place");
+                    failing(
+                        traced(&mut pass),
+                        || error!(error = %e, "The runner key is not this runner's; stopping every native service and leaving its call subjects until a key the platform accepts is in place"),
+                    );
                 }
                 (Desired::default(), Reconciled::KeyRefused)
             }
             Err(e) => {
-                warn!(error = %e, "Cannot read which native services should run; the children keep running as they are");
+                failing(
+                    traced(&mut pass),
+                    || warn!(error = %e, "Cannot read which native services should run; the children keep running as they are"),
+                );
                 return Reconciled::Unread;
             }
         };
+        for Unreadable {
+            names: (tenant, service),
+            reason,
+        } in desired.unreadable.values()
+        {
+            failing(
+                traced(&mut pass),
+                || error!(%tenant, %service, %reason, "A native deployment cannot be run; whatever runs of the service keeps running"),
+            );
+        }
         self.shared.forget(&desired);
         let running = self.running();
         let actions = plan(
@@ -301,7 +318,12 @@ impl Fleet {
             &locked(&self.shared.board).holds,
             Instant::now(),
         );
-        join_all(actions.into_iter().map(|action| self.execute(action))).await;
+        if !actions.is_empty() {
+            traced(&mut pass);
+        }
+        join_all(actions.into_iter().map(|action| self.execute(action)))
+            .instrument(pass.clone())
+            .await;
         let running = self.running();
         let draining: Vec<Arc<Deployment>> =
             locked(&self.shared.draining).values().cloned().collect();
@@ -313,7 +335,10 @@ impl Fleet {
         if let Err(e) =
             tokio::task::spawn_blocking(move || apps::prune(&apps_dir, &kept, &tenant)).await
         {
-            warn!(error = %e, "Pruning APPS_DIR failed");
+            failing(
+                traced(&mut pass),
+                || warn!(error = %e, "Pruning APPS_DIR failed"),
+            );
         }
         self.record();
         reconciled
@@ -685,6 +710,17 @@ impl Fleet {
     }
 }
 
+fn traced(pass: &mut Span) -> &Span {
+    if pass.is_none() {
+        *pass = info_span!(
+            parent: None,
+            "reconcile",
+            otel.status_code = tracing::field::Empty
+        );
+    }
+    pass
+}
+
 async fn watch(
     children: Arc<Supervisor<NativeChildren>>,
     deployment: Arc<Deployment>,
@@ -726,6 +762,83 @@ mod tests {
     use tempfile::TempDir;
 
     const NO_NATS: &str = "nats://127.0.0.1:1";
+
+    async fn traced_passes(platform: &str, passes: usize) -> crate::support::Exported {
+        let h = harness_of(platform, NO_NATS, Duration::from_secs(1)).await;
+        let (subscriber, sinks) = crate::support::scoped();
+        {
+            let _default = tracing::subscriber::set_default(subscriber);
+            for _ in 0..passes {
+                h.fleet
+                    .reconcile()
+                    .instrument(info_span!("task", task = "ext_reconcile"))
+                    .await;
+            }
+        }
+        h.fleet.stop_all().await;
+        sinks.exported()
+    }
+
+    fn passes_traced(
+        exported: &crate::support::Exported,
+    ) -> Vec<&opentelemetry_sdk::trace::SpanData> {
+        exported
+            .spans
+            .iter()
+            .filter(|span| span.name == "reconcile")
+            .collect()
+    }
+
+    fn holds_as_an_error(exported: &crate::support::Exported, line: &str) {
+        let [pass] = passes_traced(exported)[..] else {
+            panic!("one traced pass: {:?}", exported.spans);
+        };
+        assert_eq!(pass.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+        assert!(matches!(
+            pass.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert_eq!(
+            crate::support::log_trace(exported.log(line)),
+            Some(crate::support::span_trace(pass))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pass_is_traced_when_it_fails_or_acts_and_not_when_it_finds_nothing_to_do() {
+        let native = |services| {
+            axum::Json(cufflink_types::runner::NativeSet {
+                tenant: "acme".into(),
+                services,
+            })
+        };
+        holds_as_an_error(
+            &traced_passes(
+                &answering(axum::http::StatusCode::SERVICE_UNAVAILABLE).await,
+                1,
+            )
+            .await,
+            "Cannot read which native services should run; the children keep running as they are",
+        );
+        holds_as_an_error(
+            &traced_passes(&answering(axum::http::StatusCode::UNAUTHORIZED).await, 2).await,
+            "The runner key is not this runner's; stopping every native service and leaving its call subjects until a key the platform accepts is in place",
+        );
+        let unbuilt = cufflink_types::runner::NativeService {
+            service_id: Uuid::new_v4(),
+            service_name: "ext-echo".into(),
+            version: 1,
+            sha256: Some("0".repeat(64)),
+            size: Some(1),
+            extensions: vec!["echo.reply".into()],
+        };
+        holds_as_an_error(
+            &traced_passes(&answering(native(vec![unbuilt])).await, 1).await,
+            "Cannot prepare the native service's child; trying again at the next reconcile",
+        );
+        let idle = traced_passes(&answering(native(Vec::new())).await, 2).await;
+        assert!(passes_traced(&idle).is_empty());
+    }
 
     fn echo_extensions() -> BTreeSet<String> {
         ["echo.fail", "echo.reply", "echo.sleep"]

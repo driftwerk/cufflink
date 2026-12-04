@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
-use tracing::{info, warn};
+use tracing::{info, info_span, warn, Instrument};
 
 mod apps;
 mod artifact;
@@ -97,11 +97,11 @@ async fn main() -> eyre::Result<()> {
             "WEB_POLL_SECS is ignored: WEB_RECONCILE_SECS is set"
         );
     }
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "web_converge",
         converger.clone().converging(shutdown.token()),
     );
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "web_reconcile",
         converger
             .clone()
@@ -111,7 +111,7 @@ async fn main() -> eyre::Result<()> {
     let (deploys, undeploys) = source.subjects();
     let nats_sub = nats.subscribe(deploys.clone()).await?;
     let listening = Arc::new(AtomicBool::new(true));
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "deploy_events",
         handle_deploy_events(
             nats_sub,
@@ -122,7 +122,7 @@ async fn main() -> eyre::Result<()> {
         ),
     );
     let nats_unsub = nats.subscribe(undeploys.clone()).await?;
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "undeploy_events",
         handle_undeploy_events(nats_unsub, undeploys, apps.clone(), shutdown.token()),
     );
@@ -281,17 +281,29 @@ async fn handle_deploy_events(
         _ = token.cancelled() => None,
         msg = sub.next() => msg,
     } {
-        let payload: serde_json::Value = match serde_json::from_slice(&msg.payload) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Invalid deploy event payload");
-                continue;
-            }
-        };
-        match converger.announce(&payload) {
-            Ok((tenant, service)) => info!(tenant, service, "Received deploy event"),
-            Err(reason) => warn!(subject = %msg.subject, reason, "Refusing a deploy event"),
+        deploy_event_span().in_scope(|| deployed(&converger, &msg));
+    }
+}
+
+fn deploy_event_span() -> tracing::Span {
+    info_span!(parent: None, "deploy_event")
+}
+
+fn undeploy_event_span() -> tracing::Span {
+    info_span!(parent: None, "undeploy_event")
+}
+
+fn deployed(converger: &Converger, msg: &async_nats::Message) {
+    let payload: serde_json::Value = match serde_json::from_slice(&msg.payload) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(error = %e, "Invalid deploy event payload");
+            return;
         }
+    };
+    match converger.announce(&payload) {
+        Ok((tenant, service)) => info!(tenant, service, "Received deploy event"),
+        Err(reason) => warn!(subject = %msg.subject, reason, "Refusing a deploy event"),
     }
 }
 
@@ -307,22 +319,43 @@ async fn handle_undeploy_events(
         _ = token.cancelled() => None,
         msg = sub.next() => msg,
     } {
-        let payload: serde_json::Value = match serde_json::from_slice(&msg.payload) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("Invalid undeploy event payload: {}", e);
-                continue;
-            }
-        };
-        match event::target(&payload) {
-            Ok((tenant, service)) if apps.source.serves(&tenant) => {
-                info!("Received undeploy event: {}/{}", tenant, service);
-                apps.retire(&tenant, &service).await;
-            }
-            Ok((tenant, _)) => {
-                warn!(subject = %msg.subject, tenant, "Refusing an undeploy event of another tenant")
-            }
-            Err(reason) => warn!(reason, "Refusing an undeploy event with an invalid target"),
+        undeployed(&apps, &msg)
+            .instrument(undeploy_event_span())
+            .await;
+    }
+}
+
+async fn undeployed(apps: &Apps, msg: &async_nats::Message) {
+    let payload: serde_json::Value = match serde_json::from_slice(&msg.payload) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!("Invalid undeploy event payload: {}", e);
+            return;
         }
+    };
+    match event::target(&payload) {
+        Ok((tenant, service)) if apps.source.serves(&tenant) => {
+            info!("Received undeploy event: {}/{}", tenant, service);
+            apps.retire(&tenant, &service).await;
+        }
+        Ok((tenant, _)) => {
+            warn!(subject = %msg.subject, tenant, "Refusing an undeploy event of another tenant")
+        }
+        Err(reason) => warn!(reason, "Refusing an undeploy event with an invalid target"),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../telemetry/tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_deploy_and_undeploy_event_starts_its_own_trace_under_its_listener() {
+        assert!(support::is_a_root_under_a_task(deploy_event_span));
+        assert!(support::is_a_root_under_a_task(undeploy_event_span));
     }
 }

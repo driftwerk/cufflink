@@ -366,8 +366,9 @@ async fn handle_fire(
     .instrument(span.clone())
     .await;
     if let Outcome::Retry { reason, .. } | Outcome::Terminal { reason } = &outcome {
-        span.record("otel.status_code", "ERROR");
-        span.in_scope(|| error!("Schedule '{}' failed: {}", ctx.run.name, reason));
+        crate::telemetry::failing(&span, || {
+            error!("Schedule '{}' failed: {}", ctx.run.name, reason)
+        });
     }
     if let Some(ran) = ran {
         count(ctx, ran);
@@ -391,7 +392,7 @@ mod tests {
 
     #[test]
     fn a_fire_starts_its_own_trace_under_its_pump() {
-        assert!(crate::telemetry::is_a_root_under_a_pump(|| {
+        assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
             fire_span(
                 &identity("default", "order-service"),
                 &ScheduleRun::of(&schedule()),

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
 
 pub const SETTLE_WITHIN: Duration = Duration::from_secs(10);
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
@@ -191,11 +191,11 @@ impl Memory {
 
     fn still_fails(&mut self, service: &ServiceKey, reason: &str) {
         if !self.waits(service, Instant::now()) {
-            self.failed(service, reason);
+            self.failed(service, reason, &reconcile_span(Some(service)));
         }
     }
 
-    fn failed(&mut self, service: &ServiceKey, reason: &str) {
+    fn failed(&mut self, service: &ServiceKey, reason: &str, span: &tracing::Span) {
         let failures = self
             .failing
             .get(service)
@@ -209,13 +209,15 @@ impl Memory {
             },
         );
         failures_gauge(service).set(f64::from(failures));
-        warn!(
-            tenant = %service.0,
-            service = %service.1,
-            failures,
-            retry_in = ?delay,
-            "The service's consumers could not be reconciled: {reason}"
-        );
+        crate::telemetry::failing(span, || {
+            warn!(
+                tenant = %service.0,
+                service = %service.1,
+                failures,
+                retry_in = ?delay,
+                "The service's consumers could not be reconciled: {reason}"
+            )
+        });
     }
 
     fn settle(&mut self, succeeded: &HashSet<ServiceKey>, registered: &HashSet<ServiceKey>) {
@@ -232,14 +234,17 @@ impl Memory {
 
     fn report_missing(&mut self, missing: BTreeSet<(String, String, String)>) {
         for (tenant, service, durable) in missing.difference(&self.missing) {
-            warn!(
-                event = "consumer_missing",
-                %tenant,
-                %service,
-                %durable,
-                "A bound durable is gone from the server. It is not created again by itself, \
-                 since it would read its stream from the start: deploy the service to create it"
-            );
+            let span = reconcile_span(Some(&(tenant.clone(), service.clone())));
+            crate::telemetry::failing(&span, || {
+                warn!(
+                    event = "consumer_missing",
+                    %tenant,
+                    %service,
+                    %durable,
+                    "A bound durable is gone from the server. It is not created again by itself, \
+                     since it would read its stream from the start: deploy the service to create it"
+                )
+            });
         }
         for found in self.missing.difference(&missing) {
             missing_gauge(found).set(0.0);
@@ -248,6 +253,23 @@ impl Memory {
             missing_gauge(lost).set(1.0);
         }
         self.missing = missing;
+    }
+
+    fn report_outside(&mut self, service: &ServiceKey, outside: Vec<(String, String)>) {
+        self.outside.retain(|(of, handler)| {
+            of != service || outside.iter().any(|(outside, _)| outside == handler)
+        });
+        for (handler, reason) in outside {
+            if self.outside.insert((service.clone(), handler)) {
+                crate::telemetry::failing(&reconcile_span(Some(service)), || {
+                    error!(
+                        tenant = %service.0,
+                        service = %service.1,
+                        "Not starting a subscription outside its tenant: {reason}"
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -318,7 +340,7 @@ impl ConsumerReconciler {
         state
             .shutdown
             .clone()
-            .spawn("consumer_reconciler", run(state, inner));
+            .spawn_loop("consumer_reconciler", run(state, inner));
     }
 }
 
@@ -347,7 +369,10 @@ async fn run(state: Arc<AppState>, inner: Arc<Inner>) {
         failed_passes = match &ended {
             Ok(_) => 0,
             Err(e) => {
-                warn!(error = %format!("{e:#}"), "A consumer reconcile pass failed; retrying");
+                crate::telemetry::failing(
+                    &reconcile_span(None),
+                    || warn!(error = %format!("{e:#}"), "A consumer reconcile pass failed; retrying"),
+                );
                 failed_passes.saturating_add(1)
             }
         };
@@ -622,11 +647,12 @@ async fn pass(state: &Arc<AppState>, memory: &mut Memory) -> eyre::Result<Next> 
             failed.insert(service);
             continue;
         }
-        match act(state, &actions).await {
+        let span = reconcile_span(Some(&service));
+        match act(state, &actions).instrument(span.clone()).await {
             Ok(Next::Again) => next = Next::Again,
             Ok(Next::Wait) => {}
             Err(e) => {
-                memory.failed(&service, &format!("{e:#}"));
+                memory.failed(&service, &format!("{e:#}"), &span);
                 failed.insert(service);
             }
         }
@@ -636,13 +662,27 @@ async fn pass(state: &Arc<AppState>, memory: &mut Memory) -> eyre::Result<Next> 
     Ok(next)
 }
 
+fn reconcile_span(service: Option<&ServiceKey>) -> tracing::Span {
+    let span = tracing::info_span!(
+        parent: None,
+        "reconcile",
+        tenant = tracing::field::Empty,
+        service = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    if let Some((tenant, name)) = service {
+        span.record("tenant", tenant.as_str());
+        span.record("service", name.as_str());
+    }
+    span
+}
+
 fn report_outside(
     memory: &mut Memory,
     service: &RegisteredService,
     namespace: &crate::nats_manager::subjects::Namespace,
 ) {
-    let key = service_key(&service.identity());
-    let outside: Vec<(String, String)> = service
+    let outside = service
         .manifest
         .subscriptions
         .iter()
@@ -651,18 +691,7 @@ fn report_outside(
                 .map(|reason| (sub.handler.clone(), reason))
         })
         .collect();
-    memory.outside.retain(|(of, handler)| {
-        of != &key || outside.iter().any(|(outside, _)| outside == handler)
-    });
-    for (handler, reason) in outside {
-        if memory.outside.insert((key.clone(), handler)) {
-            error!(
-                tenant = %key.0,
-                service = %key.1,
-                "Not starting a subscription outside its tenant: {reason}"
-            );
-        }
-    }
+    memory.report_outside(&service_key(&service.identity()), outside);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,6 +823,119 @@ mod tests {
     use uuid::Uuid;
 
     const STREAM: &str = "DW_DEFAULT";
+
+    fn under_the_reconciler(run: impl FnOnce()) -> crate::telemetry::support::Exported {
+        crate::telemetry::support::exported_by(|| {
+            let _task = tracing::info_span!("task", task = "consumer_reconciler").entered();
+            run();
+        })
+    }
+
+    fn reconciles(exported: &crate::telemetry::support::Exported) -> usize {
+        exported
+            .spans
+            .iter()
+            .filter(|span| span.name == "reconcile")
+            .count()
+    }
+
+    fn holds_as_an_error(
+        exported: &crate::telemetry::support::Exported,
+        line: &str,
+        service: Option<(&str, &str)>,
+    ) {
+        use crate::telemetry::support::{log_trace, span_trace};
+        let reconcile = exported.span("reconcile");
+        assert!(matches!(
+            reconcile.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert_eq!(
+            reconcile.parent_span_id,
+            opentelemetry::trace::SpanId::INVALID
+        );
+        let attribute = |name: &str| {
+            reconcile
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key.as_str() == name)
+                .map(|attribute| attribute.value.as_str().into_owned())
+        };
+        assert_eq!(
+            (attribute("tenant"), attribute("service")),
+            service.map_or((None, None), |(tenant, service)| {
+                (Some(tenant.to_string()), Some(service.to_string()))
+            })
+        );
+        assert_eq!(log_trace(exported.log(line)), Some(span_trace(reconcile)));
+    }
+
+    #[test]
+    fn a_service_that_fails_to_reconcile_is_an_error_trace_holding_its_line() {
+        let service: ServiceKey = ("acme".into(), "stock-service".into());
+        let exported = under_the_reconciler(|| {
+            Memory::default().still_fails(&service, "the stream is gone");
+        });
+        holds_as_an_error(
+            &exported,
+            "The service's consumers could not be reconciled: the stream is gone",
+            Some(("acme", "stock-service")),
+        );
+    }
+
+    #[test]
+    fn a_service_waiting_for_its_retry_logs_and_exports_nothing() {
+        let service: ServiceKey = ("acme".into(), "stock-service".into());
+        let mut memory = Memory::default();
+        memory.failed(&service, "the stream is gone", &tracing::Span::none());
+        let exported = under_the_reconciler(|| memory.still_fails(&service, "the stream is gone"));
+        assert_eq!(reconciles(&exported), 0);
+        assert!(exported.logs.is_empty());
+    }
+
+    #[test]
+    fn a_failed_pass_names_no_service() {
+        let exported = under_the_reconciler(|| {
+            crate::telemetry::failing(&reconcile_span(None), || warn!("a pass failed"))
+        });
+        holds_as_an_error(&exported, "a pass failed", None);
+    }
+
+    #[test]
+    fn a_missing_durable_is_reported_once_in_an_error_trace() {
+        let missing =
+            BTreeSet::from([("acme".into(), "stock-service".into(), "on_created".into())]);
+        let mut memory = Memory::default();
+        let exported = under_the_reconciler(|| {
+            memory.report_missing(missing.clone());
+            memory.report_missing(missing.clone());
+        });
+        holds_as_an_error(
+            &exported,
+            "A bound durable is gone from the server. It is not created again by itself, \
+             since it would read its stream from the start: deploy the service to create it",
+            Some(("acme", "stock-service")),
+        );
+        let found = under_the_reconciler(|| memory.report_missing(BTreeSet::new()));
+        assert_eq!(reconciles(&found), 0);
+        assert!(found.logs.is_empty());
+    }
+
+    #[test]
+    fn a_subscription_outside_its_tenant_is_reported_once_in_an_error_trace() {
+        let service: ServiceKey = ("acme".into(), "stock-service".into());
+        let outside = || vec![("on_created".to_string(), "it reads globex".to_string())];
+        let mut memory = Memory::default();
+        let exported = under_the_reconciler(|| {
+            memory.report_outside(&service, outside());
+            memory.report_outside(&service, outside());
+        });
+        holds_as_an_error(
+            &exported,
+            "Not starting a subscription outside its tenant: it reads globex",
+            Some(("acme", "stock-service")),
+        );
+    }
 
     fn subscription(handler: &str) -> SubscriptionDefinition {
         SubscriptionDefinition::new("dw.{tenant}.stocks.created", handler, HandlerType::Wasm)
@@ -1202,9 +1344,9 @@ mod tests {
             ("default".to_string(), "stock-service".to_string()),
             ("default".to_string(), "deleted-service".to_string()),
         );
-        memory.failed(&failing, "stream not found");
-        memory.failed(&failing, "stream not found");
-        memory.failed(&gone, "stream not found");
+        memory.failed(&failing, "stream not found", &tracing::Span::none());
+        memory.failed(&failing, "stream not found", &tracing::Span::none());
+        memory.failed(&gone, "stream not found", &tracing::Span::none());
         assert!(memory.waits(&failing, Instant::now()));
         assert!(!memory.waits(&failing, Instant::now() + Duration::from_secs(3)));
         assert_eq!(memory.failing[&failing].failures, 2);

@@ -1248,6 +1248,8 @@ dependencies = [
  "hyper-util",
  "libc",
  "metrics",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde_json",
  "tempfile",
@@ -1255,6 +1257,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -1470,9 +1473,13 @@ dependencies = [
  "cufflink-telemetry",
  "eyre",
  "metrics",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1658,6 +1665,8 @@ dependencies = [
  "libc",
  "metrics",
  "metrics-exporter-prometheus",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -1669,6 +1678,7 @@ dependencies = [
  "tokio-util",
  "tower-http",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

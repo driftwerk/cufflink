@@ -499,6 +499,60 @@ async fn cf3_unresolved_paths_export_no_scope_and_name_nothing() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cf3_a_loop_traces_its_work_and_exports_nothing_while_idle() {
+    let Some(w) = world().await else {
+        return;
+    };
+    w.deploy(&notes(), &common::guest::module_bytes()).await;
+    until_loops(&[&w.platform], 2.0).await.expect("in time");
+    let reconcile = w
+        .capture
+        .span(
+            "the reconcile that started the service's consumers",
+            |span| span.text == "reconcile" && span.attribute("service") == Some(NOTES),
+        )
+        .await
+        .expect("exported");
+    assert_eq!(reconcile.parent_span_id, "", "a reconcile is its own trace");
+
+    let reconciles = |spans: Vec<Signal>| -> Vec<Signal> {
+        spans
+            .into_iter()
+            .filter(|span| span.text == "reconcile")
+            .collect()
+    };
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let settled = reconciles(w.capture.spans()).len();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let idle = reconciles(w.capture.spans());
+    assert!(
+        idle.len() == settled,
+        "five idle reconcile intervals export no span: {:?}",
+        &idle[settled.min(idle.len())..]
+    );
+
+    let logs = w.capture.logs();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let spans: BTreeSet<(String, String)> = w
+        .capture
+        .spans()
+        .into_iter()
+        .map(|span| (span.trace_id, span.span_id))
+        .collect();
+    let traced: Vec<Signal> = logs
+        .into_iter()
+        .filter(|log| log.trace_id.chars().any(|digit| digit != '0'))
+        .collect();
+    assert!(!traced.is_empty(), "the platform's work is traced");
+    for log in traced {
+        assert!(
+            spans.contains(&(log.trace_id.clone(), log.span_id.clone())),
+            "a line names a span that is exported: {log:?}"
+        );
+    }
+}
+
 async fn service_info(w: &World) -> Vec<String> {
     w.platform
         .get_text("/metrics")

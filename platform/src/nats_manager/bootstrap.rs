@@ -112,7 +112,7 @@ pub fn spawn(state: Arc<AppState>, reconnected: Arc<Notify>) {
         .stream_index
         .start_sync(&state.shutdown, &state.nats, &state.jetstream);
     spawn_ensure_audit_stream(&state);
-    state.shutdown.spawn("nats_reconnect", {
+    state.shutdown.spawn_loop("nats_reconnect", {
         let state = state.clone();
         async move {
             let shutdown = state.shutdown.clone();

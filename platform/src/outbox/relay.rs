@@ -153,7 +153,7 @@ fn holder() -> Arc<str> {
 
 pub fn start(state: Arc<AppState>) {
     let shutdown = state.shutdown.clone();
-    shutdown.spawn("outbox_relay_supervisor", supervise(state));
+    shutdown.spawn_loop("outbox_relay_supervisor", supervise(state));
 }
 
 async fn supervise(state: Arc<AppState>) {
@@ -233,7 +233,7 @@ fn spawn_relay(state: &Arc<AppState>, tenant_id: Uuid, holder: Arc<str>, written
     Running {
         task: state
             .shutdown
-            .spawn("outbox_relay", relay.run(stop.clone(), is_written)),
+            .spawn_loop("outbox_relay", relay.run(stop.clone(), is_written)),
         stop,
         written,
     }

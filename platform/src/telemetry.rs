@@ -1,4 +1,4 @@
-pub use cufflink_telemetry::{init, install_metrics, shutdown};
+pub use cufflink_telemetry::{failing, init, install_metrics, shutdown};
 
 use cufflink_telemetry::Scope;
 use std::cell::Cell;
@@ -178,6 +178,23 @@ pub fn context_from_nats_headers(
     context_from_map(&carrier)
 }
 
+pub fn continuing(span: tracing::Span, headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
+    if let Some(parent) = headers.and_then(context_from_nats_headers) {
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        let _ = span.set_parent(parent);
+    }
+    span
+}
+
+pub fn linked(span: tracing::Span, headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
+    if let Some(carried) = headers.and_then(context_from_nats_headers) {
+        use opentelemetry::trace::TraceContextExt;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        span.add_link(carried.span().span_context().clone());
+    }
+    span
+}
+
 pub fn traced_nats_headers() -> async_nats::HeaderMap {
     let mut carrier = std::collections::HashMap::new();
     inject_current_context(&mut carrier);
@@ -189,24 +206,79 @@ pub fn traced_nats_headers() -> async_nats::HeaderMap {
 }
 
 #[cfg(test)]
-pub(crate) fn is_a_root_under_a_pump(message_span: impl FnOnce() -> tracing::Span) -> bool {
-    use tracing_subscriber::registry::LookupSpan;
-    tracing::subscriber::with_default(tracing_subscriber::registry(), || {
-        let _pump = tracing::info_span!("task", task = "pump").entered();
-        message_span()
-            .with_subscriber(|(id, dispatch)| {
-                dispatch
-                    .downcast_ref::<tracing_subscriber::Registry>()
-                    .and_then(|registry| registry.span(id))
-                    .is_some_and(|span| span.parent().is_none())
-            })
-            .unwrap_or(false)
-    })
-}
+#[path = "../../telemetry/tests/support/mod.rs"]
+pub(crate) mod support;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_span_continues_the_trace_its_headers_carry_and_starts_one_without() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let trace = "0af7651916cd43dd8448eb211c80319c";
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert(
+            "traceparent",
+            format!("00-{trace}-00f067aa0ba902b7-01").as_str(),
+        );
+        let exported = support::exported_by(|| {
+            drop(continuing(
+                tracing::info_span!(parent: None, "carried"),
+                Some(&headers),
+            ));
+            drop(continuing(tracing::info_span!(parent: None, "bare"), None));
+        });
+        assert_eq!(
+            exported.span("carried").span_context.trace_id().to_string(),
+            trace
+        );
+        assert_ne!(
+            exported.span("bare").span_context.trace_id().to_string(),
+            trace
+        );
+        assert_eq!(
+            exported.span("bare").parent_span_id,
+            opentelemetry::trace::SpanId::INVALID
+        );
+    }
+
+    #[test]
+    fn a_linked_span_starts_its_own_trace_and_links_the_one_its_headers_carry() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let (trace, span) = ("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7");
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("traceparent", format!("00-{trace}-{span}-01").as_str());
+        let exported = support::exported_by(|| {
+            drop(linked(
+                tracing::info_span!(parent: None, "carried"),
+                Some(&headers),
+            ));
+            drop(linked(tracing::info_span!(parent: None, "bare"), None));
+        });
+        let carried = exported.span("carried");
+        assert_ne!(carried.span_context.trace_id().to_string(), trace);
+        assert_eq!(
+            carried.parent_span_id,
+            opentelemetry::trace::SpanId::INVALID
+        );
+        let links: Vec<(String, String)> = carried
+            .links
+            .iter()
+            .map(|link| {
+                (
+                    link.span_context.trace_id().to_string(),
+                    link.span_context.span_id().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(links, [(trace.to_string(), span.to_string())]);
+        assert!(exported.span("bare").links.is_empty());
+    }
 
     #[test]
     fn api_paths_keep_method_and_collapse_ids() {

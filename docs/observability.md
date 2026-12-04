@@ -61,12 +61,13 @@ A scope may name less than all five: one that names a tenant alone carries `cuff
 | A poll or retry of a job (`/svc/{tenant}/_jobs/{id}`) | `request` | the tenant alone | none |
 | A guest handler, wherever it runs | `wasm_handler` | the service, the version of the module, the handler | `route`, `hook`, `subscription`, `schedule`, `sse_reducer`, `on_migrate`, `job` or `worker_route` |
 | A subscription message, a schedule fire | `subscription`, `schedule` | the service, its version, the handler | `subscription`, `schedule` |
+| A message an event stream's reducer handles | `sse_event` | the service, the handler | `sse_reducer` |
 | A job a worker runs for a route, an after-hook, a long-running job | `worker_job` | the service, the job's version, the handler | `worker_route`, `hook`, `job` |
 | A backup or restore job | `backup_job` | the service | `job` |
 | A pass of a tenant's outbox relay that has rows to relay | `outbox_relay` | the tenant alone | none |
 | What a runner's child prints (a web app, a native service) | `child_output` | the service and its version | `child` |
 
-The Span column is the span's name on stdout (`span.name`). Tempo and the span metrics show its exported name: a request's [route name](#span-and-route-names); `{tenant}/{service}/{handler}` for a subscription message and a schedule fire; and `worker/sync`, `worker/async` or `worker/long` for a worker's job, whose handler is in `cufflink.handler`. The other spans are exported under the name in the table.
+The Span column is the span's name on stdout (`span.name`). Tempo and the span metrics show its exported name: a request's [route name](#span-and-route-names); `{tenant}/{service}/{handler}` for a subscription message, a schedule fire and a reduced event-stream message; and `worker/sync`, `worker/async` or `worker/long` for a worker's job, whose handler is in `cufflink.handler`. The other spans are exported under the name in the table.
 
 Everything a handler does (its queries, fetches, publishes, service and extension calls) and every line it logs, the guest's `[wasm]` lines included, is under one of these spans and so carries its scope. A service call another service's guest makes is its callee's from the callee's `request` span on, in the caller's trace: the call carries the caller's `traceparent`, over HTTP and in process alike, and a `traceparent` or `tracestate` a guest sets on a call itself is dropped.
 
@@ -89,7 +90,24 @@ A log record exported over OTLP carries the trace id and the span id of the span
 
 ### One trace per message
 
-A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
+A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A message an event stream's reducer handles always starts a trace of its own and links to the publisher's: every open stream reduces the same message, so continuing the publisher's trace would add a span to it for each stream. The `sse_event` span covers the reducer alone, not the events' delivery to the client, and a reducer that fails or answers a state over its limit marks it as an error. An event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
+
+### Tasks that run as long as their binary
+
+A task that runs for as long as its binary, or as long as a deployment, a child or an event stream it serves, is not a unit of work, so it starts no trace. It is spawned with `Shutdown::spawn_loop`, under a root `{"name":"task",…}` span whose target is `cufflink::untraced` (`cufflink_telemetry::UNTRACED`). No span of that target is exported. The span has no parent, so the loop never joins the trace of whatever started it, and it frames the loop's stdout lines. A line the loop logs outside any other span carries no trace id, and a span the loop opens starts a trace of its own. Work that ends, such as a hook, an outbox write, a delivery, a job or a deploy, is spawned with `Shutdown::spawn` and stays in its caller's trace.
+
+What such a loop does is traced as the unit of work it is, under a span opened with `parent: None`, so the span is a root whatever encloses it. A pass that finds nothing to do exports no span, and a failure is logged in its span and marks it as an error:
+
+- a reload a change notification brings is a `reload` span; the periodic reload is not traced;
+- the consumer reconciler traces what it does or fails to do for a service (starting, restarting or recreating its consumers, a failure, a bound durable gone from the server, a subscription outside its tenant) as a `reconcile` span naming the tenant and the service. A service waiting out its retry delay logs nothing and exports nothing. A pass that fails before reaching a service logs its failure in a `reconcile` span naming neither;
+- a deploy-ready message is a `deploy_ready` span, which continues the deploy's trace;
+- a web runner's deploy and undeploy events are `deploy_event` and `undeploy_event` spans;
+- an extension runner's pass is a `reconcile` span when it starts or stops a child, cannot read what should run, finds a deployment it cannot run, or first finds its key refused, whatever woke it;
+- an event stream that closes because more messages arrived than it can buffer logs that in an `sse_close` span of its own, naming the reason.
+
+So a trace ends when the work it records ends, and every trace id a line carries names spans that are exported.
+
+These tasks used to run under spans with the target `cufflink_shutdown`. A `RUST_LOG` directive that names `cufflink_shutdown` no longer matches them; name `cufflink::untraced` instead.
 
 ### stdout
 
@@ -262,7 +280,7 @@ Tempo derives these from the spans it receives, so a tenant's service has reques
 | `traces_spanmetrics_calls_total`, `traces_spanmetrics_latency` (histogram) | `service_namespace` (the tenant), `service`, `service_version`, `span_name`, `span_kind`, `status_code`, `cufflink_kind` |
 | `traces_service_graph_request_total` and its latency histograms | `client`, `server`, `service_namespace` |
 
-The spans a service is entered by are those of kind `SPAN_KIND_SERVER` (a request) and `SPAN_KIND_CONSUMER` (a message, a schedule's fire, a worker's job); their `span_name` is the [route name](#span-and-route-names) for a request, `{tenant}/{service}/{handler}` for a message and a schedule's fire, and `worker/sync`, `worker/async` or `worker/long` for a worker's job (its handler is `cufflink_handler`, not a `span_name`). The latency histogram's buckets (`traces_spanmetrics_latency_bucket`) carry exemplars, each the `traceID` of a request; the Prometheus datasource links that label to Tempo. Spans that carry no service scope are counted under their binary (`service="cufflink-platform"`, no `service_namespace`).
+The spans a service is entered by are those of kind `SPAN_KIND_SERVER` (a request) and `SPAN_KIND_CONSUMER` (a message, a schedule's fire, a worker's job); their `span_name` is the [route name](#span-and-route-names) for a request, `{tenant}/{service}/{handler}` for a message, a schedule's fire and a reduced event-stream message, and `worker/sync`, `worker/async` or `worker/long` for a worker's job (its handler is `cufflink_handler`, not a `span_name`). The latency histogram's buckets (`traces_spanmetrics_latency_bucket`) carry exemplars, each the `traceID` of a request; the Prometheus datasource links that label to Tempo. Spans that carry no service scope are counted under their binary (`service="cufflink-platform"`, no `service_namespace`).
 
 ### Dashboards
 

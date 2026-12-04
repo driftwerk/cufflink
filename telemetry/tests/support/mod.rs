@@ -9,9 +9,10 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use tracing::Subscriber;
+use tracing::{Span, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::{EnvFilter, Registry};
 
 #[derive(Debug)]
 struct Kept<T>(Arc<Mutex<Vec<T>>>);
@@ -99,8 +100,37 @@ pub fn subscriber() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
     )
 }
 
+// A callsite first hit on another test's thread while this test's dispatcher registers can cache
+// Interest::never and lose its events here; a global default that is always undecided rules that out.
+pub fn scoped() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
+    static UNDECIDED: std::sync::Once = std::sync::Once::new();
+    UNDECIDED.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(Undecided);
+    });
+    subscriber()
+}
+
+struct Undecided;
+
+impl Subscriber for Undecided {
+    fn register_callsite(&self, _: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 pub fn exported_by(run: impl FnOnce()) -> Exported {
-    let (subscriber, sinks) = subscriber();
+    let (subscriber, sinks) = scoped();
     tracing::subscriber::with_default(subscriber, run);
     sinks.exported()
 }
@@ -234,4 +264,30 @@ pub fn pairs(scope: &[(&str, &str)]) -> Vec<(String, String)> {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Framing {
+    pub name: &'static str,
+    pub target: &'static str,
+    pub root: bool,
+}
+
+pub fn framing(span: &Span) -> Option<Framing> {
+    span.with_subscriber(|(id, dispatch)| {
+        let span = dispatch.downcast_ref::<Registry>()?.span(id)?;
+        Some(Framing {
+            name: span.name(),
+            target: span.metadata().target(),
+            root: span.parent().is_none(),
+        })
+    })
+    .flatten()
+}
+
+pub fn is_a_root_under_a_task(open: impl FnOnce() -> Span) -> bool {
+    tracing::subscriber::with_default(Registry::default(), || {
+        let _task = tracing::info_span!("task", task = "listener").entered();
+        framing(&open()).is_some_and(|framing| framing.root)
+    })
 }

@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::Notify;
+use tracing::Instrument;
 
 pub const PUBLISH_TIMEOUT_ENV: &str = "NATS_PUBLISH_TIMEOUT_MS";
 pub const STREAM_REPLICAS_ENV: &str = "NATS_STREAM_REPLICAS";
@@ -547,7 +548,7 @@ pub fn spawn_reload_loop<F, Fut>(
         let nats = nats.clone();
         async move { nats.subscribe(subject).await }
     };
-    shutdown.spawn(
+    shutdown.spawn_loop(
         task,
         reload_loop(
             shutdown.token(),
@@ -624,7 +625,7 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
             _ = tokio::time::sleep_until(resubscribe_at), if !listening => Wake::Resubscribe,
             _ = ticker.tick() => Wake::Tick,
         };
-        match wake {
+        let reloading = match wake {
             Wake::Resubscribe => continue,
             Wake::SubscriptionEnded => {
                 tracing::warn!(task, subject, "Change subscription ended; resubscribing");
@@ -632,19 +633,89 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
                 resubscribe_at = tokio::time::Instant::now();
                 continue;
             }
-            Wake::Notified => tracing::info!(task, "Change notification received, reloading"),
-            Wake::Tick => {}
-        }
+            Wake::Notified => {
+                let span = tracing::info_span!(parent: None, "reload", task);
+                span.in_scope(|| tracing::info!(task, "Change notification received, reloading"));
+                span
+            }
+            Wake::Tick => tracing::Span::none(),
+        };
         if let Some(subscriber) = subscriber.as_mut() {
             drain_ready(subscriber);
         }
-        reload().await;
+        reload().instrument(reloading).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn first_reload_framed(
+        interval: Duration,
+        notified: bool,
+    ) -> Option<crate::telemetry::support::Framing> {
+        let _registry = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let (notify, notifications) = tokio::sync::mpsc::unbounded_channel();
+        if notified {
+            notify.send(()).expect("the loop listens");
+        }
+        let mut changes = Some(tokio_stream::wrappers::UnboundedReceiverStream::new(
+            notifications,
+        ));
+        let (reloaded, mut reloads) = tokio::sync::mpsc::unbounded_channel();
+        let token = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(
+            reload_loop(
+                token.clone(),
+                ReloadSource {
+                    task: "test",
+                    subject: "test.changed",
+                    interval,
+                },
+                move || std::future::ready(changes.take().ok_or("subscribed once")),
+                move || {
+                    let reloaded = reloaded.clone();
+                    async move {
+                        let _ = reloaded
+                            .send(crate::telemetry::support::framing(&tracing::Span::current()));
+                    }
+                },
+            )
+            .instrument(tracing::info_span!(
+                target: cufflink_telemetry::UNTRACED,
+                parent: None,
+                "task",
+                task = "test"
+            )),
+        );
+        let framed = reloads.recv().await.flatten();
+        token.cancel();
+        task.await.expect("loop ends on cancel");
+        drop(notify);
+        framed
+    }
+
+    #[tokio::test]
+    async fn a_notified_reload_is_a_unit_of_work_and_a_timed_one_is_not() {
+        use crate::telemetry::support::Framing;
+        assert_eq!(
+            first_reload_framed(Duration::from_secs(3600), true).await,
+            Some(Framing {
+                name: "reload",
+                target: module_path!().trim_end_matches("::tests"),
+                root: true,
+            })
+        );
+        assert_eq!(
+            first_reload_framed(Duration::from_millis(20), false).await,
+            Some(Framing {
+                name: "task",
+                target: cufflink_telemetry::UNTRACED,
+                root: true,
+            })
+        );
+    }
 
     #[tokio::test]
     async fn the_reload_timer_runs_while_subscribing_keeps_failing() {

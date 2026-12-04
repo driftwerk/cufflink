@@ -89,8 +89,31 @@ impl Shutdown {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.tracker
-            .spawn(fut.instrument(tracing::info_span!("task", task = name)))
+        self.track(fut, tracing::info_span!("task", task = name))
+    }
+
+    pub fn spawn_loop<F>(&self, name: &'static str, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.track(
+            fut,
+            tracing::info_span!(
+                target: cufflink_telemetry::UNTRACED,
+                parent: None,
+                "task",
+                task = name
+            ),
+        )
+    }
+
+    fn track<F>(&self, fut: F, span: tracing::Span) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tracker.spawn(fut.instrument(span))
     }
 
     pub async fn drain_tasks(&self) -> DrainOutcome {
@@ -208,6 +231,10 @@ where
 }
 
 #[cfg(test)]
+#[path = "../../telemetry/tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -256,6 +283,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_waits_for_a_loop_to_finish_once_it_honours_the_token() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shutdown = Shutdown::new(Duration::from_secs(5));
+        let (token, finished) = (shutdown.token(), Arc::new(AtomicBool::new(false)));
+        shutdown.spawn_loop("polite", {
+            let finished = Arc::clone(&finished);
+            async move {
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        });
+        shutdown.trigger();
+        assert_eq!(shutdown.drain_tasks().await, DrainOutcome::Completed);
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn drain_times_out_on_a_task_that_ignores_the_token() {
         let shutdown = Shutdown::new(Duration::from_millis(100));
         shutdown.spawn("stubborn", std::future::pending::<()>());
@@ -288,6 +333,32 @@ mod tests {
         let shutdown = Shutdown::new(Duration::from_secs(1));
         let handle = shutdown.spawn("answer", async { 42 });
         assert_eq!(handle.await.ok(), Some(42));
+    }
+
+    #[tokio::test]
+    async fn a_loop_runs_detached_and_untraced_while_work_joins_its_caller() {
+        let _registry = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let shutdown = Shutdown::new(Duration::from_secs(1));
+        let framed = || async { crate::support::framing(&tracing::Span::current()) };
+        let (work, looping) = tracing::info_span!("request").in_scope(|| {
+            (
+                shutdown.spawn("work", framed()),
+                shutdown.spawn_loop("loop", framed()),
+            )
+        });
+        let framing = |target, root| crate::support::Framing {
+            name: "task",
+            target,
+            root,
+        };
+        assert_eq!(
+            work.await.ok().flatten(),
+            Some(framing(env!("CARGO_CRATE_NAME"), false))
+        );
+        assert_eq!(
+            looping.await.ok().flatten(),
+            Some(framing(cufflink_telemetry::UNTRACED, true))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

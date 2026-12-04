@@ -481,7 +481,7 @@ async fn run(state: Arc<AppState>) {
 
 pub fn start(state: Arc<AppState>) {
     let shutdown = state.shutdown.clone();
-    shutdown.spawn("webhook_delivery", run(state));
+    shutdown.spawn_loop("webhook_delivery", run(state));
 }
 
 #[cfg(test)]

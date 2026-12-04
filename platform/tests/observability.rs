@@ -357,6 +357,25 @@ fn whole(id: &str) -> String {
     format!("{id:0>32}")
 }
 
+fn span_ids(trace: &Value) -> BTreeSet<String> {
+    use base64::Engine as _;
+    trace["batches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|batch| batch["scopeSpans"].as_array().into_iter().flatten())
+        .flat_map(|scope| scope["spans"].as_array().into_iter().flatten())
+        .filter_map(|span| span["spanId"].as_str())
+        .map(|id| {
+            base64::engine::general_purpose::STANDARD
+                .decode(id)
+                .ok()
+                .filter(|bytes| bytes.len() == 8)
+                .map_or_else(|| id.to_ascii_lowercase(), hex::encode)
+        })
+        .collect()
+}
+
 fn resources(trace: &Value) -> BTreeSet<BTreeMap<String, String>> {
     trace["batches"]
         .as_array()
@@ -463,6 +482,23 @@ async fn what_belongs_to_no_service_stays_the_binarys(w: &World) {
     for stream in &streams {
         assert_eq!(label(stream, "service_namespace"), None, "{stream}");
         assert_eq!(label(stream, "cufflink_component"), Some("platform"));
+    }
+    let traced: BTreeMap<&str, BTreeSet<String>> = streams
+        .iter()
+        .filter_map(|stream| Some((label(stream, "trace_id")?, label(stream, "span_id")?)))
+        .fold(BTreeMap::new(), |mut traced, (trace, span)| {
+            traced.entry(trace).or_default().insert(span.to_string());
+            traced
+        });
+    assert!(!traced.is_empty(), "the platform's work is traced");
+    for (trace, lines) in traced {
+        w.shown(
+            &format!("the spans {lines:?} of the trace {trace} the platform's lines carry"),
+            w.tempo(&format!("traces/{trace}")),
+            &[],
+            |answer| span_ids(answer).is_superset(&lines).then_some(()),
+        )
+        .await;
     }
 
     let scoped = format!(

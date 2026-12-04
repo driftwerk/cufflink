@@ -42,5 +42,8 @@ uuid = { workspace = true }
 base64 = { workspace = true }
 cufflink-test-guests = { workspace = true }
 cufflink-testkit = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
