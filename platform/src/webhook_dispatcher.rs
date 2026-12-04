@@ -23,7 +23,7 @@ pub(crate) const RESPONSE_READ_CAP: u64 = 64 * 1024;
 
 pub fn start(state: Arc<AppState>) {
     let shutdown = state.shutdown.clone();
-    shutdown.spawn("webhook_dispatcher", dispatch_loop(state));
+    shutdown.spawn_loop("webhook_dispatcher", dispatch_loop(state));
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -17,10 +17,11 @@ use scope::{ScopeLayer, ScopeLogProcessor, ScopeSpanProcessor};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::{info, warn, Subscriber};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{EnvFilter, Layer};
 
 pub const DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 900.0,
@@ -39,6 +40,8 @@ pub const BYTE_BUCKETS: &[f64] = &[
 ];
 
 pub const COMPONENT: &str = "cufflink.component";
+
+pub const UNTRACED: &str = "cufflink::untraced";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Component {
@@ -186,6 +189,7 @@ where
             tracing_opentelemetry::layer()
                 .with_tracer(provider.tracer(component.service_name()))
                 .with_context_activation(false)
+                .with_filter(filter_fn(|metadata| metadata.target() != UNTRACED))
         }));
     (subscriber, Providers { tracer, logger })
 }

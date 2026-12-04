@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{error, info, warn, Instrument};
 
 pub const SETTLE_WITHIN: Duration = Duration::from_secs(10);
 const RETRY_INITIAL: Duration = Duration::from_secs(1);
@@ -318,7 +318,7 @@ impl ConsumerReconciler {
         state
             .shutdown
             .clone()
-            .spawn("consumer_reconciler", run(state, inner));
+            .spawn_loop("consumer_reconciler", run(state, inner));
     }
 }
 
@@ -336,7 +336,7 @@ async fn run(state: Arc<AppState>, inner: Arc<Inner>) {
         let ended = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            ended = pass(&state, &mut memory) => ended,
+            ended = pass(&state, &mut memory).instrument(tracing::info_span!("reconcile")) => ended,
         };
         metrics::counter!(
             "cufflink_consumer_reconcile_runs_total",

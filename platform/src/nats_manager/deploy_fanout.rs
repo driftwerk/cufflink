@@ -63,7 +63,7 @@ pub fn start_listener(
     };
 
     let token = shutdown.token();
-    shutdown.spawn("deploy_fanout", async move {
+    shutdown.spawn_loop("deploy_fanout", async move {
         let mut subscriber = match nats.subscribe(DEPLOY_READY_SUBJECT).await {
             Ok(s) => s,
             Err(e) => {

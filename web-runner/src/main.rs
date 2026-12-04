@@ -97,11 +97,11 @@ async fn main() -> eyre::Result<()> {
             "WEB_POLL_SECS is ignored: WEB_RECONCILE_SECS is set"
         );
     }
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "web_converge",
         converger.clone().converging(shutdown.token()),
     );
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "web_reconcile",
         converger
             .clone()
@@ -111,7 +111,7 @@ async fn main() -> eyre::Result<()> {
     let (deploys, undeploys) = source.subjects();
     let nats_sub = nats.subscribe(deploys.clone()).await?;
     let listening = Arc::new(AtomicBool::new(true));
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "deploy_events",
         handle_deploy_events(
             nats_sub,
@@ -122,7 +122,7 @@ async fn main() -> eyre::Result<()> {
         ),
     );
     let nats_unsub = nats.subscribe(undeploys.clone()).await?;
-    shutdown.spawn(
+    shutdown.spawn_loop(
         "undeploy_events",
         handle_undeploy_events(nats_unsub, undeploys, apps.clone(), shutdown.token()),
     );

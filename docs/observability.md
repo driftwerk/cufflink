@@ -91,6 +91,10 @@ A log record exported over OTLP carries the trace id and the span id of the span
 
 A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
 
+### Tasks that run as long as their binary
+
+A task that runs for as long as its binary does (a reload loop, the consumer reconciler, the scheduler, the outbox relay and its supervisor, the webhook loops, a runner's reconcilers, a child's supervision) is not a unit of work, so it starts no trace. Its `{"name":"task",…}` span frames its stdout lines and is never exported, a line it logs outside any other span carries no trace id, and a span it opens starts a trace of its own: each reload and each reconcile pass is one. A trace therefore ends when the work it records ends, and every trace id a line carries names spans that are exported. Such a span has the target `cufflink::untraced` (`cufflink_telemetry::UNTRACED`), and no span of that target is exported.
+
 ### stdout
 
 The JSON lines keep their shape: `timestamp`, `level`, `fields`, `target`, `span` and `spans`, and every event field. Two things differ from v0.29:

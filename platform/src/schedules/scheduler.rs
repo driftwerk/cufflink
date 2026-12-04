@@ -301,7 +301,7 @@ async fn load(state: &AppState, known: &LastFired) -> eyre::Result<Vec<Timetable
 }
 
 pub fn start(state: Arc<AppState>) {
-    state.shutdown.clone().spawn("scheduler", run(state));
+    state.shutdown.clone().spawn_loop("scheduler", run(state));
 }
 
 async fn run(state: Arc<AppState>) {

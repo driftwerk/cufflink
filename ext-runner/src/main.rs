@@ -83,7 +83,7 @@ async fn main() -> eyre::Result<()> {
         .await?,
     );
     let reconciled = Arc::new(AtomicBool::new(false));
-    let reconciler = shutdown.spawn("ext_reconcile", {
+    let reconciler = shutdown.spawn_loop("ext_reconcile", {
         let (fleet, reconciled, stop) = (fleet.clone(), reconciled.clone(), shutdown.token());
         async move { fleet.run(events, &reconciled, stop).await }
     });

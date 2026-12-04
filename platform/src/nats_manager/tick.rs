@@ -74,7 +74,7 @@ pub async fn setup_stream(js: &jetstream::Context) -> eyre::Result<()> {
 
 pub fn start_publisher(nats: Client, shutdown: &Shutdown) {
     let token = shutdown.token();
-    shutdown.spawn("tick_publisher", async move {
+    shutdown.spawn_loop("tick_publisher", async move {
         let start = next_boundary_after(SystemTime::now(), TickPeriod::OneMin.as_secs());
         let mut interval = tokio::time::interval_at(instant_at(start), POLL_PERIOD);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

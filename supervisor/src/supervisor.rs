@@ -135,7 +135,7 @@ impl<R: Runner> Supervisor<R> {
         let admitted = {
             let mut table = locked(&self.table);
             claim.hand_over();
-            let supervisor = self.shutdown.spawn(
+            let supervisor = self.shutdown.spawn_loop(
                 R::SUPERVISOR_TASK,
                 supervise(
                     child,
@@ -233,7 +233,7 @@ impl<R: Runner> Supervisor<R> {
         key: &R::Key,
         info: &R::Info,
     ) {
-        self.shutdown.spawn(
+        self.shutdown.spawn_loop(
             R::OUTPUT_TASK,
             forward_output(
                 output,

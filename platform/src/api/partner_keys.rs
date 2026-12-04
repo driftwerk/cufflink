@@ -91,7 +91,7 @@ async fn record_active(pool: &deadpool_postgres::Pool) {
 
 pub fn spawn_active_gauge(pool: deadpool_postgres::Pool, shutdown: &Shutdown) {
     let token = shutdown.token();
-    shutdown.spawn("partner_keys_active", async move {
+    shutdown.spawn_loop("partner_keys_active", async move {
         loop {
             record_active(&pool).await;
             tokio::select! {

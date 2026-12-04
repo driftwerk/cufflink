@@ -1,7 +1,7 @@
 mod support;
 
 use cufflink_telemetry::scope::{HANDLER, KIND, SERVICE, TENANT, VERSION};
-use cufflink_telemetry::{scopable_span, scoped_span, Kind, Scope};
+use cufflink_telemetry::{scopable_span, scoped_span, Kind, Scope, UNTRACED};
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use opentelemetry::Context;
 use serde_json::{json, Value};
@@ -376,6 +376,51 @@ fn a_log_under_a_task_span_carries_its_message_spans_trace() {
         log_trace(exported.log("in the published message")),
         Some(published)
     );
+}
+
+#[test]
+fn an_untraced_span_frames_its_lines_and_starts_no_trace() {
+    let exported = exported_by(|| {
+        let _loop = info_span!(target: UNTRACED, "task", task = "reconciler").entered();
+        info!("between passes");
+        info_span!("pass").in_scope(|| {
+            info!("in the pass");
+            info_span!("db.query").in_scope(|| info!("in the pass's query"));
+        });
+        info_span!("next pass").in_scope(|| info!("in the next pass"));
+    });
+
+    assert!(exported.spans.iter().all(|span| span.name != "task"));
+    assert_eq!(log_trace(exported.log("between passes")), None);
+    assert_eq!(
+        exported.line("between passes")["span"],
+        json!({"name": "task", "task": "reconciler"})
+    );
+    let (pass, next) = (exported.span("pass"), exported.span("next pass"));
+    assert_eq!(pass.parent_span_id, SpanId::INVALID);
+    assert_eq!(next.parent_span_id, SpanId::INVALID);
+    assert_ne!(span_trace(pass).0, span_trace(next).0);
+    assert_eq!(
+        log_trace(exported.log("in the pass")),
+        Some(span_trace(pass))
+    );
+    assert_eq!(
+        log_trace(exported.log("in the pass's query")),
+        Some(span_trace(exported.span("db.query")))
+    );
+    assert_eq!(span_trace(exported.span("db.query")).0, span_trace(pass).0);
+    assert_eq!(
+        log_trace(exported.log("in the next pass")),
+        Some(span_trace(next))
+    );
+    assert!(exported
+        .logs
+        .iter()
+        .filter_map(log_trace)
+        .all(|stamped| exported
+            .spans
+            .iter()
+            .any(|span| span_trace(span) == stamped)));
 }
 
 fn without_timestamp(line: &Value) -> Value {

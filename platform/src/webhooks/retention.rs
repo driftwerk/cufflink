@@ -23,7 +23,7 @@ pub async fn sweep(pool: &deadpool_postgres::Pool, retention: Duration) -> eyre:
 pub fn start(state: Arc<AppState>) {
     let token = state.shutdown.token();
     let shutdown = state.shutdown.clone();
-    shutdown.spawn("webhook_delivery_retention", async move {
+    shutdown.spawn_loop("webhook_delivery_retention", async move {
         loop {
             match sweep(&state.platform_db, state.config.webhook_delivery.retention).await {
                 Ok(0) => {}

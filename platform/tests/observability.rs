@@ -464,6 +464,25 @@ async fn what_belongs_to_no_service_stays_the_binarys(w: &World) {
         assert_eq!(label(stream, "service_namespace"), None, "{stream}");
         assert_eq!(label(stream, "cufflink_component"), Some("platform"));
     }
+    let traced: BTreeSet<&str> = streams
+        .iter()
+        .filter_map(|stream| label(stream, "trace_id"))
+        .collect();
+    assert!(!traced.is_empty(), "the platform's work is traced");
+    for trace in traced {
+        w.shown(
+            &format!("the trace {trace} a platform line carries"),
+            w.tempo(&format!("traces/{trace}")),
+            &[],
+            |answer| {
+                answer["batches"]
+                    .as_array()
+                    .filter(|batches| !batches.is_empty())
+                    .map(drop)
+            },
+        )
+        .await;
+    }
 
     let scoped = format!(
         r#"{{service_namespace=~".+", deployment_environment_name="{}"}}"#,

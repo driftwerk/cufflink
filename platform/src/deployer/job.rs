@@ -129,7 +129,7 @@ impl Job {
 pub fn start_sweep(state: &AppState) {
     let (pool, shutdown) = (state.platform_db.clone(), state.shutdown.clone());
     let retention = state.config.deploy_job_retention;
-    state.shutdown.spawn("deploy_sweep", async move {
+    state.shutdown.spawn_loop("deploy_sweep", async move {
         let mut every = tokio::time::interval(SWEEP);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

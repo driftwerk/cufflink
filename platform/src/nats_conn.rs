@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::Notify;
+use tracing::Instrument;
 
 pub const PUBLISH_TIMEOUT_ENV: &str = "NATS_PUBLISH_TIMEOUT_MS";
 pub const STREAM_REPLICAS_ENV: &str = "NATS_STREAM_REPLICAS";
@@ -547,7 +548,7 @@ pub fn spawn_reload_loop<F, Fut>(
         let nats = nats.clone();
         async move { nats.subscribe(subject).await }
     };
-    shutdown.spawn(
+    shutdown.spawn_loop(
         task,
         reload_loop(
             shutdown.token(),
@@ -638,13 +639,41 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
         if let Some(subscriber) = subscriber.as_mut() {
             drain_ready(subscriber);
         }
-        reload().await;
+        reload()
+            .instrument(tracing::info_span!("reload", task))
+            .await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_reload_runs_in_a_reload_span() {
+        let _registry = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let (reloaded, mut reloads) = tokio::sync::mpsc::unbounded_channel();
+        let token = tokio_util::sync::CancellationToken::new();
+        let task = tokio::spawn(reload_loop(
+            token.clone(),
+            ReloadSource {
+                task: "test",
+                subject: "test.changed",
+                interval: Duration::from_millis(20),
+            },
+            || async { Err::<futures_util::stream::Pending<()>, _>("no NATS") },
+            move || {
+                let reloaded = reloaded.clone();
+                async move {
+                    let _ = reloaded.send(tracing::Span::current().metadata().map(|m| m.name()));
+                }
+            },
+        ));
+        let spans = [reloads.recv().await, reloads.recv().await];
+        token.cancel();
+        task.await.expect("loop ends on cancel");
+        assert_eq!(spans, [Some(Some("reload")), Some(Some("reload"))]);
+    }
 
     #[tokio::test]
     async fn the_reload_timer_runs_while_subscribing_keeps_failing() {
