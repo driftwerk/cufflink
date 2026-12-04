@@ -52,6 +52,7 @@ pub fn forgotten(holds: &HashMap<Uuid, Hold>, desired: &Desired) -> Vec<Uuid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deployment::Unreadable;
     use crate::restart::{Failure, Wait};
     use std::time::Duration;
 
@@ -79,7 +80,15 @@ mod tests {
             run: by_id(&run),
             unreadable: unreadable
                 .iter()
-                .map(|id| (Uuid::from_u128(*id), ("acme".into(), format!("ext-{id}"))))
+                .map(|id| {
+                    (
+                        Uuid::from_u128(*id),
+                        Unreadable {
+                            names: ("acme".into(), format!("ext-{id}")),
+                            reason: "it records no binary size".into(),
+                        },
+                    )
+                })
                 .collect(),
         }
     }

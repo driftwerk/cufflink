@@ -92,16 +92,29 @@ pub fn start_listener(
 }
 
 fn deploy_ready_span(headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
-    crate::telemetry::continuing(tracing::info_span!(parent: None, "deploy_ready"), headers)
+    crate::telemetry::continuing(
+        tracing::info_span!(
+            parent: None,
+            "deploy_ready",
+            otel.status_code = tracing::field::Empty
+        ),
+        headers,
+    )
+}
+
+fn unwarmed(report: impl FnOnce()) {
+    crate::telemetry::failing(&tracing::Span::current(), report);
+}
+
+fn decoded(msg: &async_nats::Message) -> Option<DeployReady> {
+    serde_json::from_slice(&msg.payload)
+        .inspect_err(|e| unwarmed(|| warn!(error = %e, "Failed to decode deploy-ready event")))
+        .ok()
 }
 
 async fn prewarm(db: &deadpool_postgres::Pool, engine: &WasmEngine, msg: &async_nats::Message) {
-    let event: DeployReady = match serde_json::from_slice(&msg.payload) {
-        Ok(event) => event,
-        Err(e) => {
-            warn!(error = %e, "Failed to decode deploy-ready event");
-            return;
-        }
+    let Some(event) = decoded(msg) else {
+        return;
     };
     let expected = match crate::repo::deployments::execution_context(
         db,
@@ -112,15 +125,17 @@ async fn prewarm(db: &deadpool_postgres::Pool, engine: &WasmEngine, msg: &async_
     {
         Ok(Some(context)) => context.wasm_hash,
         Ok(None) => {
-            warn!(
-                service = %event.service_name,
-                version = event.version,
-                "Deploy-ready event for an unknown deployment"
-            );
+            unwarmed(|| {
+                warn!(
+                    service = %event.service_name,
+                    version = event.version,
+                    "Deploy-ready event for an unknown deployment"
+                )
+            });
             return;
         }
         Err(e) => {
-            warn!(error = %e, "Deployment lookup for deploy-ready event failed");
+            unwarmed(|| warn!(error = %e, "Deployment lookup for deploy-ready event failed"));
             return;
         }
     };
@@ -133,11 +148,13 @@ async fn prewarm(db: &deadpool_postgres::Pool, engine: &WasmEngine, msg: &async_
             version = event.version,
             "Pre-warmed WASM module from fan-out"
         ),
-        None => error!(
-            service = %event.service_name,
-            version = event.version,
-            "WASM module not retrievable after deploy-ready event"
-        ),
+        None => unwarmed(|| {
+            error!(
+                service = %event.service_name,
+                version = event.version,
+                "WASM module not retrievable after deploy-ready event"
+            )
+        }),
     }
 }
 
@@ -150,5 +167,33 @@ mod tests {
         assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
             deploy_ready_span(None)
         }));
+    }
+
+    #[test]
+    fn a_deploy_ready_message_that_warms_nothing_is_an_error_trace_holding_its_line() {
+        use crate::telemetry::support::{exported_by, log_trace, span_trace};
+        let message = async_nats::Message {
+            subject: DEPLOY_READY_SUBJECT.into(),
+            reply: None,
+            payload: "not an event".into(),
+            headers: None,
+            status: None,
+            description: None,
+            length: 12,
+        };
+        let exported = exported_by(|| {
+            assert!(deploy_ready_span(None)
+                .in_scope(|| decoded(&message))
+                .is_none());
+        });
+        let ready = exported.span("deploy_ready");
+        assert!(matches!(
+            ready.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert_eq!(
+            log_trace(exported.log("Failed to decode deploy-ready event")),
+            Some(span_trace(ready))
+        );
     }
 }

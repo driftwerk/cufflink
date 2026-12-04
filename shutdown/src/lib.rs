@@ -283,6 +283,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn drain_waits_for_a_loop_to_finish_once_it_honours_the_token() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let shutdown = Shutdown::new(Duration::from_secs(5));
+        let (token, finished) = (shutdown.token(), Arc::new(AtomicBool::new(false)));
+        shutdown.spawn_loop("polite", {
+            let finished = Arc::clone(&finished);
+            async move {
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        });
+        shutdown.trigger();
+        assert_eq!(shutdown.drain_tasks().await, DrainOutcome::Completed);
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn drain_times_out_on_a_task_that_ignores_the_token() {
         let shutdown = Shutdown::new(Duration::from_millis(100));
         shutdown.spawn("stubborn", std::future::pending::<()>());

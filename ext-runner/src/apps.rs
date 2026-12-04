@@ -45,7 +45,7 @@ impl Kept {
         let unreadable = desired
             .unreadable
             .values()
-            .map(|names| (names.clone(), None))
+            .map(|unreadable| (unreadable.names.clone(), None))
             .collect();
         Self(desired.run.values().chain(running).fold(
             unreadable,
@@ -112,6 +112,7 @@ pub fn prune(apps_dir: &Path, kept: &Kept, tenant: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deployment::Unreadable;
     use cufflink_supervisor::runner_api::{RunnerKey, RunnerTenant};
     use cufflink_supervisor::ArtifactCap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -168,7 +169,7 @@ mod tests {
                 .into_iter()
                 .map(|d| (d.service_id, d))
                 .collect(),
-            unreadable: [(Uuid::new_v4(), ("acme".to_string(), "ext-odd".to_string()))].into(),
+            unreadable: [(Uuid::new_v4(), unreadable("ext-odd"))].into(),
         };
         let running = [deployment("acme", "ext-pdf", "aaa")];
         prune(root.path(), &Kept::of(&desired, &running), "acme");
@@ -189,6 +190,13 @@ mod tests {
         assert!(!root.path().join("acme").exists(), "emptied dirs go too");
     }
 
+    fn unreadable(service: &str) -> Unreadable {
+        Unreadable {
+            names: ("acme".to_string(), service.to_string()),
+            reason: "it records no binary size".to_string(),
+        }
+    }
+
     #[test]
     fn an_unreadable_service_keeps_every_version() {
         let desired = Desired {
@@ -196,7 +204,7 @@ mod tests {
                 .into_iter()
                 .map(|d| (d.service_id, d))
                 .collect(),
-            unreadable: [(Uuid::new_v4(), ("acme".to_string(), "ext-pdf".to_string()))].into(),
+            unreadable: [(Uuid::new_v4(), unreadable("ext-pdf"))].into(),
         };
         let kept = Kept::of(&desired, &[]);
         assert!(kept.keeps("acme", "ext-pdf", "anything"));

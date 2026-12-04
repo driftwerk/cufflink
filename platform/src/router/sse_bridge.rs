@@ -305,17 +305,17 @@ impl Reduction {
 impl Reducer {
     async fn reduce(
         &self,
+        identity: &ServiceIdentity,
         state: &Value,
         message: &async_nats::Message,
     ) -> Result<(Reduction, Hold), String> {
-        let identity = self.service.identity();
         let mut held = self
             .state
             .wasm_engine
             .as_ref()
             .map_or_else(Hold::none, |engine| {
                 engine.hold(
-                    &identity,
+                    identity,
                     Class::Interactive,
                     &self.handler,
                     InvocationKind::SseReducer,
@@ -324,7 +324,7 @@ impl Reducer {
         let request = charged_guest_text(
             &self
                 .context
-                .request(&identity, &self.handler, state, message_json(message)),
+                .request(identity, &self.handler, state, message_json(message)),
             &mut held,
         )
         .map_err(|e| e.to_string())?;
@@ -441,7 +441,7 @@ impl Bridge {
         let keep_alive = spec.keep_alive;
         let (tx, rx) = mpsc::channel(32);
         let shutdown = state.shutdown.token();
-        state.shutdown.spawn("sse_bridge", async move {
+        state.shutdown.spawn_loop("sse_bridge", async move {
             let _slot = slot;
             let _active = Active::enter();
             let closed = run(subscriber, buffered, spec, reducer, &tx, shutdown).await;
@@ -467,12 +467,7 @@ async fn run(
         return Closed::Client;
     }
     if overflowed(buffered.len()) {
-        tracing::warn!(
-            buffered = buffered.len(),
-            "Event stream closed: more messages arrived while its handler ran than can be buffered"
-        );
-        buffered.iter().for_each(|_| counted("dropped"));
-        return Closed::Overflow;
+        return overflow(buffered.len());
     }
     let mut delivery = Delivery {
         state: spec.state,
@@ -514,6 +509,26 @@ async fn run(
     }
 }
 
+fn overflow(buffered: usize) -> Closed {
+    crate::telemetry::failing(&close_span(Closed::Overflow), || {
+        tracing::warn!(
+            buffered,
+            "Event stream closed: more messages arrived while its handler ran than can be buffered"
+        )
+    });
+    (0..buffered).for_each(|_| counted("dropped"));
+    Closed::Overflow
+}
+
+fn close_span(closed: Closed) -> tracing::Span {
+    tracing::info_span!(
+        parent: None,
+        "sse_close",
+        reason = closed.label(),
+        otel.status_code = tracing::field::Empty,
+    )
+}
+
 fn uncharged() -> Arc<Hold> {
     Arc::new(Hold::none())
 }
@@ -539,10 +554,22 @@ impl Delivery {
             let event = SseEvent::data_only(String::from_utf8_lossy(&message.payload).into_owned());
             return (!send_all(tx, &[event], &uncharged()).await).then_some(Closed::Client);
         };
-        let span = reduction_span(&reducer.service.identity(), &reducer.handler, message);
-        reduced(reducer, &mut self.state, message, tx)
-            .instrument(span)
-            .await
+        let identity = reducer.service.identity();
+        let span = reduction_span(&identity, &reducer.handler, message);
+        let reduction = reducer
+            .reduce(&identity, &self.state, message)
+            .instrument(span.clone())
+            .await;
+        let Reduced {
+            events,
+            hold,
+            closed,
+        } = settled(&reducer.handler, &span, &mut self.state, reduction)?;
+        drop(span);
+        if !send_all(tx, &events, &Arc::new(hold)).await {
+            return Some(Closed::Client);
+        }
+        closed
     }
 }
 
@@ -551,50 +578,66 @@ fn reduction_span(
     handler: &str,
     message: &async_nats::Message,
 ) -> tracing::Span {
-    crate::telemetry::continuing(
+    crate::telemetry::linked(
         scoped_span!(
             parent: None,
             "sse_event",
             identity.scope(None).running(Kind::SseReducer, handler),
             otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
             otel.kind = "consumer",
+            otel.status_code = tracing::field::Empty,
             messaging.subject = %message.subject,
         ),
         message.headers.as_ref(),
     )
 }
 
-async fn reduced(
-    reducer: &Reducer,
+struct Reduced {
+    events: Vec<SseEvent>,
+    hold: Hold,
+    closed: Option<Closed>,
+}
+
+fn settled(
+    handler: &str,
+    span: &tracing::Span,
     state: &mut Value,
-    message: &async_nats::Message,
-    tx: &Sender,
-) -> Option<Closed> {
-    match reducer.reduce(state, message).await {
-        Ok((reduction, hold)) => {
-            counted("reduced");
-            let Reduction {
+    reduction: Result<(Reduction, Hold), String>,
+) -> Option<Reduced> {
+    match reduction {
+        Ok((
+            Reduction {
                 events,
-                state: reduced,
+                state: next,
                 close,
-            } = reduction;
-            let reduced = state_fits(&reduced).then_some(reduced);
-            if !send_all(tx, &events, &Arc::new(hold)).await {
-                return Some(Closed::Client);
-            }
-            let Some(reduced) = reduced else {
-                tracing::warn!(
-                    handler = %reducer.handler,
-                    "Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"
-                );
-                return Some(Closed::Reducer);
+            },
+            hold,
+        )) => {
+            counted("reduced");
+            let closed = if state_fits(&next) {
+                *state = next;
+                close.then_some(Closed::Reducer)
+            } else {
+                crate::telemetry::failing(span, || {
+                    tracing::warn!(
+                        handler,
+                        "Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"
+                    )
+                });
+                Some(Closed::Reducer)
             };
-            *state = reduced;
-            close.then_some(Closed::Reducer)
+            Some(Reduced {
+                events,
+                hold,
+                closed,
+            })
         }
         Err(error) => {
             counted("reducer_error");
-            tracing::warn!(handler = %reducer.handler, %error, "Event-stream reducer failed; message dropped");
+            crate::telemetry::failing(
+                span,
+                || tracing::warn!(handler, %error, "Event-stream reducer failed; message dropped"),
+            );
             None
         }
     }
@@ -817,12 +860,115 @@ mod tests {
     }
 
     #[test]
-    fn a_reduced_message_starts_its_own_trace_under_its_stream() {
+    fn a_reduced_message_is_a_root_linked_to_the_trace_it_carries() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let (trace, parent) = ("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7");
+        let mut message = message("{}");
+        if let Some(headers) = message.headers.as_mut() {
+            headers.insert("traceparent", format!("00-{trace}-{parent}-01").as_str());
+        }
+        let mut state = json!({"seen": 0});
+        let exported =
+            reduced_under_a_request(&message, &mut state, Ok(reduction(json!({"seen": 1}))));
+        assert_eq!(state, json!({"seen": 1}));
+        let event = exported.span("sse_event");
+        assert_eq!(event.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+        assert_ne!(event.span_context.trace_id().to_string(), trace);
+        assert_eq!(
+            event
+                .links
+                .iter()
+                .map(|link| link.span_context.span_id().to_string())
+                .collect::<Vec<_>>(),
+            [parent]
+        );
+        assert_eq!(event.status, opentelemetry::trace::Status::Unset);
+    }
+
+    #[test]
+    fn a_failed_or_oversized_reduction_marks_its_message_as_an_error() {
+        use crate::telemetry::support::{log_trace, span_trace};
+        let mut state = json!({"seen": 0});
+        let failed = reduced_under_a_request(
+            &message("{}"),
+            &mut state,
+            Err("the reducer answered 500".into()),
+        );
+        let oversized = reduced_under_a_request(
+            &message("{}"),
+            &mut state,
+            Ok(reduction(json!("x".repeat(MAX_STATE_BYTES)))),
+        );
+        assert_eq!(state, json!({"seen": 0}));
+        for (exported, line) in [
+            (
+                &failed,
+                "Event-stream reducer failed; message dropped".to_string(),
+            ),
+            (
+                &oversized,
+                format!("Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"),
+            ),
+        ] {
+            let event = exported.span("sse_event");
+            assert!(matches!(
+                event.status,
+                opentelemetry::trace::Status::Error { .. }
+            ));
+            assert_eq!(log_trace(exported.log(&line)), Some(span_trace(event)));
+        }
+    }
+
+    #[test]
+    fn an_overflowing_stream_closes_in_an_error_trace_of_its_own() {
+        use crate::telemetry::support::{exported_by, log_trace, span_trace};
+        let exported = exported_by(|| {
+            let _request = tracing::info_span!("request").entered();
+            assert_eq!(overflow(MAX_BUFFERED + 1), Closed::Overflow);
+        });
+        let close = exported.span("sse_close");
+        assert_eq!(close.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+        assert!(matches!(
+            close.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert!(close
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key.as_str() == "reason"
+                && attribute.value.as_str() == "overflow"));
+        assert_eq!(
+            log_trace(exported.log(
+                "Event stream closed: more messages arrived while its handler ran than can be buffered"
+            )),
+            Some(span_trace(close))
+        );
+    }
+
+    fn reduction(state: Value) -> (Reduction, Hold) {
+        (
+            Reduction {
+                events: Vec::new(),
+                state,
+                close: false,
+            },
+            Hold::none(),
+        )
+    }
+
+    fn reduced_under_a_request(
+        message: &async_nats::Message,
+        state: &mut Value,
+        reduction: Result<(Reduction, Hold), String>,
+    ) -> crate::telemetry::support::Exported {
         let identity = crate::schedules::tests::identity("acme", "receipts");
-        let message = message("{}");
-        assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
-            reduction_span(&identity, "on_progress", &message)
-        }));
+        crate::telemetry::support::exported_by(|| {
+            let _request = tracing::info_span!("request").entered();
+            let span = reduction_span(&identity, "on_progress", message);
+            drop(settled("on_progress", &span, state, reduction));
+        })
     }
 
     fn message(payload: &str) -> async_nats::Message {

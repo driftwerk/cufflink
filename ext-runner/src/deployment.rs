@@ -26,7 +26,13 @@ impl Deployment {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Desired {
     pub run: BTreeMap<Uuid, Arc<Deployment>>,
-    pub unreadable: BTreeMap<Uuid, (String, String)>,
+    pub unreadable: BTreeMap<Uuid, Unreadable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreadable {
+    pub names: (String, String),
+    pub reason: String,
 }
 
 pub async fn desired(platform: &RunnerApi) -> eyre::Result<Desired> {
@@ -38,14 +44,16 @@ fn desired_of(set: NativeSet) -> Desired {
     set.services
         .into_iter()
         .fold(Desired::default(), |mut desired, service| {
-            let (id, names) = (service.service_id, (tenant.clone(), service.service_name.clone()));
+            let (id, names) = (
+                service.service_id,
+                (tenant.clone(), service.service_name.clone()),
+            );
             match decode(service, &tenant) {
                 Ok(deployment) => {
                     desired.run.insert(id, Arc::new(deployment));
                 }
                 Err(reason) => {
-                    tracing::error!(tenant = %names.0, service = %names.1, %reason, "A native deployment cannot be run; whatever runs of the service keeps running");
-                    desired.unreadable.insert(id, names);
+                    desired.unreadable.insert(id, Unreadable { names, reason });
                 }
             }
             desired
@@ -132,7 +140,10 @@ mod tests {
             desired.unreadable,
             [(
                 Uuid::from_u128(3),
-                ("acme".to_string(), "ext-pdf".to_string())
+                Unreadable {
+                    names: ("acme".to_string(), "ext-pdf".to_string()),
+                    reason: "it records no binary with a SHA-256".to_string(),
+                }
             )]
             .into()
         );

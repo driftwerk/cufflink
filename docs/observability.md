@@ -90,22 +90,24 @@ A log record exported over OTLP carries the trace id and the span id of the span
 
 ### One trace per message
 
-A subscription message, a schedule fire, a worker job and a message an event stream's reducer handles each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump, and an event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
+A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A message an event stream's reducer handles always starts a trace of its own and links to the publisher's: every open stream reduces the same message, so continuing the publisher's trace would add a span to it for each stream. The `sse_event` span covers the reducer alone, not the events' delivery to the client, and a reducer that fails or answers a state over its limit marks it as an error. An event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
 
 ### Tasks that run as long as their binary
 
-A task that runs for as long as its binary, or as long as a deployment or a child it serves, is not a unit of work, so it starts no trace. It is spawned with `Shutdown::spawn_loop`, under a root `{"name":"task",…}` span whose target is `cufflink::untraced` (`cufflink_telemetry::UNTRACED`). No span of that target is exported. The span has no parent, so the loop never joins the trace of whatever started it, and it frames the loop's stdout lines. A line the loop logs outside any other span carries no trace id, and a span the loop opens starts a trace of its own. Work that ends, such as a hook, an outbox write, a delivery, a job or a deploy, is spawned with `Shutdown::spawn` and stays in its caller's trace.
+A task that runs for as long as its binary, or as long as a deployment, a child or an event stream it serves, is not a unit of work, so it starts no trace. It is spawned with `Shutdown::spawn_loop`, under a root `{"name":"task",…}` span whose target is `cufflink::untraced` (`cufflink_telemetry::UNTRACED`). No span of that target is exported. The span has no parent, so the loop never joins the trace of whatever started it, and it frames the loop's stdout lines. A line the loop logs outside any other span carries no trace id, and a span the loop opens starts a trace of its own. Work that ends, such as a hook, an outbox write, a delivery, a job or a deploy, is spawned with `Shutdown::spawn` and stays in its caller's trace.
 
-What such a loop does is traced as the unit of work it is, and a pass that finds nothing to do exports no span:
+What such a loop does is traced as the unit of work it is, under a span opened with `parent: None`, so the span is a root whatever encloses it. A pass that finds nothing to do exports no span, and a failure is logged in its span and marks it as an error:
 
 - a reload a change notification brings is a `reload` span; the periodic reload is not traced;
-- the consumer reconciler traces what it does for a service as a `reconcile` span naming the tenant and the service. A failure is logged in that span and marks it as an error. A pass that fails before reaching a service logs its failure in a `reconcile` span of its own, also marked as an error;
+- the consumer reconciler traces what it does or fails to do for a service (starting, restarting or recreating its consumers, a failure, a bound durable gone from the server, a subscription outside its tenant) as a `reconcile` span naming the tenant and the service. A service waiting out its retry delay logs nothing and exports nothing. A pass that fails before reaching a service logs its failure in a `reconcile` span naming neither;
 - a deploy-ready message is a `deploy_ready` span, which continues the deploy's trace;
-- a web runner's deploy and undeploy events are `deploy_event` and `undeploy_event` spans, and a reconcile an extension runner brings forward for an event or a retry is a `reconcile` span.
+- a web runner's deploy and undeploy events are `deploy_event` and `undeploy_event` spans;
+- an extension runner's pass is a `reconcile` span when it starts or stops a child, cannot read what should run, finds a deployment it cannot run, or first finds its key refused, whatever woke it;
+- an event stream that closes because more messages arrived than it can buffer logs that in an `sse_close` span of its own, naming the reason.
 
 So a trace ends when the work it records ends, and every trace id a line carries names spans that are exported.
 
-Before v0.41.2 these tasks ran under spans with the target `cufflink_shutdown`. A `RUST_LOG` directive that names `cufflink_shutdown` no longer matches them; name `cufflink::untraced` instead.
+These tasks used to run under spans with the target `cufflink_shutdown`. A `RUST_LOG` directive that names `cufflink_shutdown` no longer matches them; name `cufflink::untraced` instead.
 
 ### stdout
 

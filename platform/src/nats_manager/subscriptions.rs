@@ -636,9 +636,9 @@ async fn handle_message(
         _ => None,
     });
     if let Some(reason) = failed {
-        handler_span.record("otel.status_code", "ERROR");
-        handler_span
-            .in_scope(|| error!("Subscription handler error for {}: {}", ctx.subject, reason));
+        crate::telemetry::failing(&handler_span, || {
+            error!("Subscription handler error for {}: {}", ctx.subject, reason)
+        });
     }
     drop(handler_span);
 

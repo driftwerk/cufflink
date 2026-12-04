@@ -43,6 +43,11 @@ pub const COMPONENT: &str = "cufflink.component";
 
 pub const UNTRACED: &str = "cufflink::untraced";
 
+pub fn failing<T>(span: &tracing::Span, report: impl FnOnce() -> T) -> T {
+    span.record("otel.status_code", "ERROR");
+    span.in_scope(report)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Component {
     Platform,

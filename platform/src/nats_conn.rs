@@ -634,7 +634,7 @@ async fn reload_loop<S, E, Sub, SubFut, F, Fut>(
                 continue;
             }
             Wake::Notified => {
-                let span = tracing::info_span!("reload", task);
+                let span = tracing::info_span!(parent: None, "reload", task);
                 span.in_scope(|| tracing::info!(task, "Change notification received, reloading"));
                 span
             }
@@ -665,22 +665,30 @@ mod tests {
         ));
         let (reloaded, mut reloads) = tokio::sync::mpsc::unbounded_channel();
         let token = tokio_util::sync::CancellationToken::new();
-        let task = tokio::spawn(reload_loop(
-            token.clone(),
-            ReloadSource {
-                task: "test",
-                subject: "test.changed",
-                interval,
-            },
-            move || std::future::ready(changes.take().ok_or("subscribed once")),
-            move || {
-                let reloaded = reloaded.clone();
-                async move {
-                    let _ = reloaded
-                        .send(crate::telemetry::support::framing(&tracing::Span::current()));
-                }
-            },
-        ));
+        let task = tokio::spawn(
+            reload_loop(
+                token.clone(),
+                ReloadSource {
+                    task: "test",
+                    subject: "test.changed",
+                    interval,
+                },
+                move || std::future::ready(changes.take().ok_or("subscribed once")),
+                move || {
+                    let reloaded = reloaded.clone();
+                    async move {
+                        let _ = reloaded
+                            .send(crate::telemetry::support::framing(&tracing::Span::current()));
+                    }
+                },
+            )
+            .instrument(tracing::info_span!(
+                target: cufflink_telemetry::UNTRACED,
+                parent: None,
+                "task",
+                task = "test"
+            )),
+        );
         let framed = reloads.recv().await.flatten();
         token.cancel();
         task.await.expect("loop ends on cancel");
@@ -690,18 +698,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_notified_reload_is_a_unit_of_work_and_a_timed_one_is_not() {
-        let reload = Some(crate::telemetry::support::Framing {
-            name: "reload",
-            target: module_path!().trim_end_matches("::tests"),
-            root: true,
-        });
+        use crate::telemetry::support::Framing;
         assert_eq!(
             first_reload_framed(Duration::from_secs(3600), true).await,
-            reload
+            Some(Framing {
+                name: "reload",
+                target: module_path!().trim_end_matches("::tests"),
+                root: true,
+            })
         );
         assert_eq!(
             first_reload_framed(Duration::from_millis(20), false).await,
-            None
+            Some(Framing {
+                name: "task",
+                target: cufflink_telemetry::UNTRACED,
+                root: true,
+            })
         );
     }
 
