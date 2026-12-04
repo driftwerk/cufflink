@@ -873,7 +873,7 @@ mod tests {
         let exported =
             reduced_under_a_request(&message, &mut state, Ok(reduction(json!({"seen": 1}))));
         assert_eq!(state, json!({"seen": 1}));
-        let event = exported.span("sse_event");
+        let event = exported.span("acme/receipts/on_progress");
         assert_eq!(event.parent_span_id, opentelemetry::trace::SpanId::INVALID);
         assert_ne!(event.span_context.trace_id().to_string(), trace);
         assert_eq!(
@@ -912,7 +912,7 @@ mod tests {
                 format!("Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"),
             ),
         ] {
-            let event = exported.span("sse_event");
+            let event = exported.span("acme/receipts/on_progress");
             assert!(matches!(
                 event.status,
                 opentelemetry::trace::Status::Error { .. }

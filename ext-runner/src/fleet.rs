@@ -765,7 +765,7 @@ mod tests {
 
     async fn traced_passes(platform: &str, passes: usize) -> crate::support::Exported {
         let h = harness_of(platform, NO_NATS, Duration::from_secs(1)).await;
-        let (subscriber, sinks) = crate::support::subscriber();
+        let (subscriber, sinks) = crate::support::scoped();
         {
             let _default = tracing::subscriber::set_default(subscriber);
             for _ in 0..passes {
@@ -789,15 +789,15 @@ mod tests {
             .collect()
     }
 
-    fn holds(exported: &crate::support::Exported, line: &str, error: bool) {
+    fn holds_as_an_error(exported: &crate::support::Exported, line: &str) {
         let [pass] = passes_traced(exported)[..] else {
-            panic!("one traced pass");
+            panic!("one traced pass: {:?}", exported.spans);
         };
         assert_eq!(pass.parent_span_id, opentelemetry::trace::SpanId::INVALID);
-        assert_eq!(
-            matches!(pass.status, opentelemetry::trace::Status::Error { .. }),
-            error
-        );
+        assert!(matches!(
+            pass.status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
         assert_eq!(
             crate::support::log_trace(exported.log(line)),
             Some(crate::support::span_trace(pass))
@@ -812,19 +812,17 @@ mod tests {
                 services,
             })
         };
-        holds(
+        holds_as_an_error(
             &traced_passes(
                 &answering(axum::http::StatusCode::SERVICE_UNAVAILABLE).await,
                 1,
             )
             .await,
             "Cannot read which native services should run; the children keep running as they are",
-            true,
         );
-        holds(
+        holds_as_an_error(
             &traced_passes(&answering(axum::http::StatusCode::UNAUTHORIZED).await, 2).await,
             "The runner key is not this runner's; stopping every native service and leaving its call subjects until a key the platform accepts is in place",
-            true,
         );
         let unbuilt = cufflink_types::runner::NativeService {
             service_id: Uuid::new_v4(),
@@ -834,10 +832,9 @@ mod tests {
             size: Some(1),
             extensions: vec!["echo.reply".into()],
         };
-        holds(
+        holds_as_an_error(
             &traced_passes(&answering(native(vec![unbuilt])).await, 1).await,
             "Cannot prepare the native service's child; trying again at the next reconcile",
-            false,
         );
         let idle = traced_passes(&answering(native(Vec::new())).await, 2).await;
         assert!(passes_traced(&idle).is_empty());
