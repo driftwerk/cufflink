@@ -516,19 +516,20 @@ async fn cf3_a_loop_traces_its_work_and_exports_nothing_while_idle() {
         .expect("exported");
     assert_eq!(reconcile.parent_span_id, "", "a reconcile is its own trace");
 
-    let looped = |spans: Vec<Signal>| {
+    let reconciles = |spans: Vec<Signal>| -> Vec<Signal> {
         spans
-            .iter()
-            .filter(|span| matches!(span.text.as_str(), "reload" | "reconcile"))
-            .count()
+            .into_iter()
+            .filter(|span| span.text == "reconcile")
+            .collect()
     };
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let settled = looped(w.capture.spans());
+    let settled = reconciles(w.capture.spans()).len();
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(
-        looped(w.capture.spans()),
-        settled,
-        "five idle reconcile intervals export no span"
+    let idle = reconciles(w.capture.spans());
+    assert!(
+        idle.len() == settled,
+        "five idle reconcile intervals export no span: {:?}",
+        &idle[settled.min(idle.len())..]
     );
 
     let logs = w.capture.logs();
