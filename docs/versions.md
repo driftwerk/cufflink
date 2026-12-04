@@ -590,6 +590,15 @@ Rolling a platform back from v0.41.1 to v0.41.0:
 | `nats-claims set --stream` | Nothing: only its help changed, and a CLI of v0.41.1 sends a claim to v0.41.0 as a CLI of v0.41.0 does, a prefix being refused there as an invalid stream name |
 | The database | Nothing: v0.41.1 has no migration |
 
+Rolling a platform back from v0.41.2 to v0.41.1:
+
+| What v0.41.2 changed | Before rolling the platform back |
+|----------------------|----------------------------------|
+| Tasks that run as long as their binary | Nothing to undo. v0.41.1 runs them under spans of the target `cufflink_shutdown` again: a `RUST_LOG` directive naming `cufflink::untraced` matches nothing there, so name `cufflink_shutdown` to filter them, and their lines carry trace ids again that a trace backend may never be able to open |
+| Traces of the work those tasks do | Nothing: v0.41.1 exports no `reload`, `reconcile`, `deploy_ready`, `deploy_event`, `undeploy_event` or `sse_close` span, and an `sse_event` that continues the publisher's trace instead of linking to it |
+| Web and extension runners | Nothing: each runner exports its own traces, so any mix of runner and platform releases runs |
+| The database | Nothing: v0.41.2 has no migration |
+
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
 and v0.40.5 receives that upload whole again before it writes it, holding
@@ -1483,6 +1492,48 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in v0.41.2
+
+- **A task that runs as long as its binary starts no trace.** The
+  platform's, worker's and runners' loops (change listeners, the consumer
+  reconciler, schedulers, relays, the deploy fan-out, event streams, a
+  child's supervisor) used to run under one span each for the life of the
+  process, so the lines they logged carried a trace that grew without end
+  and was never exported whole. They now run under a root span of the
+  target `cufflink::untraced`, which no exporter receives, and a line they
+  log outside other work carries no trace id
+  ([tasks that run as long as their binary](observability.md#tasks-that-run-as-long-as-their-binary)).
+- **What those loops do is traced as its own unit of work.** A reload a
+  change notification brings, what the consumer reconciler does or fails to
+  do for a service, a deploy-ready message, a web runner's deploy and
+  undeploy events, an extension runner's pass that acts or fails, and an
+  event stream closed on overflow are each a root span; a pass that finds
+  nothing to do exports none. A failure is logged in its span and marks it
+  as an error. Every trace id a line carries now names spans that are
+  exported.
+- **A message an event stream's reducer handles starts a trace of its own**
+  and links to the publisher's trace, rather than continuing it, so a
+  message many open streams reduce no longer adds a span to its publisher's
+  trace for each stream. The `sse_event` span covers the reducer alone, not
+  the delivery to the client, and a reducer that fails or answers a state
+  over its limit marks it as an error.
+- **`RUST_LOG`.** These tasks used to run under spans of the target
+  `cufflink_shutdown`. A directive naming `cufflink_shutdown` no longer
+  matches them; name `cufflink::untraced` instead.
+- The images are built on the current `rust:1.100.0-slim-bookworm` and
+  `debian:bookworm-slim` digests.
+
+Crates: a patch release of every published crate, none of which changes.
+cufflink-types, cufflink-migrate, cufflink-pgcodec, cufflink-sdk-macros
+and cufflink 0.25.2, cufflink-fn 0.41.2, cufflink-cli 0.32.2,
+cufflink-nats 0.9.14, cufflink-native 0.13.2, cufflink-model 0.1.16 and
+cufflink-sql-parse 0.5.2 are bumped so the tagged commit publishes them.
+`cufflink init` still scaffolds `cufflink = "0.25"` and `cufflink-fn =
+"0.41"`.
+
+Rolling a platform back from v0.41.2 to v0.41.1 needs nothing undone
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.41.1
 
