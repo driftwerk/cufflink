@@ -49,7 +49,7 @@ impl Background {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let stop = CancellationToken::new();
-        let task = shutdown.spawn(name, work(stop.clone()));
+        let task = shutdown.spawn_loop(name, work(stop.clone()));
         Self {
             stop: stop.drop_guard(),
             task,

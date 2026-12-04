@@ -89,8 +89,7 @@ impl Shutdown {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.tracker
-            .spawn(fut.instrument(tracing::info_span!("task", task = name)))
+        self.track(fut, tracing::info_span!("task", task = name))
     }
 
     pub fn spawn_loop<F>(&self, name: &'static str, fut: F) -> JoinHandle<F::Output>
@@ -98,12 +97,23 @@ impl Shutdown {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.tracker.spawn(fut.instrument(tracing::info_span!(
-            target: cufflink_telemetry::UNTRACED,
-            parent: None,
-            "task",
-            task = name
-        )))
+        self.track(
+            fut,
+            tracing::info_span!(
+                target: cufflink_telemetry::UNTRACED,
+                parent: None,
+                "task",
+                task = name
+            ),
+        )
+    }
+
+    fn track<F>(&self, fut: F, span: tracing::Span) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.tracker.spawn(fut.instrument(span))
     }
 
     pub async fn drain_tasks(&self) -> DrainOutcome {

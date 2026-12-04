@@ -335,7 +335,7 @@ where
     Fut: Future<Output = eyre::Result<()>> + Send + 'static,
 {
     let token = shutdown.token();
-    shutdown.spawn(name, async move {
+    shutdown.spawn_loop(name, async move {
         let mut backoff = Backoff::new();
         loop {
             let started = tokio::time::Instant::now();

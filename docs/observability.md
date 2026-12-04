@@ -93,7 +93,7 @@ A subscription message, a schedule fire and a worker job each run under a span t
 
 ### Tasks that run as long as their binary
 
-A task that runs for as long as its binary does (a reload loop, the consumer reconciler, the scheduler, the outbox relay and its supervisor, the webhook loops, a runner's reconcilers, a child's supervision) is not a unit of work, so it starts no trace. Its `{"name":"task",…}` span frames its stdout lines and is never exported, a line it logs outside any other span carries no trace id, and a span it opens starts a trace of its own: each reload and each reconcile pass is one. A trace therefore ends when the work it records ends, and every trace id a line carries names spans that are exported. Such a span has the target `cufflink::untraced` (`cufflink_telemetry::UNTRACED`), and no span of that target is exported.
+A task that runs for as long as its binary does (a reload loop, the consumer reconciler, the scheduler, the outbox relay and its supervisor, the webhook loops, a worker's consumers, a runner's reconcilers and relays, a child's supervision) is not a unit of work, so it starts no trace. Its `{"name":"task",…}` span frames its stdout lines and is never exported, a line it logs outside any other span carries no trace id, and a span it opens starts a trace of its own: each reload and each reconcile pass is one. A trace therefore ends when the work it records ends, and every trace id a line carries names spans that are exported. Such a span has the target `cufflink::untraced` (`cufflink_telemetry::UNTRACED`), and no span of that target is exported.
 
 ### stdout
 
