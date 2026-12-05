@@ -61,6 +61,19 @@
       "automerge": true
     },
     {
+      "description": "A Postgres major in the compose file cannot open the data volume an earlier major wrote; move it by hand, with a dump and restore",
+      "matchManagers": [
+        "docker-compose"
+      ],
+      "matchPackageNames": [
+        "postgres"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
       "description": "Pin the workflows' service container images to digests",
       "matchManagers": [
         "github-actions"
