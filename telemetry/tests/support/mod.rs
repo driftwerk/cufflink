@@ -102,11 +102,15 @@ pub fn subscriber() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
 
 // A callsite first hit on another test's thread while this test's dispatcher registers can cache
 // Interest::never and lose its events here; a global default that is always undecided rules that out.
-pub fn scoped() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
+pub fn undecided() {
     static UNDECIDED: std::sync::Once = std::sync::Once::new();
     UNDECIDED.call_once(|| {
         let _ = tracing::subscriber::set_global_default(Undecided);
     });
+}
+
+pub fn scoped() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
+    undecided();
     subscriber()
 }
 
@@ -286,6 +290,7 @@ pub fn framing(span: &Span) -> Option<Framing> {
 }
 
 pub fn is_a_root_under_a_task(open: impl FnOnce() -> Span) -> bool {
+    undecided();
     tracing::subscriber::with_default(Registry::default(), || {
         let _task = tracing::info_span!("task", task = "listener").entered();
         framing(&open()).is_some_and(|framing| framing.root)

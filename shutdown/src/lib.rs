@@ -337,6 +337,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_loop_runs_detached_and_untraced_while_work_joins_its_caller() {
+        crate::support::undecided();
         let _registry = tracing::subscriber::set_default(tracing_subscriber::registry());
         let shutdown = Shutdown::new(Duration::from_secs(1));
         let framed = || async { crate::support::framing(&tracing::Span::current()) };
