@@ -1523,6 +1523,16 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   matches them; name `cufflink::untraced` instead.
 - The images are built on the current `rust:1.100.0-slim-bookworm` and
   `debian:bookworm-slim` digests.
+- **Wasmtime 36.0.24.** The engine moves from 36.0.21 to 36.0.24, which
+  fixes RUSTSEC-2026-0633, 0634, 0637, 0638, 0639, 0640, 0642, 0646 and
+  0648 (Cranelift offsets, fuel accounting, Spectre guards on bulk memory
+  operations, stack limits on re-entry, component instantiation).
+- **RUSTSEC-2026-0620 is ignored by `cargo audit`.** It concerns
+  curve25519-dalek's AVX-512 backend, which reaches the workspace only
+  through async-nats's `nkeys` 0.4 and, in curve25519-dalek 4.x, is compiled
+  only on a nightly compiler; every binary and image is built on stable.
+  `.cargo/audit.toml` says why, and the entry comes out once an async-nats
+  release takes `nkeys` 0.5 or newer.
 
 Crates: a patch release of every published crate, none of which changes.
 cufflink-types, cufflink-migrate, cufflink-pgcodec, cufflink-sdk-macros
