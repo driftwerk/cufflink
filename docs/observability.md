@@ -181,6 +181,63 @@ What each store keeps of a record that went through the canonical collector:
 
 A Loki stream is therefore one service of one tenant as one kind of binary ran it in one environment, not each process that ran it: the pod and the instance are not labels.
 
+## Run events
+
+A **run** is one unit of work a binary does for a service: a request, a message, a schedule fire, a job. A run that leaves a record ends in exactly one, emitted by the binary that did the work when the work ends, and the run's root span gets the same attributes. The record is the place to read what a run did: its scope, its outcome, its duration, its request id and trace, and what it was asked. Which runs leave one is set out by kind below.
+
+The record is a log record of target `cufflink::run`, `cufflink_event="run"` in Loki. Its body is a short sentence for people (`POST /orders/:id 422 refused 12.4ms`); every fact in it is also a field, and nothing parses it. On stdout its fields are one JSON object, the event field `cufflink.attributes`; over OTLP they are typed attributes of the record and the string is not sent. `RUST_LOG` filters `cufflink::run` like any target: `cufflink::run=off` turns the records off and keeps the span attributes.
+
+### What every record carries
+
+| Attribute | Loki | Value |
+|-----------|------|-------|
+| `cufflink.event` | `cufflink_event` | `run` |
+| the [scope](#the-scope) | `service_namespace`, `service_name`, `service_version`, `cufflink_handler`, `cufflink_kind` | as every scoped record carries it. A run that resolved no service carries none |
+| `cufflink.outcome` | `cufflink_outcome` | `ok`, `refused`, `failed` or `cancelled` |
+| `cufflink.duration_ms` | `cufflink_duration_ms` | from the run's start to its end, to the microsecond |
+| `request.id` | `request_id` | [the request id](#the-request-id) |
+| trace id, span id | `trace_id`, `span_id` | the root span's, so the record opens its trace |
+| `cufflink.commit` | `cufflink_commit` | the commit the deployment named; absent when it named none |
+| `cufflink.platform.version` | `cufflink_platform_version` | the binary's release |
+
+A count or a time a run tallies is present only when it is not zero. Loki turns every `.` of an attribute's name into `_`, so a query names `cufflink.outcome` as `cufflink_outcome`.
+
+### Outcome and level
+
+| Outcome | Level | Means |
+|---------|-------|-------|
+| `ok` | info | the work was done |
+| `refused` | info | the run declined the work: a 4xx, a message given up or put off by its handler, a payload the handler does not take |
+| `failed` | error | the run could not do the work: a 5xx, a trap, a timeout, a database fault |
+| `cancelled` | info | the run was stopped before it ended: its client went away, or the binary shut down |
+
+The level is the record's severity, so Loki's `detected_level` and `cufflink logs --level` follow it. A `failed` run's root span has the status `ERROR`.
+
+### Errors
+
+A `failed` or `cancelled` record names its class in `error.type`, one of a closed set, so it can be grouped:
+
+| `error.type` | From |
+|--------------|------|
+| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
+| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | the guest's execution |
+| `invalid_answer` | a guest answer the platform cannot read |
+| `database`, `pool` | the database, or its connection pool |
+| `internal` | any other fault of the platform's |
+| `interrupted`, `cancelled` | a shutdown, a client that went away |
+
+`cufflink.error.message` is the platform's own text for the failure, cut to 512 bytes: the message the client received (`Internal database error`) or the execution's (`WASM execution timed out after 30s`). It is never a driver's error and never a guest's body. The detailed `Database error: …` lines stay error-level lines of their own, in the run's span and under its request id, because their text can hold row values.
+
+### Querying
+
+```logql
+{service_namespace="acme"} | cufflink_event="run" | cufflink_outcome="failed"
+{service_name="orders"} | cufflink_event="run" | cufflink_duration_ms > 500
+{service_namespace="acme"} | request_id="4bf92f35-77b3-4da6-a3ce-929d0e0e4736"
+```
+
+The first finds a tenant's failed runs, the second a service's slow ones, the third every record of one request, its run events and its lines alike.
+
 ## Settings
 
 | Setting | Read by | Values | Default |
