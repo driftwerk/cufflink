@@ -145,11 +145,18 @@ async fn cf3_each_execution_exports_its_scope() {
     assert_eq!(log.scope(), w.scope(notes, "say", "on_migrate"));
     assert_eq!(handler.scope(), log.scope());
     assert_eq!(handler.text, "wasm_handler");
-    assert!(
-        log.attribute("request.id")
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .is_some(),
-        "on_migrate runs under the id the deploy request was given: {log:?}"
+    let deploy = w
+        .capture
+        .span("the deploy request", |span| {
+            span.attribute("url.path") == Some("/api/services/deploy")
+        })
+        .await
+        .expect("exported");
+    assert!(log.attribute("request.id").is_some(), "{log:?}");
+    assert_eq!(
+        log.attribute("request.id"),
+        deploy.attribute("request.id"),
+        "on_migrate runs under the id the deploy request was given"
     );
 
     assert_eq!(

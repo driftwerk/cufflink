@@ -106,7 +106,7 @@ One id follows a request from the first hop to the last consumer: every span and
 
 **Inbound.** A request's id is its `X-Request-Id` when that is 1 to 64 bytes of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`; when several are sent, the first such one. Anything else, and a request without one, gets a new UUID. The chosen id replaces the request's own headers, so every reader sees one value, and the response echoes it. The id is correlation, not authority: nothing is granted or refused by it. An edge proxy in front of the platform that sets the header therefore makes its id the request's, and a value that is malformed, or too long to belong in a span, is never logged.
 
-`CUFFLINK_REQUEST_ID_INBOUND=mint` makes the platform mint an id for every request, for a platform that faces clients with no edge setting one. A well-formed id on a request that carries the service-identity header is still kept, so a service call made over HTTP keeps its caller's id. The header is not verified at that point: a client that forges it chooses only its correlation id, and authentication refuses its request.
+`CUFFLINK_REQUEST_ID_INBOUND=mint` makes the platform mint an id for every request, for a platform that faces clients with no edge setting one. A well-formed id is still kept on a request whose service-identity header carries a token signed with one of the platform's `CUFFLINK_SERVICE_IDENTITY_KEYS` and not expired, so a service call made over HTTP keeps its caller's id. A forged, foreign or expired token keeps nothing: the request gets a new id.
 
 **Where each run's id comes from:**
 
@@ -119,7 +119,7 @@ One id follows a request from the first hop to the last consumer: every span and
 | `sse_event` | the message's `X-Request-Id`, checked; none when it is absent or malformed |
 | `wasm_handler` of `on_migrate` | the deploy request's |
 
-**Outbound.** Every hop the platform makes writes `X-Request-Id` beside `traceparent` and `tracestate`, and every reader matches the name without regard to case:
+**Outbound.** Every hop the platform makes under a request id writes `X-Request-Id` beside `traceparent` and `tracestate`, a hop of a request that resolves no service included, and every reader matches the name without regard to case:
 
 | Hop | The id | An `X-Request-Id` the guest set |
 |-----|--------|----------------------------------|

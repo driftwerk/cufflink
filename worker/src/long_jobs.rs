@@ -737,6 +737,27 @@ mod tests {
     }
 
     #[test]
+    fn a_long_job_runs_under_the_request_id_it_was_enqueued_under_or_a_minted_one() {
+        use crate::jobs::tests::{is_minted, request_ids};
+        let stored = |trace_context| WasmJob {
+            trace_context,
+            ..job_fixture(Uuid::new_v4(), 1, 3)
+        };
+        let ids = request_ids(
+            [
+                Some(json!({"X-Request-Id": "req-1"})),
+                Some(json!({"x-request-id": "req 1"})),
+                None,
+            ]
+            .into_iter()
+            .map(|trace_context| jobs::enqueued(&stored(trace_context))),
+        );
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert_eq!(ids[0], "req-1");
+        assert!(ids[1..].iter().all(|id| is_minted(id)), "{ids:?}");
+    }
+
+    #[test]
     fn a_lookup_that_failed_is_retried_and_a_foreign_deployment_fails_the_job() {
         let job = job_fixture(Uuid::new_v4(), 1, 3);
         let context = |tenant_id, tenant_slug: &str| ExecutionContext {
