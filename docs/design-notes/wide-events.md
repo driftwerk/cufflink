@@ -23,9 +23,13 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
 
 ## Outcome
 
-- **One record per run.** Every HTTP request, NATS message, schedule fire,
-  worker job, failed event-stream reduction and `on_migrate` run ends in one
-  OTLP log record, `cufflink.event=run`. It carries:
+- **One record per run.** Every run that table 2.1 says emits (an HTTP
+  request under `/svc/`, a NATS message, a schedule fire, a worker job, a
+  failed event-stream reduction and an `on_migrate` run) ends in one OTLP
+  log record, `cufflink.event=run`. The exceptions are the ones table 2.1
+  and section 2.3 list: `_meta/health` and everything outside `/svc/`, a
+  passed-over fire, a delivery that never started or was deferred, and an
+  idle schedule run. It carries:
   - the scope (tenant, service, version, handler, kind);
   - the route, the method and the status, or the subject, the consumer and
     the delivery attempt;
@@ -48,7 +52,8 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
   byte.
 - **Less noise.** The `Executing WASM … handler` and `… completed: <response
   preview>` lines are removed. A schedule run that did nothing says so with
-  `event::idle()` and emits no record.
+  `event::idle()` and emits no record. tower-http's `response failed` line
+  for a 5xx is kept (section 3).
 - **One request id end to end.** An incoming `X-Request-Id` is kept only when
   it is well formed; otherwise the platform mints one. Every log record
   carries the id. It travels:
@@ -72,8 +77,8 @@ changed a fact, the row says what the code does now.
 | The guest log import takes a level and a string. The host logs it as `"[wasm] {}"` at the guest's level, target `cufflink_platform::wasm_runtime::host::log` | `cufflink-fn/src/log.rs:9-40`, `platform/src/wasm_runtime/host/log.rs:12-20` |
 | Guest lines run inside the `wasm_handler` span, which carries the scope; the `[wasm]` lines therefore carry `cufflink.*` and the trace | `platform/src/wasm_runtime/mod.rs:1026-1032`, `telemetry/src/scope.rs:156-200` |
 | An OTLP log record is stamped with the scope and the trace and span ids by `ScopeLogProcessor`, from a thread-local `EventScope` the `ScopeLayer` sets around each event. Records of the targets `cufflink::run` and `cufflink::guest` are built by the `ScopeLayer` itself (2.4) | `telemetry/src/scope/layer.rs:85-170`, `322-340`, `telemetry/src/scope/logs.rs` |
-| The request span holds `http.method`, `url.path` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}` once a handler resolves it. `http.request.method` and `http.response.status_code` are set by the run's `finish`, or by `record_response` on a request that leaves no record (8) | `platform/src/telemetry.rs:155-198` |
-| `TraceLayer` opens the request span and records nothing on it (`on_response(())`); it logs nothing | `platform/src/app/layers.rs:244-250` |
+| The request span holds `http.method`, `url.path` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}`, or `{tenant}/{leaf}` for a scope that names no service (`_jobs`), once a handler resolves it. `http.request.method` and `http.response.status_code` are set by the run's `finish`, or by `record_response` on a request that leaves no record (8) | `platform/src/telemetry.rs:155-198` |
+| `TraceLayer` opens the request span and records nothing on it (`on_response(())`). It keeps tower-http's other defaults: `on_request` and `on_eos` log at debug, which the default filter drops, and `on_failure` logs `response failed` at error, with the status and the latency, for every 5xx answer, under `/svc/` or not | `platform/src/app/layers.rs:244-250` |
 | Every request under `/svc/` but `_meta/health` leaves one `cufflink::run` record (section 4). The custom route's `Executing WASM handler '<h>'` line is gone | `platform/src/middleware/run.rs` |
 | Each subscription message and each inline schedule fire logs `Executing WASM <kind> handler '<h>'` and `WASM <kind> handler '<h>' completed: <first 200 chars of the response>` at info. A failed fire also logs `Schedule '<name>' failed: <reason>` | `platform/src/nats_manager/subscriptions.rs:806-810`, `873-880`, `platform/src/schedules/work.rs:369-372` |
 | `PlatformError::into_response` logs `Database error: {:?}`, `Pool error: {:?}` and `Internal error: {:?}` at error. The `Debug` of a Postgres error can hold row values | `platform/src/errors.rs:114-143` |
@@ -324,7 +329,9 @@ whose fields matter most.
   holds the request's `RunEvent` and the route name, through
   `telemetry::running`.
   - `telemetry::resolve(Resolved { scope, leaf, route, commit })` records
-    the scope, `http.route` and `cufflink.commit` on it.
+    `http.route` and `cufflink.commit` on it, and the scope on the request
+    span. The record takes the scope from stamping (2.4), like every record
+    under the span, and the span exports it when it closes.
   - Route authorization records the caller, where the principal and the
     manifest's claims are both known (2.5).
   - Every statement a tenant session runs under it is tallied (2.6).
@@ -518,7 +525,12 @@ A record is about 1.2 KiB in OTLP with no guest fields, and up to about
   inline fire. The `completed:` line carried up to 200 characters of the
   answer, so it could hold up to 200 characters of guest data too;
 - **removed**: one `Executing WASM handler` record per custom-route request;
-- **removed**: every record of an idle schedule run.
+- **removed**: every record of an idle schedule run;
+- **unchanged**: tower-http's `response failed` line at error for every 5xx
+  answer (section 1). Under `/svc/` it now sits beside the run's `failed`
+  record, which carries the same status and duration. It stays, because for
+  a request that leaves no record (the management and runner APIs, the
+  probes) it is the only log line of a 5xx.
 
 A service whose traffic is mostly idle schedules writes far fewer records.
 A service with many CRUD requests, which logged nothing before, writes one
@@ -590,7 +602,7 @@ table 2.1.
 | Who | Records |
 |-----|---------|
 | `run::serve` | `http.request.method` and `user_agent.original` when it opens the event, and the answer when it finishes it |
-| `telemetry::resolve` | `http.route`, `cufflink.commit` and the scope, as it renames the span |
+| `telemetry::resolve` | `http.route` and `cufflink.commit`; the scope goes on the span, as it renames it, and reaches the record by stamping |
 | route authorization, `_meta` and `_jobs` | the caller and its claims (2.5) |
 | a tenant session | the tally of every statement it runs (2.6) |
 | custom dispatch | hands `RUN` to the `Invocation`, and the guest's host functions write to it (PR 6) |
@@ -957,9 +969,11 @@ usually none, so their consumers start traces of their own and mint ids.
 The function already takes each row's headers, so the fix is the guest's
 own: it passes `event::run_headers()` (5.2), the headers the platform would
 have written, as those rows' `headers`. The relay publishes a row's stored
-headers as they are, holding back only `Nats-*` and `Cufflink-*` names
-(`outbox/publish.rs:62-80`, `cufflink_types::host::nats::is_reserved_header`),
-so the consumer reads exactly what the run stored. A guest keeps its enqueue in one
+headers as they are, holding back only a `Nats-*` or `Cufflink-*` name
+(`cufflink_types::host::nats::is_reserved_header`), a header whose name or
+value contains `Nats-Msg-Id` (`names_msg_id`), and a header that does not
+parse (`outbox/publish.rs:62-80`), so the consumer reads what the run
+stored. A guest keeps its enqueue in one
 helper of its own, so that is one call site.
 
 No tenant migration is needed, and none is made. Two alternatives were
@@ -990,7 +1004,8 @@ so the reader of a message header must not depend on casing.
   longer declares `http.response.status_code`: `finish` sets it from
   `RunEnd::Http`, and on a request that leaves no record (outside `/svc/`,
   or `_meta/health`) `record_response` sets it with
-  `http.request.method`. Either way the span carries it once.
+  `http.request.method`. Either way the span carries it once. A cancelled
+  request, whose client went away before the answer, carries none.
   - It keeps `http.method` and `url.path` in this release, so existing
     TraceQL and dashboards keep working.
   - The release notes deprecate `http.method` on spans. It is removed in the
