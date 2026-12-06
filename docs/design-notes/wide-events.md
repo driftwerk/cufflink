@@ -184,7 +184,7 @@ request span keeps the `url.path` it exports today (section 8).
 | `cufflink.schedule.name` | string | the schedule |
 | `cufflink.schedule.fire_at` | string | the fire's instant, RFC 3339 |
 | `cufflink.schedule.catch_up` | bool | whether the fire was caught up |
-| `cufflink.job.id` | string | the job a fire enqueued, or the job a worker ran |
+| `cufflink.job.id` | string | the job a fire enqueued, on the fire's span, or the long-running job a worker ran |
 | `cufflink.job.kind` | string | `sync`, `async` or `long` (worker) |
 
 **Caller** (section 2.5)
@@ -317,11 +317,15 @@ request ran; it may have been partly applied`).
 
 The mapping from what the handler did to `Ended` (`HandlerOutcome::ended`,
 `HandlerFailure::ended`) and `Ended::end` have no wildcard arm, so a
-variant added later fails to compile until it is mapped. Three steps do
-end in a catch-all, by design: `Ended::stopped` reads every execution error
-it does not name as a failure of its own class, and `pump::settlement` and
-`long_jobs::settlement` count every delivery that was neither deferred nor
-dead-lettered as `Settled`. The ack mode never enters the mapping, and the
+variant added later fails to compile until it is mapped. The readings of
+an `ExecutionError` and the settlement rules do end in a catch-all, by
+design: `Ended::stopped` reads every execution error it does not name as a
+failure of its own class; `HandlerFailure::unanswered` makes every one it
+does not name `HandlerFailure::Failed`; a long-running job's `unanswered`
+(`router/jobs/state.rs`) fails the attempt of every one it does not name
+as a handler error; and `pump::settlement` and `long_jobs::settlement`
+count every delivery that was neither deferred nor dead-lettered as
+`Settled`. The ack mode never enters the mapping, and the
 mapping is tested with the outcome each ack mode gives.
 
 A dead-lettered message or job is a `refused` or `failed` run with
@@ -353,6 +357,16 @@ not parse, whose deployment cannot be read or is unknown, or whose identity
 does not match its deployment is not a run of the guest and leaves no
 record; a refused identity stays the existing
 `cufflink_worker_job_identity_mismatch_total` and warning.
+
+**`on_migrate`**: its execution error reaches the run as a
+`PlatformError`, so `Ended::errored` reads it. One its execution stopped
+ends as any run that execution stops, in a hook's words (`Hook execution
+error: WASM trap: unreachable`); one refused for capacity is `failed` with
+`503` and `retry_later`'s text; a fault of the platform's is `failed` with
+`internal`; and one the guest refused is `failed`, not `refused`, with the
+status the deploy answers for it (`400`, `401`, `403`, `404` or `422`) as
+its `error.type` and no message, since the words are the guest's: a
+refused hook fails its deploy.
 
 **Failed reductions**: a reduction its execution stopped ends as any run
 that execution stops: `failed` with the execution's class (`trap`,
@@ -574,7 +588,7 @@ platform cannot tell them apart from the parameters.
 
 | Class | From |
 |-------|------|
-| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
+| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered; for an `on_migrate` hook the guest refused, the 4xx the deploy answers for it (`400`, `401`, `403`, `404`, `422`; 2.3) |
 | `trap`, `out_of_memory`, `deadline_exceeded`, `runtime`, `invalid_answer`, `interrupted`, `cancelled`, `503` | `ExecutionError::class`: a trap; the memory limit or an answer too large; the deadline; a handler not found, undelivered or a runtime fault; an unreadable answer; a shutdown (a run not started has this class too, but records nothing); a cancellation; an overload, whether the guest had started or not, which is recorded only when its delivery is not deferred (2.3) |
 | `runtime` | also a platform handler's failure (`delete_cascade`, `update_field`, `webhook`), recorded with no message |
 | `fuel_exhausted` | reserved in `ErrorClass` for a fuel limit; nothing produces it yet |
@@ -961,8 +975,8 @@ they carry its `request.id`:
   job (an after-hook) that ended in an error, with the job error's text.
   For a job whose payload does not parse or whose deployment cannot be read
   or is unknown, it is the only line, since such a job leaves no record; a
-  job whose identity does not match also logs the mismatch warning. For a
-  job that ran, it repeats what its `failed` record says. A job a shutdown
+  job whose identity does not match also logs the mismatch warning. For
+  any other job, it repeats what its `failed` record says. A job a shutdown
   stops logs `Async WASM job interrupted by shutdown (<error>); handing it
   back` at info instead;
 - `Invalid JSON in event: <error>`, at warn, beside the `refused` record
