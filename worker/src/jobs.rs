@@ -1,8 +1,12 @@
 use cufflink_platform::middleware::request_id;
 use cufflink_platform::nats_manager::pump::PumpExit;
+use cufflink_platform::repo::deployments::ExecutionContext;
 use cufflink_platform::repo::wasm_jobs::WasmJob;
 use cufflink_platform::router::jobs::{enqueued_request_id, enqueued_under};
+use cufflink_platform::runs::Running;
+use cufflink_telemetry::run::RunEvent;
 use cufflink_telemetry::GaugeGuard;
+use cufflink_types::event::attribute;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub const KINDS: [&str; 3] = ["sync", "async", "long"];
@@ -40,6 +44,27 @@ fn opened(
         let _ = span.set_parent(parent);
     }
     span
+}
+
+pub fn started(
+    root: tracing::Span,
+    kind: &'static str,
+    context: &ExecutionContext,
+    schedule: Option<&str>,
+) -> Running {
+    let event = match schedule {
+        Some(name) => {
+            let event = RunEvent::scheduled(root);
+            event.set(attribute::SCHEDULE_NAME, name.to_owned());
+            event
+        }
+        None => RunEvent::new(root),
+    };
+    event.set(attribute::JOB_KIND, kind);
+    if let Some(commit) = &context.commit_hash {
+        event.set(attribute::COMMIT, commit.clone());
+    }
+    Running::new(event)
 }
 
 pub fn record(kind: &'static str, result: &'static str) {

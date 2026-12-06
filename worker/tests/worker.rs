@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
 
 static JETSTREAM: Mutex<()> = Mutex::const_new(());
+const COMMIT: &str = "4f2a9c1";
 
 async fn exclusive_jetstream(js: &async_nats::jetstream::Context) -> MutexGuard<'static, ()> {
     let turn = JETSTREAM.lock().await;
@@ -85,7 +86,7 @@ async fn record_deployment(
             )
             .expect("a manifest"),
             wasm_hash: Some(&wasm_hash),
-            commit_hash: None,
+            commit_hash: Some(COMMIT),
             schema_json: None,
             schema_hash: "",
             artifact: None,
@@ -2971,6 +2972,26 @@ async fn said_as(capture: &Capture, kind: &str) -> (Signal, Signal, Signal) {
     (log, handler, job)
 }
 
+async fn run_of(capture: &Capture, job: &Signal) -> Signal {
+    capture
+        .log("the job's run record", |record| {
+            record.attribute("cufflink.event") == Some("run") && record.span_id == job.span_id
+        })
+        .await
+        .expect("exported")
+}
+
+fn assert_ran(record: &Signal, kind: &str) {
+    for (name, value) in [
+        ("cufflink.job.kind", kind),
+        ("cufflink.outcome", "ok"),
+        ("cufflink.commit", COMMIT),
+    ] {
+        assert_eq!(record.attribute(name), Some(value), "{name} of {record:?}");
+    }
+    assert_eq!(record.severity, "INFO");
+}
+
 #[tokio::test]
 async fn cf3_each_worker_job_exports_its_scope() {
     let Some(infra) = infra::infra().await else {
@@ -3018,6 +3039,10 @@ async fn cf3_each_worker_job_exports_its_scope() {
     );
     assert_eq!(ran.parent_span_id, "", "a job is its own trace");
     assert_eq!(log.trace_id, ran.trace_id);
+    let record = run_of(&capture, &ran).await;
+    assert_ran(&record, "sync");
+    assert_eq!(record.scope(), scope("worker_route"));
+    assert_eq!(record.attribute("cufflink.answered.status"), Some("200"));
 
     hooks.publish(&js, hooks.job("say", "{}")).await;
     let (log, handler, ran) = said_as(&capture, "hook").await;
@@ -3027,6 +3052,7 @@ async fn cf3_each_worker_job_exports_its_scope() {
         (ran.text.as_str(), ran.scope()),
         ("worker/async", scope("hook"))
     );
+    assert_ran(&run_of(&capture, &ran).await, "async");
 
     for signal in [&log, &handler, &ran] {
         assert_eq!(
@@ -3056,6 +3082,51 @@ async fn cf3_each_worker_job_exports_its_scope() {
     assert_eq!(log.scope(), long);
     assert_eq!(handler.scope(), long);
     assert_eq!((ran.text.as_str(), ran.scope()), ("worker/long", long));
+    let record = run_of(&capture, &ran).await;
+    assert_ran(&record, "long");
+    assert_eq!(
+        record.attribute("cufflink.job.id"),
+        Some(job_id.to_string().as_str())
+    );
+    assert_eq!(record.attribute("user.id"), None);
+    assert_eq!(record.attribute("cufflink.schedule.name"), None);
+}
+
+#[tokio::test]
+async fn a_scheduled_job_a_user_enqueued_names_both_in_its_run_record() {
+    let capture = Capture::start().await.expect("capture");
+    let Some(jobs) = JobService::start(&capture.env()).await else {
+        return;
+    };
+    let job_id = jobs.record(&job("say", 60, 1)).await;
+    jobs.pool
+        .get()
+        .await
+        .expect("checkout")
+        .execute(
+            "UPDATE wasm_jobs SET schedule_name = 'sweep', auth_subject = 'user-7' WHERE id = $1",
+            &[&job_id],
+        )
+        .await
+        .expect("a scheduled job of a user");
+    jobs.publish(job_id).await;
+    wasm_jobs::set_published(&jobs.pool, job_id, true)
+        .await
+        .expect("published");
+    let row = jobs
+        .until(job_id, "ended", |row| row.status.is_terminal())
+        .await;
+    assert_eq!(row.status, JobStatus::Completed);
+    let (_, _, ran) = said_as(&capture, "job").await;
+    let record = run_of(&capture, &ran).await;
+    assert_ran(&record, "long");
+    for (name, value) in [
+        ("cufflink.job.id", job_id.to_string()),
+        ("cufflink.schedule.name", "sweep".to_string()),
+        ("user.id", "user-7".to_string()),
+    ] {
+        assert_eq!(record.attribute(name), Some(value.as_str()), "{name}");
+    }
 }
 
 #[tokio::test]

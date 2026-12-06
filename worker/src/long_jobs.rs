@@ -6,7 +6,7 @@ use cufflink_platform::nats_manager::delivery::{decide, Decision, Outcome, CAPAC
 use cufflink_platform::nats_manager::dlq::DeadLetter;
 use cufflink_platform::nats_manager::events::LONG_JOBS_STREAM;
 use cufflink_platform::nats_manager::pump::{
-    self, heartbeat_for, MessageMeta, PumpConfig, Work, WorkLabel,
+    self, heartbeat_for, Handled, MessageMeta, PumpConfig, Work, WorkLabel,
 };
 use cufflink_platform::repo::deployments::{execution_context, ExecutionContext};
 use cufflink_platform::repo::wasm_jobs::{self, Claim, Failure, Fence, Fenced, Requeue, WasmJob};
@@ -14,11 +14,14 @@ use cufflink_platform::router::jobs::state::{
     classify, decide_job, inspect, Attempt, Inspection, JobDecision, JobErrorClass,
 };
 use cufflink_platform::router::jobs::{count_transition, dead_letter, fail_lost, JOB_RETENTION};
+use cufflink_platform::runs::{Ended, Ending, Running};
 use cufflink_platform::wasm_runtime::budget::Hold;
 use cufflink_platform::wasm_runtime::{Class, Invocation, InvocationKind, WasmEngine};
 use cufflink_platform::AppState;
+use cufflink_telemetry::run::ErrorClass;
 use cufflink_telemetry::Kind;
 use cufflink_types::backoff::Backoff;
+use cufflink_types::event::attribute;
 use cufflink_types::host::request::JobMeta;
 use cufflink_types::AckMode;
 use eyre::Context;
@@ -177,11 +180,11 @@ impl Work for LongJobs {
         &self,
         msg: Arc<async_nats::jetstream::Message>,
         _meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let worker = self.clone();
         async move {
             let _in_flight = jobs::in_flight("long");
-            worker.run_job(&msg.payload).await
+            worker.run_job(&msg.payload).await.into()
         }
         .boxed()
     }
@@ -333,8 +336,16 @@ impl LongJobs {
                 );
                 let span = jobs::enqueued(&claim.job);
                 async {
-                    let (attempt, _response) = self.execute(&claim, claimed_at).await;
-                    self.conclude(&claim, attempt).await
+                    let Attempted {
+                        attempt,
+                        hold: _response,
+                        run,
+                    } = self.execute(&claim, claimed_at).await;
+                    let (outcome, dead_lettered) = self.conclude(&claim, attempt).await;
+                    if let Some(run) = run {
+                        run.finish(dead_lettered);
+                    }
+                    outcome
                 }
                 .instrument(span)
                 .await
@@ -377,7 +388,7 @@ impl LongJobs {
         }
     }
 
-    async fn execute(&self, claim: &Claim, claimed_at: Instant) -> (Attempt, Hold) {
+    async fn execute(&self, claim: &Claim, claimed_at: Instant) -> Attempted {
         let lost = CancellationToken::new();
         let lease_lost = async {
             hold_lease(self.lease, claimed_at, || {
@@ -393,38 +404,49 @@ impl LongJobs {
             Either::Right(((), attempt)) => attempt.await,
         };
         if lost.is_cancelled() {
-            (Attempt::LeaseLost, Hold::none())
+            Attempted {
+                attempt: Attempt::LeaseLost,
+                hold: Hold::none(),
+                ..attempt
+            }
         } else {
             attempt
         }
     }
 
-    async fn attempt(&self, job: &WasmJob, lost: &CancellationToken) -> (Attempt, Hold) {
+    async fn attempt(&self, job: &WasmJob, lost: &CancellationToken) -> Attempted {
         let (service_id, version) = (job.service_id, job.service_version);
         let lookup = execution_context(self.pool(), service_id, version).await;
         let context = match job_context(lookup, job) {
             Ok(context) => context,
-            Err(attempt) => return (attempt, Hold::none()),
+            Err(attempt) => {
+                return Attempted {
+                    attempt,
+                    hold: Hold::none(),
+                    run: None,
+                }
+            }
         };
+        let root = tracing::Span::current();
         context
             .identity()
             .scope(version)
             .running(Kind::Job, job.handler.as_str())
-            .record_on(&tracing::Span::current());
+            .record_on(&root);
+        let running = job_run(root, job, &context);
         let Some(compiled) = self
             .wasm_engine
             .get_module(service_id, version, context.wasm_hash.as_deref())
             .await
         else {
-            return (
-                Attempt::failed(
-                    JobErrorClass::HandlerError,
-                    format!(
-                        "WASM module for service {service_id} v{version} not loaded on this worker"
-                    ),
-                ),
-                Hold::none(),
+            let error = format!(
+                "WASM module for service {service_id} v{version} not loaded on this worker"
             );
+            return Attempted {
+                attempt: Attempt::failed(JobErrorClass::HandlerError, error.clone()),
+                hold: Hold::none(),
+                run: Some(running.ended(Ended::failed(ErrorClass::Internal, Some(error)))),
+            };
         };
         let run = self
             .wasm_engine
@@ -448,15 +470,22 @@ impl LongJobs {
                 },
             )
             .await;
-        classify(
+        let at_hard_deadline = self.app_state.shutdown.hard_deadline_reached();
+        let ended = Ended::of(&run, at_hard_deadline);
+        let (attempt, hold) = classify(
             run,
             job,
-            self.app_state.shutdown.hard_deadline_reached(),
+            at_hard_deadline,
             self.wasm_engine.capacity_deferrals_allowed(),
-        )
+        );
+        Attempted {
+            attempt,
+            hold,
+            run: Some(running.ended(ended)),
+        }
     }
 
-    async fn conclude(&self, claim: &Claim, attempt: Attempt) -> Outcome {
+    async fn conclude(&self, claim: &Claim, attempt: Attempt) -> (Outcome, bool) {
         let Claim { job, fence } = claim;
         let written = match &attempt {
             Attempt::Completed(result) => {
@@ -490,16 +519,16 @@ impl LongJobs {
         match written {
             Ok((transition, Fenced::Held, outcome)) => {
                 transition.count();
-                outcome
+                (outcome, transition == Transition::Failed)
             }
             Ok((transition, Fenced::Lost, _)) => {
                 fence_lost(transition.op(), fence);
                 jobs::record("long", "lease_lost");
-                Outcome::Ok
+                (Outcome::Ok, false)
             }
             Err(e) => {
                 error!("Failed to record how job {} ended: {}", job.id, e);
-                retry_in(STORE_RETRY, e.to_string())
+                (retry_in(STORE_RETRY, e.to_string()), false)
             }
         }
     }
@@ -560,6 +589,21 @@ impl LongJobs {
             }
         }
     }
+}
+
+struct Attempted {
+    attempt: Attempt,
+    hold: Hold,
+    run: Option<Ending>,
+}
+
+fn job_run(root: tracing::Span, job: &WasmJob, context: &ExecutionContext) -> Running {
+    let running = jobs::started(root, "long", context, job.schedule_name.as_deref());
+    running.event().set(attribute::JOB_ID, job.id.to_string());
+    if let Some(user) = &job.auth_subject {
+        running.event().set(attribute::USER_ID, user.clone());
+    }
+    running
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -746,6 +790,7 @@ mod tests {
             service_name: "stock-service".to_string(),
             schema: "stock_service".to_string(),
             wasm_hash: None,
+            commit_hash: None,
             publishes: None,
             extensions: Vec::new(),
         };
