@@ -8,6 +8,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
 use opentelemetry_proto::tonic::resource::v1::Resource;
+use opentelemetry_proto::tonic::trace::v1::status::StatusCode as SpanStatus;
 use prost::Message;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,6 +25,10 @@ pub struct Signal {
     pub trace_id: String,
     pub span_id: String,
     pub parent_span_id: String,
+    /// A log record's severity text; empty for a span.
+    pub severity: String,
+    /// A span's status code (`UNSET`, `OK` or `ERROR`); empty for a log record.
+    pub status: String,
     pub attributes: BTreeMap<String, String>,
     pub resource: BTreeMap<String, String>,
 }
@@ -148,6 +153,14 @@ async fn traces(State(received): State<Kept>, body: Bytes) -> StatusCode {
                             trace_id: hex::encode(span.trace_id),
                             span_id: hex::encode(span.span_id),
                             parent_span_id: hex::encode(span.parent_span_id),
+                            severity: String::new(),
+                            status: span
+                                .status
+                                .and_then(|status| SpanStatus::try_from(status.code).ok())
+                                .unwrap_or(SpanStatus::Unset)
+                                .as_str_name()
+                                .trim_start_matches("STATUS_CODE_")
+                                .to_owned(),
                             attributes: attributes(span.attributes),
                             resource: resource.clone(),
                         })
@@ -173,6 +186,8 @@ async fn logs(State(received): State<Kept>, body: Bytes) -> StatusCode {
                             trace_id: hex::encode(record.trace_id),
                             span_id: hex::encode(record.span_id),
                             parent_span_id: String::new(),
+                            severity: record.severity_text,
+                            status: String::new(),
                             attributes: attributes(record.attributes),
                             resource: resource.clone(),
                         })
@@ -228,7 +243,7 @@ fn text(value: AnyValue) -> String {
 mod tests {
     use super::*;
     use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
-    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 
     fn string(name: &str, value: &str) -> KeyValue {
         KeyValue {
@@ -274,6 +289,10 @@ mod tests {
                             string("cufflink.service", "notes"),
                             string("http.method", "GET"),
                         ],
+                        status: Some(Status {
+                            code: SpanStatus::Error.into(),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -291,6 +310,7 @@ mod tests {
                         }),
                         trace_id: vec![0xab; 16],
                         span_id: vec![0x01; 8],
+                        severity_text: "ERROR".into(),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -318,6 +338,10 @@ mod tests {
         assert_eq!(span.span_id, "01".repeat(8));
         assert_eq!(span.parent_span_id, "");
         assert_eq!(
+            (span.status.as_str(), span.severity.as_str()),
+            ("ERROR", "")
+        );
+        assert_eq!(
             span.resource.get("service.name").map(String::as_str),
             Some("cufflink-platform")
         );
@@ -330,6 +354,7 @@ mod tests {
             (&span.trace_id, &span.span_id)
         );
         assert_eq!(log.scope(), []);
+        assert_eq!((log.severity.as_str(), log.status.as_str()), ("ERROR", ""));
         assert_eq!(capture.spans().len(), 1);
         assert_eq!(capture.logs().len(), 1);
     }
