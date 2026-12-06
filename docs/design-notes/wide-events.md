@@ -144,7 +144,7 @@ lives under `cufflink.`, so no platform field can collide with a guest's
 | `cufflink.event` | string | `cufflink_event` | `run` |
 | `cufflink.tenant`, `cufflink.service`, `cufflink.version`, `cufflink.handler`, `cufflink.kind` | string | `service_namespace`, `service_name`, `service_version`, `cufflink_handler`, `cufflink_kind` | the scope, as every scoped record carries it (`docs/observability.md`, "The scope"). The collector moves the first three to the resource. An unresolved request carries none |
 | `cufflink.outcome` | string | `cufflink_outcome` | `ok`, `refused`, `failed` or `cancelled` (section 2.3) |
-| `cufflink.duration_ms` | double | `cufflink_duration_ms` | from the run's start to its end, to the microsecond |
+| `cufflink.duration_ms` | double | `cufflink_duration_ms` | from the run's start to its end, to the microsecond. A request ends when its response head is ready; a message, schedule or job run ends when its handler answers or fails (`Running::ended`), not when the delivery is settled (#149, PR 5) |
 | `request.id` | string | `request_id` | section 7 |
 | trace id, span id | record fields | `trace_id`, `span_id` | the root span's, so the record opens its trace |
 | `cufflink.commit` | string | `cufflink_commit` | the deployment's `commit_hash` as the registry holds it; absent when the deploy named none |
@@ -238,7 +238,7 @@ facts are also fields, and nothing parses it:
 ```text
 POST /orders/:id 422 refused 12.4ms
 subscription on_order_created ok 3.1ms
-schedule sweep failed 30001.0ms: deadline exceeded
+schedule sweep failed 30001.0ms: WASM execution timed out after 30s
 ```
 
 ### 2.3 Outcome and level
@@ -255,6 +255,7 @@ level is the record's severity, so Loki's `detected_level` and
 | 4xx | `refused` | — |
 | 5xx | `failed` | the status (`500`, `503`, …), or a finer class when the platform knows one (section 2.7) |
 | the client went away before the head was ready (the future is dropped) | `cancelled` | `cancelled` |
+| a Rust panic in the run | `failed` | `internal` (#149, PR 5) |
 
 **Subscriptions and inline schedules** (`nats_manager::delivery::Outcome` and `HandlerFailure`)
 
@@ -281,7 +282,8 @@ table below is that mapping.
 | `Outcome::Invalid` (the payload is not JSON or not a fire) | `refused` | — | yes |
 | `Outcome::Retry` from `DeliveryControl::RetryAfter` (the guest asked) | `refused` | — | yes. The guest chose to wait, so it is not a fault |
 | `Outcome::Retry`, the guest answered 5xx or an unreadable answer | `failed` | the status, or `invalid_answer` | yes |
-| `HandlerFailure::Failed`: a trap, an out-of-memory, a timeout | `failed` | `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | yes |
+| `HandlerFailure::Failed`: a trap, an out-of-memory, a timeout | `failed` | `ExecutionError::class`, the one classification every kind of run uses (2.7, #149) | yes |
+| a Rust panic in the run | `failed` | `internal` | yes (#149) |
 | `HandlerFailure::Settled` (undelivered with an answer) | by the settled outcome, as above | | yes |
 | `HandlerFailure::Interrupted`, or `Outcome::Interrupted` (shutdown in the run) | `cancelled` | `interrupted` | yes |
 | `HandlerFailure::NotStarted`, `HandlerFailure::Deferred`, or `Outcome::NotStarted`, `Outcome::Deferred` (capacity) | — | — | **no**: the handler never ran, `cufflink_wasm_*` metrics count it, and the redelivery is its run |
@@ -293,7 +295,11 @@ until it is mapped. It is tested under both ack modes.
 
 A dead-lettered message is a `refused` or `failed` run whose `Decision` adds
 `cufflink.delivery.dead_lettered=true`. A schedule fire whose job cannot be
-enqueued is `failed` with `error.type=enqueue`.
+enqueued is `failed` with `error.type=enqueue`. The cause of a platform
+handler's failure or of a failed enqueue is logged as a separate error-level
+line inside the run's span, beside its record, as the `Database error`
+lines are (2.7); the record carries only the platform's own text (#149,
+PR 5).
 
 `Subscription handler error for <subject>: <reason>`
 (`subscriptions.rs:641-645`) goes: the run's `failed` record, at error,
@@ -383,7 +389,8 @@ pub enum Settled { Handled, Refused, Failed(ErrorClass), Interrupted }
 - A `RunEvent` dropped without `finish` emits nothing and is a bug; a debug
   assertion catches it in tests. The HTTP path calls `finish` from a guard's
   `Drop` when the request future is dropped, which is the `cancelled` row of
-  2.3.
+  2.3. A drop while a Rust panic unwinds is the run's failure instead,
+  `failed` with `error.type=internal`, on every kind of run (#149, PR 5).
 
 `RUST_LOG` filters `cufflink::run` like any target. The default filter
 `info,cufflink_<component>=debug` passes it. An operator who sets
@@ -622,7 +629,8 @@ The caller opens the request span and passes it as `root`: `TraceLayer`
 on the HTTP path, and `service_call.rs:374-381` in process. `serve` opens
 the event when the path emits one, runs `inner` under `RUN`, and finishes
 the event with the answer, or `cancelled` from a guard's `Drop` when the
-future is dropped first. It answers the route name the handler resolved,
+future is dropped first (`failed`, `internal` when a panic dropped it,
+#149). It answers the route name the handler resolved,
 which `run::http` labels its histogram with. An in-process call therefore
 emits its callee's event exactly as an HTTP call to the callee does.
 
@@ -1308,6 +1316,7 @@ together. Publishing needs the owner's yes.
 | A schedule fire with `overlap=skip` is superseded | No record; the metric counts it, as today |
 | The OTLP exporter is down | The batch processor drops records as it does today; stdout still has every run |
 | The platform shuts down in a request | The guard finishes it `cancelled`; the batch processor flushes on shutdown as today |
+| A Rust panic in a run, HTTP included | `failed`, `error.type=internal`, never `cancelled` (#149, PR 5) |
 | A claim the manifest names is an object | Not recorded |
 | A path segment is a secret (a link token) | It is never on the event, which holds the route template. The request span keeps `url.path` (8, Q3), so Tempo holds it for its retention, behind the operator's access to Tempo |
 | A guest enqueues outbox rows without `event::run_headers()` | They are relayed as today; their consumers mint ids and start traces of their own |
