@@ -599,6 +599,14 @@ Rolling a platform back from v0.41.2 to v0.41.1:
 | Web and extension runners | Nothing: each runner exports its own traces, so any mix of runner and platform releases runs |
 | The database | Nothing: v0.41.2 has no migration |
 
+Rolling a platform back from v0.41.3 to v0.41.2:
+
+| What v0.41.3 changed | Before rolling the platform back |
+|----------------------|----------------------------------|
+| `WEB_EVENTS` | Nothing for the platform: the web runner reads it, and a runner of v0.41.3 converges against a platform of v0.41.2 as against its own. Before rolling a web runner back to v0.41.2, unset `WEB_EVENTS=off` and give it a route to NATS: v0.41.2 ignores the variable and retries a NATS connection until it reaches one |
+| `WASM_WAIT_RELEASE` | Nothing: v0.41.2 reads the same values |
+| The database | Nothing: v0.41.3 has no migration |
+
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
 and v0.40.5 receives that upload whole again before it writes it, holding
@@ -1492,6 +1500,60 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in v0.41.3
+
+- **A web runner can run without NATS.** `WEB_EVENTS` (`on` or `off`,
+  default `on`) chooses how a web runner learns of a release. On, it
+  subscribes to `deploy.web` and `undeploy.web` as before. Off, it makes no
+  NATS connection, uses no `NATS_*` setting (each one set beside it is
+  logged as ignored; a `NATS_PASSWORD_FILE` or `NATS_NKEY_SEED_FILE` is
+  still read at start, as every secret file is) and converges by its
+  reconcile alone, so a runner on a network with no route to NATS no longer
+  retries a connection forever. The runner logs its mode as it starts
+  (`events="on"` or `events="off"`), and `/_cufflink/ready` does not wait
+  for a deploy listener it does not have
+  ([without NATS](deployment.md#web-runner)).
+- **What a runner with events off gives up** is what only an event does:
+  - a release or a rollback lands within one `WEB_RECONCILE_SECS` (default
+    30) instead of at once;
+  - **a deleted app is not stopped**: its processes keep serving until the
+    runner restarts. A [tenant-scoped](deployment.md#tenant-scoped-web-runner)
+    runner still stops every app of its tenant once the tenant is deleted,
+    since the platform then refuses its key; a shared runner keeps a deleted
+    tenant's apps too, as it does with events on;
+  - a version whose bundle records no hash is never switched to, and a
+    bundle whose new process failed its health check is tried again only
+    once the app's current bundle changes;
+  - a host the runner found no deployment for is remembered as unknown for
+    up to 10 s, so an app's first requests after its first release can
+    still answer 404 for that long.
+- The on/off parser the platform uses for `WASM_WAIT_RELEASE` is now shared
+  with the web runner; it accepts exactly what it did.
+- The local stack's `docker-compose.yml` keeps Postgres 18, whose data
+  directories it already holds; CI's service containers run Postgres 19.
+
+**Upgrading (operators):** nothing changes until a runner sets
+`WEB_EVENTS=off`. Set it only on a web runner with no route to NATS, and
+give that runner a network that reaches `PLATFORM_URL` alone
+([network](deployment.md#tenant-scoped-web-runner)). A runner that reaches
+NATS keeps the default: it applies releases, rollbacks and undeploys at
+once. Upgrade the runner before setting the variable: an older runner
+ignores `WEB_EVENTS` and keeps connecting to NATS. Its NATS user can be
+removed once it runs with events off. `WEB_RECONCILE_SECS` (or
+`WEB_POLL_SECS`) of `0` is refused at startup, as before, so a runner with
+events off always reconciles.
+
+Crates: a patch release of every published crate, none of which changes.
+cufflink-types, cufflink-migrate, cufflink-pgcodec, cufflink-sdk-macros
+and cufflink 0.25.3, cufflink-fn 0.41.3, cufflink-cli 0.32.3,
+cufflink-nats 0.9.15, cufflink-native 0.13.3, cufflink-model 0.1.17 and
+cufflink-sql-parse 0.5.3 are bumped so the tagged commit publishes them.
+`cufflink init` still scaffolds `cufflink = "0.25"` and `cufflink-fn =
+"0.41"`.
+
+Rolling a platform back from v0.41.3 to v0.41.2 needs nothing undone
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.41.2
 
