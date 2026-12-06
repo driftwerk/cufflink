@@ -66,7 +66,14 @@ impl World {
             .deploy_module(&self.tenant, manifest, &common::guest::module_bytes())
             .await;
         assert_eq!(status, 200, "{body}");
-        until_loops(&[&self.platform], 2.0).await.expect("in time");
+        let loops = ["subscriptions", "schedules"]
+            .iter()
+            .filter_map(|declared| manifest[declared].as_array())
+            .map(Vec::len)
+            .sum::<usize>();
+        until_loops(&[&self.platform], loops as f64)
+            .await
+            .expect("in time");
     }
 
     async fn publish(&self, leaf: &str, headers: &[(&str, &str)]) {
