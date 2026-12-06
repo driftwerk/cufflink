@@ -4,6 +4,7 @@ use crate::nats_conn::{
     hand_back, next_or_hand_back, start_fetch, BatchStep, FetchError, HandBack, Pull, PullBatch,
     NAK_DRAIN_BUDGET,
 };
+use crate::runs::Ending;
 use crate::shutdown::Shutdown;
 use async_nats::jetstream::{self, consumer::PullConsumer, AckKind};
 use chrono::{DateTime, Utc};
@@ -60,10 +61,23 @@ pub trait Delivery: HandBack + Sync + 'static {
     fn settle(&self, settle: Settle) -> BoxFuture<'_, Result<(), String>>;
 }
 
+/// What handling a message came to: the outcome its delivery is settled
+/// by, and the run of a handler it ended, if one began.
+pub struct Handled {
+    pub outcome: Outcome,
+    pub run: Option<Ending>,
+}
+
+impl From<Outcome> for Handled {
+    fn from(outcome: Outcome) -> Self {
+        Self { outcome, run: None }
+    }
+}
+
 pub trait Work<M: Delivery = jetstream::Message>: Send + Sync + 'static {
     fn label(&self) -> WorkLabel;
 
-    fn handle(&self, msg: Arc<M>, meta: MessageMeta) -> BoxFuture<'static, Outcome>;
+    fn handle(&self, msg: Arc<M>, meta: MessageMeta) -> BoxFuture<'static, Handled>;
 
     fn decide(&self, outcome: &Outcome, meta: &MessageMeta) -> Decision;
 
@@ -265,7 +279,7 @@ impl<M: Delivery> Pump<M> {
         }
     }
 
-    async fn handle(&self, msg: &Arc<M>, meta: &MessageMeta) -> Outcome {
+    async fn handle(&self, msg: &Arc<M>, meta: &MessageMeta) -> Handled {
         let mut handling = self.work.handle(Arc::clone(msg), meta.clone());
         let Some(every) = self.config.heartbeat else {
             return handling.await;
@@ -275,7 +289,7 @@ impl<M: Delivery> Pump<M> {
         loop {
             tokio::select! {
                 biased;
-                outcome = &mut handling => return outcome,
+                handled = &mut handling => return handled,
                 _ = beat.tick() => {
                     metrics::counter!("cufflink_pump_heartbeats_total", "kind" => self.label.kind)
                         .increment(1);
@@ -287,17 +301,17 @@ impl<M: Delivery> Pump<M> {
         }
     }
 
-    async fn settle(&self, msg: &M, meta: &MessageMeta, decision: &Decision) {
-        let settled = match decision {
-            Decision::Ack => msg.settle(Settle::Ack).await,
-            Decision::Nak(delay) => msg.settle(Settle::Nak(*delay)).await,
-            Decision::Term { .. } => msg.settle(Settle::Term).await,
+    async fn settle(&self, msg: &M, meta: &MessageMeta, decision: &Decision) -> bool {
+        let (settled, dead_lettered) = match decision {
+            Decision::Ack => (msg.settle(Settle::Ack).await, false),
+            Decision::Nak(delay) => (msg.settle(Settle::Nak(*delay)).await, false),
+            Decision::Term { .. } => (msg.settle(Settle::Term).await, false),
             Decision::DeadLetterThenTerm { reason } => {
                 match self.work.dead_letter(msg, meta, reason).await {
-                    None => msg.settle(Settle::Term).await,
+                    None => (msg.settle(Settle::Term).await, false),
                     Some(letter) => match self.dead_letters.publish(&letter).await {
-                        Ok(()) => msg.settle(Settle::Term).await,
-                        Err(_) => msg.settle(Settle::Nak(DEAD_LETTER_RETRY)).await,
+                        Ok(()) => (msg.settle(Settle::Term).await, true),
+                        Err(_) => (msg.settle(Settle::Nak(DEAD_LETTER_RETRY)).await, false),
                     },
                 }
             }
@@ -311,6 +325,7 @@ impl<M: Delivery> Pump<M> {
                 "Could not settle a message; the server redelivers it"
             );
         }
+        dead_lettered
     }
 
     async fn deliver(self, msg: M, _slot: OwnedSemaphorePermit) {
@@ -326,14 +341,17 @@ impl<M: Delivery> Pump<M> {
         };
         let msg = Arc::new(msg);
         let started = Instant::now();
-        let outcome = self.handle(&msg, &meta).await;
+        let Handled { outcome, run } = self.handle(&msg, &meta).await;
         metrics::histogram!(
             "cufflink_subscription_handler_duration_seconds",
             "kind" => self.label.kind
         )
         .record(started.elapsed().as_secs_f64());
         let decision = self.work.decide(&outcome, &meta);
-        self.settle(&msg, &meta, &decision).await;
+        let dead_lettered = self.settle(&msg, &meta, &decision).await;
+        if let Some(run) = run {
+            run.finish(dead_lettered);
+        }
         self.count(result_label(&outcome, &decision), 1);
     }
 }
@@ -740,7 +758,7 @@ mod tests {
             }
         }
 
-        fn handle(&self, msg: Arc<FakeMessage>, _meta: MessageMeta) -> BoxFuture<'static, Outcome> {
+        fn handle(&self, msg: Arc<FakeMessage>, _meta: MessageMeta) -> BoxFuture<'static, Handled> {
             let panics = self.panics_on == Some(msg.sequence);
             let (running, most, handled) = (
                 Arc::clone(&self.running),
@@ -755,7 +773,7 @@ mod tests {
                 running.fetch_sub(1, Ordering::SeqCst);
                 assert!(!panics, "the handler panics");
                 handled.fetch_add(1, Ordering::SeqCst);
-                outcome
+                outcome.into()
             }
             .boxed()
         }

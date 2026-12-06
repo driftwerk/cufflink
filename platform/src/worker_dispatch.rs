@@ -239,6 +239,7 @@ mod tests {
             service_name: "stock-service".into(),
             schema: "stock_service".into(),
             wasm_hash: None,
+            commit_hash: None,
             publishes: Some(vec![]),
             extensions: Vec::new(),
         }

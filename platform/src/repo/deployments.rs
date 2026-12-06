@@ -236,6 +236,7 @@ pub struct ExecutionContext {
     pub service_name: String,
     pub schema: String,
     pub wasm_hash: Option<String>,
+    pub commit_hash: Option<String>,
     pub publishes: Option<Vec<String>>,
     pub extensions: Vec<String>,
 }
@@ -260,7 +261,8 @@ pub async fn execution_context(
     let client = pool.get().await?;
     let row = client
         .query_opt(
-            "SELECT s.tenant_id, t.slug, s.name, d.wasm_hash, d.manifest->'publishes' AS publishes,
+            "SELECT s.tenant_id, t.slug, s.name, d.wasm_hash, d.commit_hash,
+                    d.manifest->'publishes' AS publishes,
                     d.manifest->'extensions' AS extensions,
                     d.manifest->>'schema_name' AS schema_name
              FROM deployments d
@@ -280,6 +282,7 @@ pub async fn execution_context(
         ),
         service_name: r.get("name"),
         wasm_hash: r.get("wasm_hash"),
+        commit_hash: r.get("commit_hash"),
         publishes: r
             .get::<_, Option<Value>>("publishes")
             .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok()),

@@ -351,6 +351,7 @@ async fn execution_context_joins_tenant_and_deployment() {
             service_name: "catalog".into(),
             schema: "catalog_service".into(),
             wasm_hash: Some("abc".into()),
+            commit_hash: None,
             publishes: Some(vec!["harbor.books.>".into()]),
             extensions: vec!["google.token".into()],
         }

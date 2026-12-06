@@ -7,6 +7,7 @@ use crate::policy::PolicyKey;
 use crate::registry::RegisteredService;
 use crate::repo::deployments::{Adoption, Snapshot};
 use crate::repo::services::Service;
+use crate::runs::{Ended, Running};
 use crate::schema_manager::adopt::{self, AdoptionReport};
 use crate::schema_manager::executor::{
     apply_schema, check_adoption, ensure_schema, execute_online, execute_phase,
@@ -18,13 +19,16 @@ use crate::schema_manager::migrate_exec::MigrationRef;
 use crate::schema_manager::sql_migrations::{self, MigrationsReport};
 use crate::tenant_sessions::{Purpose, ServiceSessions};
 use crate::AppState;
+use cufflink_telemetry::run::{ErrorClass, RunEvent};
+use cufflink_telemetry::{scoped_span, Kind};
+use cufflink_types::event::attribute;
 use cufflink_types::manifest::validate::folded;
 use cufflink_types::{HistoryMode, SchemaDiff};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, Instrument};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Default)]
@@ -505,20 +509,7 @@ async fn run_phases(
     };
     if let Some(hook) = hook {
         progress.phase("on_migrate", json!({})).await;
-        crate::router::crud::execute_hook_as(
-            crate::wasm_runtime::InvocationKind::OnMigrate,
-            crate::wasm_runtime::Class::Committed,
-            state,
-            &hook.service,
-            hook.name,
-            on_migrate_body(&prepared.diff)?,
-            None,
-            None,
-        )
-        .await
-        .map_err(|e| {
-            PlatformError::SchemaMigration(format!("on_migrate hook '{}' failed: {}", hook.name, e))
-        })?;
+        migrate(state, hook, on_migrate_body(&prepared.diff)?).await?;
     }
     let destructive =
         execute_phase(tenant_pool, &prepared.destructive_sql, statement_timeout).await?;
@@ -535,6 +526,40 @@ async fn run_phases(
         executed,
         migrations,
         adoption,
+    })
+}
+
+async fn migrate(state: &Arc<AppState>, hook: &Hook<'_>, body: Value) -> PlatformResult<()> {
+    let span = scoped_span!(
+        "on_migrate",
+        hook.service
+            .identity()
+            .scope(Some(hook.service.version))
+            .running(Kind::OnMigrate, hook.name)
+    );
+    let run = Running::new(RunEvent::new(span.clone()));
+    if let Some(commit) = &hook.service.commit_hash {
+        run.event().set(attribute::COMMIT, commit.clone());
+    }
+    let ran = crate::router::crud::execute_hook_as(
+        crate::wasm_runtime::InvocationKind::OnMigrate,
+        crate::wasm_runtime::Class::Committed,
+        state,
+        &hook.service,
+        hook.name,
+        body,
+        None,
+        None,
+    )
+    .instrument(span)
+    .await;
+    let ended = match &ran {
+        Ok(_) => Ended::handled(),
+        Err(_) => Ended::failed(ErrorClass::Runtime, None),
+    };
+    run.finish(ended.end(false));
+    ran.map(drop).map_err(|e| {
+        PlatformError::SchemaMigration(format!("on_migrate hook '{}' failed: {}", hook.name, e))
     })
 }
 

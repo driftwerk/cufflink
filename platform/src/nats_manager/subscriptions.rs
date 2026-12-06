@@ -6,22 +6,25 @@ use crate::nats_manager::consumers::LoopKey;
 use crate::nats_manager::delivery::{decide, Decision, Outcome};
 use crate::nats_manager::dlq::{dlq_subject, DeadLetter, DlqKind};
 use crate::nats_manager::pump::{
-    self, MessageMeta, PumpConfig, PumpExit, Stop, SubscriptionLabel, Work, WorkLabel,
+    self, Handled, MessageMeta, PumpConfig, PumpExit, Stop, SubscriptionLabel, Work, WorkLabel,
 };
 use crate::nats_manager::reconciler::{DesiredLoop, RunningLoop, Served, WorkSpec};
 use crate::nats_manager::subjects::{is_valid_publish_subject, PLATFORM_INBOX_PREFIX};
 use crate::registry::ServiceIdentity;
 use crate::router::guest_response;
+use crate::runs::{Ended, Running};
 use crate::schedules::work::ScheduleWork;
 use crate::shutdown::DrainOutcome;
 use crate::tenant_sessions::{Purpose, Statements};
-use crate::wasm_runtime::{Class, ExecutionError, GuestOutput, Invocation, InvocationKind};
+use crate::wasm_runtime::{Answer, Class, ExecutionError, GuestOutput, Invocation, InvocationKind};
 use crate::AppState;
 use async_nats::jetstream;
 use async_nats::HeaderMap;
+use cufflink_telemetry::run::{ErrorClass, RunEvent};
 use cufflink_telemetry::{scoped_span, Kind};
 use cufflink_types::backoff::Backoff;
 use cufflink_types::delivery::DeliveryControl;
+use cufflink_types::event::attribute;
 use cufflink_types::host::nats::header_has_prefix;
 use cufflink_types::host::request::{GuestRequest, SubscriptionMeta, METHOD_SUBSCRIPTION};
 use cufflink_types::AckMode;
@@ -35,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 pub const FEATURES: &[&str] = &[
     cufflink_types::features::NATS_CONSUMER_CONFIG,
@@ -438,7 +441,7 @@ impl Work for SubscriptionWork {
         &self,
         msg: Arc<jetstream::Message>,
         meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let ctx = Arc::clone(&self.ctx);
         async move { handle_message(&ctx, &msg, &meta).await }.boxed()
     }
@@ -488,14 +491,17 @@ impl Work for SubscriptionWork {
 pub(crate) enum HandlerFailure {
     Interrupted(eyre::Report),
     NotStarted(eyre::Report),
-    Failed(eyre::Report),
+    Failed {
+        class: ErrorClass,
+        reason: eyre::Report,
+    },
     Deferred {
         after: Duration,
         reason: eyre::Report,
     },
     Settled {
-        outcome: Outcome,
-        reason: eyre::Report,
+        answer: Option<Answer>,
+        reason: String,
     },
 }
 
@@ -505,18 +511,55 @@ impl HandlerFailure {
             HandlerFailure::Interrupted(_) => Outcome::Interrupted,
             HandlerFailure::NotStarted(_) => Outcome::NotStarted,
             HandlerFailure::Deferred { after, .. } => Outcome::Deferred { after: *after },
-            HandlerFailure::Settled { outcome, .. } => outcome.clone(),
-            HandlerFailure::Failed(e) => Outcome::Retry {
+            HandlerFailure::Settled { answer, reason } => answer.clone().map_or_else(
+                || Outcome::Retry {
+                    after: None,
+                    reason: reason.clone(),
+                },
+                settled_by,
+            ),
+            HandlerFailure::Failed { reason, .. } => Outcome::Retry {
                 after: None,
-                reason: e.to_string(),
+                reason: reason.to_string(),
             },
+        }
+    }
+
+    pub(crate) fn ended(&self) -> Ended {
+        match self {
+            HandlerFailure::Interrupted(_) => Ended::interrupted(),
+            HandlerFailure::NotStarted(_) | HandlerFailure::Deferred { .. } => Ended::NotStarted,
+            HandlerFailure::Failed { class, reason } => {
+                Ended::failed(*class, Some(reason.to_string()))
+            }
+            HandlerFailure::Settled { answer, reason } => answer.as_ref().map_or_else(
+                || Ended::failed(ErrorClass::Runtime, Some(undelivered(reason))),
+                Ended::answered,
+            ),
+        }
+    }
+
+    fn reply(&self) -> String {
+        match self {
+            HandlerFailure::Settled { reason, .. } => undelivered(reason),
+            HandlerFailure::Interrupted(reason)
+            | HandlerFailure::NotStarted(reason)
+            | HandlerFailure::Failed { reason, .. }
+            | HandlerFailure::Deferred { reason, .. } => reason.to_string(),
         }
     }
 }
 
+fn undelivered(reason: &str) -> String {
+    format!("WASM execution error: {reason}")
+}
+
 impl From<eyre::Report> for HandlerFailure {
-    fn from(error: eyre::Report) -> Self {
-        HandlerFailure::Failed(error)
+    fn from(reason: eyre::Report) -> Self {
+        HandlerFailure::Failed {
+            class: ErrorClass::Internal,
+            reason,
+        }
     }
 }
 
@@ -530,17 +573,12 @@ fn answers_when_interrupted(ack: AckMode) -> bool {
 }
 
 impl HandlerOutcome {
-    fn error(&self) -> Option<String> {
+    fn ended(&self) -> Ended {
         match self {
-            HandlerOutcome::Rpc(Ok(_)) | HandlerOutcome::SideEffect(Ok(())) => None,
-            HandlerOutcome::Rpc(Err(
-                HandlerFailure::Interrupted(e)
-                | HandlerFailure::NotStarted(e)
-                | HandlerFailure::Failed(e)
-                | HandlerFailure::Deferred { reason: e, .. }
-                | HandlerFailure::Settled { reason: e, .. },
-            ))
-            | HandlerOutcome::SideEffect(Err(e)) => Some(e.to_string()),
+            HandlerOutcome::Rpc(Ok(response)) => Ended::output(response),
+            HandlerOutcome::Rpc(Err(failure)) => failure.ended(),
+            HandlerOutcome::SideEffect(Ok(())) => Ended::handled(),
+            HandlerOutcome::SideEffect(Err(_)) => Ended::failed(ErrorClass::Runtime, None),
         }
     }
 
@@ -586,29 +624,57 @@ fn settled_by(answer: guest_response::Answer) -> Outcome {
     }
 }
 
+fn delivered(event: &RunEvent, meta: &MessageMeta) {
+    event.set(attribute::MESSAGING_SYSTEM, "nats");
+    event.set(attribute::MESSAGING_DESTINATION_NAME, meta.subject.clone());
+    event.set(
+        attribute::MESSAGING_CONSUMER_GROUP_NAME,
+        meta.consumer.clone(),
+    );
+    event.set(
+        attribute::DELIVERY_ATTEMPT,
+        i64::try_from(meta.delivered).unwrap_or(i64::MAX),
+    );
+    if let Some(id) = meta
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(MESSAGE_ID_HEADER))
+        .and_then(|(_, values)| values.first())
+    {
+        event.set(attribute::MESSAGING_MESSAGE_ID, id.clone());
+    }
+}
+
+const MESSAGE_ID_HEADER: &str = "Nats-Msg-Id";
+
 async fn handle_message(
     ctx: &SubscriptionContext,
     msg: &jetstream::Message,
     meta: &MessageMeta,
-) -> Outcome {
-    let payload: Value = match serde_json::from_slice(&msg.payload) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!("Invalid JSON in event: {}", e);
-            return Outcome::Invalid {
-                reason: format!("the payload is not JSON: {e}"),
-            };
-        }
-    };
-
-    let reply_inbox = reply_inbox(msg.headers.as_ref());
-
+) -> Handled {
     let handler_span = subscription_span(
         &ctx.identity,
         &ctx.handler_name,
         &ctx.subject,
         msg.headers.as_ref(),
     );
+    let running = Running::new(RunEvent::new(handler_span.clone()));
+    delivered(running.event(), meta);
+    let payload: Value = match serde_json::from_slice(&msg.payload) {
+        Ok(v) => v,
+        Err(e) => {
+            handler_span.in_scope(|| warn!("Invalid JSON in event: {}", e));
+            return Handled {
+                outcome: Outcome::Invalid {
+                    reason: format!("the payload is not JSON: {e}"),
+                },
+                run: Some(running.ended(Ended::refused())),
+            };
+        }
+    };
+
+    let reply_inbox = reply_inbox(msg.headers.as_ref());
+
     let handled = async {
         match ctx.handler_type {
             HandlerType::DeleteCascade => HandlerOutcome::SideEffect(
@@ -627,23 +693,16 @@ async fn handle_message(
                 )
                 .await,
             ),
-            HandlerType::Wasm => HandlerOutcome::Rpc(handle_wasm(ctx, &payload, meta).await),
+            HandlerType::Wasm => {
+                HandlerOutcome::Rpc(handle_wasm(ctx, running.event(), &payload, meta).await)
+            }
         }
     }
-    .instrument(handler_span.clone())
+    .instrument(handler_span)
     .await;
 
     let outcome = handled.outcome(ctx.ack);
-    let failed = handled.error().or_else(|| match &outcome {
-        Outcome::Retry { reason, .. } | Outcome::Terminal { reason } => Some(reason.clone()),
-        _ => None,
-    });
-    if let Some(reason) = failed {
-        crate::telemetry::failing(&handler_span, || {
-            error!("Subscription handler error for {}: {}", ctx.subject, reason)
-        });
-    }
-    drop(handler_span);
+    let run = Some(running.ended(handled.ended()));
 
     match (reply_inbox.as_deref(), handled) {
         (Some(inbox), HandlerOutcome::Rpc(Ok(response))) => {
@@ -652,14 +711,14 @@ async fn handle_message(
         (
             Some(inbox),
             HandlerOutcome::Rpc(Err(
-                HandlerFailure::Failed(e) | HandlerFailure::Settled { reason: e, .. },
+                failure @ (HandlerFailure::Failed { .. } | HandlerFailure::Settled { .. }),
             )),
         ) => {
-            publish_reply(&ctx.state.nats, inbox, error_envelope(&e.to_string())).await;
+            publish_reply(&ctx.state.nats, inbox, error_envelope(&failure.reply())).await;
         }
-        (Some(inbox), HandlerOutcome::Rpc(Err(HandlerFailure::Interrupted(e)))) => {
+        (Some(inbox), HandlerOutcome::Rpc(Err(failure @ HandlerFailure::Interrupted(_)))) => {
             if answers_when_interrupted(ctx.ack) {
-                publish_reply(&ctx.state.nats, inbox, error_envelope(&e.to_string())).await;
+                publish_reply(&ctx.state.nats, inbox, error_envelope(&failure.reply())).await;
             }
         }
         (
@@ -676,7 +735,7 @@ async fn handle_message(
         }
         (None, _) => {}
     }
-    outcome
+    Handled { outcome, run }
 }
 
 const INTERNAL_HEADER_PREFIX: &str = "cufflink-";
@@ -723,6 +782,7 @@ fn subscription_request(
 }
 
 pub(crate) struct Run<'a> {
+    pub event: &'a RunEvent,
     pub identity: &'a ServiceIdentity,
     pub handler: &'a str,
     pub request: &'a GuestRequest,
@@ -732,12 +792,14 @@ pub(crate) struct Run<'a> {
 
 async fn handle_wasm(
     ctx: &SubscriptionContext,
+    run: &RunEvent,
     event: &Value,
     meta: &MessageMeta,
 ) -> Result<GuestOutput, HandlerFailure> {
     run_handler(
         &ctx.state,
         Run {
+            event: run,
             identity: &ctx.identity,
             handler: &ctx.handler_name,
             request: &subscription_request(
@@ -784,6 +846,9 @@ pub(crate) async fn run_handler(
         .scope()
         .running(run.kind, handler_name)
         .record_on(&tracing::Span::current());
+    if let Some(commit) = &service.commit_hash {
+        run.event.set(attribute::COMMIT, commit.clone());
+    }
 
     let compiled = wasm_engine
         .get_module(
@@ -803,14 +868,8 @@ pub(crate) async fn run_handler(
 
     let request_str = crate::router::guest_text(run.request).map_err(eyre::Report::from)?;
 
-    info!(
-        tenant = %tenant_slug,
-        service = %service_name,
-        "Executing WASM {} handler '{}'", what, handler_name
-    );
-
     let identity = service.identity();
-    let response = wasm_engine
+    wasm_engine
         .run_retrying_capacity(
             state.clone(),
             InvocationKind::Subscription,
@@ -834,17 +893,11 @@ pub(crate) async fn run_handler(
         .map_err(|e| {
             let e = match e {
                 ExecutionError::Undelivered { reason, answer } => {
-                    let invalid = || Outcome::Retry {
-                        after: None,
-                        reason: reason.clone(),
-                    };
-                    return HandlerFailure::Settled {
-                        outcome: answer.map_or_else(invalid, settled_by),
-                        reason: eyre::eyre!("WASM execution error: {reason}"),
-                    };
+                    return HandlerFailure::Settled { answer, reason };
                 }
                 e => e,
             };
+            let class = e.class();
             let interrupted = e.interrupted_by_shutdown(state.shutdown.hard_deadline_reached());
             let not_started = matches!(e, ExecutionError::NotStarted);
             let deferred = match &e {
@@ -866,29 +919,12 @@ pub(crate) async fn run_handler(
                 },
                 (None, true, _) => HandlerFailure::NotStarted(report),
                 (None, false, true) => HandlerFailure::Interrupted(report),
-                (None, false, false) => HandlerFailure::Failed(report),
+                (None, false, false) => HandlerFailure::Failed {
+                    class,
+                    reason: report,
+                },
             }
-        })?;
-
-    info!(
-        tenant = %tenant_slug,
-        service = %service_name,
-        "WASM {} handler '{}' completed: {}",
-        what,
-        handler_name,
-        response_preview(&response.text)
-    );
-
-    Ok(response)
-}
-
-fn response_preview(response: &str) -> String {
-    let preview: String = response.chars().take(200).collect();
-    if preview.len() < response.len() {
-        format!("{preview}...")
-    } else {
-        preview
-    }
+        })
 }
 
 fn reply_inbox(headers: Option<&HeaderMap>) -> Option<String> {
@@ -1219,19 +1255,14 @@ mod tests {
     fn an_interrupted_handler_is_answered_only_when_it_is_not_delivered_again() {
         assert!(answers_when_interrupted(AckMode::Always));
         assert!(!answers_when_interrupted(AckMode::OnSuccess));
-        let interrupted = || {
-            HandlerOutcome::Rpc(Err(HandlerFailure::Interrupted(eyre::eyre!(
-                "WASM execution error: shutting down"
-            ))))
-        };
+        let failure =
+            || HandlerFailure::Interrupted(eyre::eyre!("WASM execution error: shutting down"));
+        let interrupted = || HandlerOutcome::Rpc(Err(failure()));
         for ack in [AckMode::Always, AckMode::OnSuccess] {
             assert_eq!(interrupted().outcome(ack), Outcome::Interrupted);
         }
-        assert_eq!(
-            interrupted().error().as_deref(),
-            Some("WASM execution error: shutting down")
-        );
-        assert_eq!(HandlerOutcome::SideEffect(Ok(())).error(), None);
+        assert_eq!(interrupted().ended(), Ended::interrupted());
+        assert_eq!(failure().reply(), "WASM execution error: shutting down");
     }
 
     #[test]
@@ -1466,6 +1497,87 @@ mod delivery_tests {
     }
 
     #[test]
+    fn a_run_is_read_from_what_its_handler_did_under_either_ack_mode() {
+        use cufflink_telemetry::run::Settled;
+        let ran = |settled, answered| Ended::Ran { settled, answered };
+        let rpc = |text: &str| HandlerOutcome::Rpc(Ok(output(text)));
+        let failed = |class, message: &str| Ended::failed(class, Some(message.into()));
+        let cases = [
+            (rpc(r#"{"ok":true}"#), ran(Settled::Handled, Some(200))),
+            (
+                rpc(r#"{"__status":500,"__body":{}}"#),
+                ran(Settled::Handled, Some(500)),
+            ),
+            (
+                rpc(r#"{"__status":422,"__body":{}}"#),
+                ran(Settled::Handled, Some(422)),
+            ),
+            (
+                rpc(r#"{"__v":2,"__status":200,"__delivery":{"terminal":"closed"}}"#),
+                ran(Settled::Refused, Some(200)),
+            ),
+            (
+                rpc(r#"{"__v":2,"__status":503,"__delivery":{"retry_after_ms":10}}"#),
+                ran(Settled::Refused, Some(503)),
+            ),
+            (
+                rpc(r#"{"__v":2,"__status":99}"#),
+                Ended::failed(ErrorClass::InvalidAnswer, None),
+            ),
+            (
+                HandlerOutcome::Rpc(Err(HandlerFailure::Failed {
+                    class: ErrorClass::Trap,
+                    reason: eyre::eyre!("WASM execution error: WASM trap: unreachable"),
+                })),
+                failed(
+                    ErrorClass::Trap,
+                    "WASM execution error: WASM trap: unreachable",
+                ),
+            ),
+            (
+                HandlerOutcome::Rpc(Err(HandlerFailure::Settled {
+                    answer: None,
+                    reason: "the answer is over its cap".into(),
+                })),
+                failed(
+                    ErrorClass::Runtime,
+                    "WASM execution error: the answer is over its cap",
+                ),
+            ),
+            (
+                HandlerOutcome::Rpc(Err(HandlerFailure::NotStarted(eyre::eyre!("full")))),
+                Ended::NotStarted,
+            ),
+            (
+                HandlerOutcome::Rpc(Err(HandlerFailure::Deferred {
+                    after: Duration::from_secs(1),
+                    reason: eyre::eyre!("full"),
+                })),
+                Ended::NotStarted,
+            ),
+            (HandlerOutcome::SideEffect(Ok(())), Ended::handled()),
+            (
+                HandlerOutcome::SideEffect(Err(eyre::eyre!("value (7) violates a constraint"))),
+                Ended::failed(ErrorClass::Runtime, None),
+            ),
+        ];
+        for (handled, ended) in cases {
+            assert_eq!(
+                handled.ended(),
+                ended,
+                "{:?}",
+                handled.outcome(AckMode::Always)
+            );
+        }
+        let answered_500 = rpc(r#"{"__status":500,"__body":{}}"#);
+        assert_eq!(answered_500.outcome(AckMode::Always), Outcome::Ok);
+        assert!(matches!(
+            answered_500.outcome(AckMode::OnSuccess),
+            Outcome::Retry { .. }
+        ));
+    }
+
+    #[test]
     fn a_finished_handler_is_settled_however_full_its_service_is() {
         use crate::wasm_runtime::budget::testing;
 
@@ -1516,11 +1628,11 @@ mod delivery_tests {
     #[test]
     fn an_answer_past_the_response_cap_settles_as_it_says() {
         let failure = |status: u16, delivery| HandlerFailure::Settled {
-            outcome: settled_by(guest_response::Answer {
+            answer: Some(guest_response::Answer {
                 status: axum::http::StatusCode::from_u16(status).expect("a status"),
                 delivery,
             }),
-            reason: eyre::eyre!("past the cap"),
+            reason: "past the cap".into(),
         };
         assert_eq!(failure(200, None).outcome(), Outcome::Ok);
         assert!(matches!(

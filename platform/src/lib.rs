@@ -21,6 +21,7 @@ pub mod redis_conn;
 pub mod registry;
 pub mod repo;
 pub mod router;
+pub mod runs;
 pub mod schedules;
 pub mod schema_manager;
 pub mod secrets;
