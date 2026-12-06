@@ -3,10 +3,10 @@ use crate::app::routes::SvcService;
 use crate::auth::delegation::MintedHere;
 use crate::auth::service_identity::{self, Claims, MAX_CALL_DEPTH};
 use crate::egress::{EgressError, EgressGuard, EgressTarget, OutboundRequest};
-use crate::middleware::request_id;
+use crate::middleware::{request_id, run};
 use crate::policy::{Denied, PolicyKey};
 use crate::router::HOP_BY_HOP_HEADERS;
-use crate::telemetry::{record_response, request_span, resolving, GuestId};
+use crate::telemetry::{request_span, GuestId};
 use crate::wasm_runtime::budget::Refused;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
@@ -372,14 +372,14 @@ async fn send_local(
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
     request.extensions_mut().insert(MintedHere);
     let span = request_span(request.method(), request.uri().path(), request.headers());
-    let (response, _) = resolving(service.oneshot(request))
-        .instrument(span.clone())
-        .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(infallible) => match infallible {},
-    };
-    record_response(&span, response.status());
+    let (response, _) = run::serve(&span, request, |request| async {
+        match service.oneshot(request).await {
+            Ok(response) => response,
+            Err(infallible) => match infallible {},
+        }
+    })
+    .instrument(span.clone())
+    .await;
     refuse_event_stream(response.headers())?;
     let status = response.status().as_u16();
     let headers = response_headers(response.headers());

@@ -82,6 +82,7 @@ pub(crate) fn upload_result(stored: &PlatformResult<(Artifact, Stored)>) -> &'st
             | PlatformError::GatewayTimeout(_)
             | PlatformError::SchemaMigration(_)
             | PlatformError::Internal(_)
+            | PlatformError::Execution { .. }
             | PlatformError::Database(_)
             | PlatformError::DatabaseOp { .. }
             | PlatformError::Pool(_)

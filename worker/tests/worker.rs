@@ -6,6 +6,7 @@ use cufflink_platform::repo::wasm_jobs::{self, JobStatus, NewJob};
 use cufflink_platform::tenant_db::TenantPoolManager;
 use cufflink_testkit::infra::ChildProcess;
 use cufflink_testkit::otlp::{Capture, Signal};
+use cufflink_testkit::service_identity::KEYS;
 use cufflink_testkit::{guest, infra};
 use cufflink_types::{BackoffSpec, JobConfig, RetryOn};
 use futures_util::StreamExt;
@@ -2246,7 +2247,6 @@ impl Routed {
         services: &[(&str, serde_json::Value)],
         worker_env: &[(&str, &str)],
     ) -> Option<Self> {
-        const KEYS: &str = "k1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let platform_binary = infra::require_binary("cufflink-platform")?;
         let infra = infra::infra().await?;
         let nats_url = infra.require_nats()?;

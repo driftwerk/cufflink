@@ -13,7 +13,9 @@ pub mod monitoring;
 pub mod otlp;
 pub mod outbox;
 pub mod platform;
+pub mod request_id;
 pub mod sdk;
+pub mod service_identity;
 
 pub use deployment::Deployment;
 pub use error::{unless_absent, TestkitError};

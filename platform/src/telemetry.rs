@@ -1,8 +1,11 @@
 pub use cufflink_telemetry::{failing, init, install_metrics, shutdown};
 
+use cufflink_telemetry::run::{Call, RunEvent};
 use cufflink_telemetry::Scope;
+use cufflink_types::event::attribute;
 use std::cell::Cell;
 use std::future::Future;
+use std::time::Instant;
 
 pub fn record_pool_gauges(state: &crate::AppState) {
     cufflink_db::pool_status_gauges("platform", &state.platform_db);
@@ -52,17 +55,51 @@ pub fn span_name_for_path(method: &str, path: &str) -> String {
     }
 }
 
-tokio::task_local! {
-    static RESOLVED: Cell<Option<String>>;
+pub(crate) struct Run {
+    event: Option<RunEvent>,
+    route: Cell<Option<String>>,
 }
 
-pub async fn resolving<T>(request: impl Future<Output = T>) -> (T, Option<String>) {
-    RESOLVED
-        .scope(Cell::new(None), async {
+tokio::task_local! {
+    static RUN: Run;
+}
+
+/// Serves `request` as a run, of which `event` holds the facts when it is
+/// one that leaves a record, and answers the route name its handler resolved.
+pub(crate) async fn running<T>(
+    event: Option<RunEvent>,
+    request: impl Future<Output = T>,
+) -> (T, Option<String>) {
+    RUN.scope(
+        Run {
+            event,
+            route: Cell::new(None),
+        },
+        async {
             let answer = request.await;
-            (answer, RESOLVED.with(Cell::take))
-        })
-        .await
+            (answer, RUN.with(|run| run.route.take()))
+        },
+    )
+    .await
+}
+
+/// The current request's run event, when it is one that leaves a record.
+pub(crate) fn run_event() -> Option<RunEvent> {
+    RUN.try_with(|run| run.event.clone()).ok().flatten()
+}
+
+/// Awaits `work`, one of the current run's `call`s, and adds its time to the
+/// run's tally.
+pub(crate) async fn tallied<T>(call: Call, work: impl Future<Output = T>) -> T {
+    match run_event() {
+        Some(event) => {
+            let started = Instant::now();
+            let answer = work.await;
+            event.tally(call, started.elapsed());
+            answer
+        }
+        None => work.await,
+    }
 }
 
 fn route_name(scope: &Scope, leaf: &str) -> String {
@@ -72,12 +109,36 @@ fn route_name(scope: &Scope, leaf: &str) -> String {
     }
 }
 
-pub fn resolve(scope: &Scope, leaf: &str) {
-    let route = route_name(scope, leaf);
+/// What a request resolved to: its scope, the leaf its span and metrics are
+/// named by, the route template relative to the service, and the commit of
+/// the deployment that serves it.
+pub struct Resolved<'a> {
+    pub scope: &'a Scope,
+    pub leaf: &'a str,
+    pub route: &'a str,
+    pub commit: Option<&'a str>,
+}
+
+pub fn resolve(resolved: Resolved<'_>) {
+    let Resolved {
+        scope,
+        leaf,
+        route,
+        commit,
+    } = resolved;
+    let name = route_name(scope, leaf);
     let span = tracing::Span::current();
     scope.record_on(&span);
-    span.record("otel.name", route.as_str());
-    let _ = RESOLVED.try_with(|resolved| resolved.set(Some(route)));
+    span.record("otel.name", name.as_str());
+    let _ = RUN.try_with(|run| {
+        if let Some(event) = &run.event {
+            event.set(attribute::HTTP_ROUTE, route.to_owned());
+            if let Some(commit) = commit {
+                event.set(attribute::COMMIT, commit.to_owned());
+            }
+        }
+        run.route.set(Some(name));
+    });
 }
 
 struct HeaderExtractor<'a>(&'a axum::http::HeaderMap);
@@ -104,7 +165,6 @@ pub fn request_span(
         otel.kind = "server",
         otel.status_code = tracing::field::Empty,
         http.method = %method,
-        http.response.status_code = tracing::field::Empty,
         url.path = %path,
     );
     if let Some(id) = crate::middleware::request_id::request_id(headers) {
@@ -123,8 +183,15 @@ pub fn request_span(
     span
 }
 
-pub fn record_response(span: &tracing::Span, status: axum::http::StatusCode) {
-    span.record("http.response.status_code", status.as_u16());
+/// What the span of a request that leaves no run event records of it: a run's
+/// own event writes the same attributes when it finishes.
+pub fn record_response(span: &tracing::Span, method: &'static str, status: axum::http::StatusCode) {
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    span.set_attribute(attribute::HTTP_REQUEST_METHOD, method);
+    span.set_attribute(
+        attribute::HTTP_RESPONSE_STATUS_CODE,
+        i64::from(status.as_u16()),
+    );
     if status.is_server_error() {
         span.record("otel.status_code", "ERROR");
     }
@@ -500,17 +567,26 @@ mod tests {
 
     #[tokio::test]
     async fn the_route_a_handler_resolves_is_answered_beside_its_response() {
-        let (answer, route) = resolving(async {
-            resolve(&Scope::service("acme", "notes", 3), "notes");
+        fn resolved(scope: &Scope) -> Resolved<'_> {
+            Resolved {
+                scope,
+                leaf: "notes",
+                route: "/notes",
+                commit: None,
+            }
+        }
+        let (answer, route) = running(None, async {
+            resolve(resolved(&Scope::service("acme", "notes", 3)));
             404
         })
         .await;
         assert_eq!((answer, route.as_deref()), (404, Some("acme/notes/notes")));
 
-        let (answer, route) = resolving(async { 429 }).await;
+        let (answer, route) = running(None, async { 429 }).await;
         assert_eq!((answer, route), (429, None));
 
-        resolve(&Scope::tenant("acme"), "_jobs");
+        resolve(resolved(&Scope::tenant("acme")));
+        assert!(run_event().is_none());
     }
 
     #[test]

@@ -31,6 +31,10 @@ pub fn validate_manifest(manifest: &ServiceManifest) -> Result<(), PlatformError
     }
 
     validate_extensions("extensions", &manifest.extensions).map_err(PlatformError::Validation)?;
+    manifest
+        .observability
+        .check()
+        .map_err(PlatformError::Validation)?;
 
     match manifest.mode {
         ServiceMode::Native => native::validate(manifest),
@@ -295,6 +299,32 @@ mod tests {
                 err.contains("extensions: extension 'pdf.render' is listed twice"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn a_deploy_naming_an_identity_claim_a_ninth_claim_or_a_malformed_one_is_refused() {
+        let observing = |claims: &[&str]| {
+            let mut m = minimal_manifest();
+            m.observability.claims = claims.iter().map(|claim| claim.to_string()).collect();
+            validate_manifest(&m).map_err(|e| e.to_string())
+        };
+        assert!(observing(&["org_id", "account_id"]).is_ok());
+        for (claims, refusal) in [
+            (vec!["org_id", "email"], "'email' identifies a person"),
+            (
+                vec!["preferred_username"],
+                "'preferred_username' identifies a person",
+            ),
+            (vec!["sub"], "'sub' identifies a person"),
+            (vec!["Org"], "'Org' must match [a-z][a-z0-9_]{0,63}"),
+            (
+                vec!["a", "b", "c", "d", "e", "f", "g", "h", "i"],
+                "names 9 claims; at most 8",
+            ),
+        ] {
+            let err = observing(&claims).expect_err(refusal);
+            assert!(err.contains(refusal), "{claims:?}: {err}");
         }
     }
 

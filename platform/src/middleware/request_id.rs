@@ -99,10 +99,9 @@ pub async fn accept(
     mut request: Request,
     next: Next,
 ) -> Response {
-    match accepting.chosen(request.headers()) {
-        Some(id) => request.headers_mut().insert(HEADER, id),
-        None => request.headers_mut().remove(HEADER),
-    };
+    if let Some(id) = accepting.chosen(request.headers()) {
+        request.headers_mut().insert(HEADER, id);
+    }
     next.run(request).await
 }
 
@@ -120,45 +119,29 @@ mod tests {
     use axum::body::Body;
     use axum::routing::get;
     use axum::Router;
+    use cufflink_testkit::request_id::is_minted;
+    use cufflink_testkit::service_identity::{claims, signed, Claims, KEYS};
     use tower::ServiceExt;
 
-    fn is_minted(id: &str) -> bool {
-        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
-    }
-
-    const KEYS: &str = "k1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
-    fn keys(setting: &str) -> service_identity::ServiceIdentityKeys {
-        service_identity::ServiceIdentityKeys::from_setting(Some(setting)).expect("keys")
-    }
-
     fn token(setting: &str, issued: i64) -> String {
-        let issued_at = chrono::Utc::now().timestamp() + issued;
-        service_identity::mint(
-            &keys(setting),
-            &service_identity::Claims {
-                tenant_id: uuid::Uuid::new_v4(),
-                caller_service: "front".into(),
-                caller_service_id: uuid::Uuid::new_v4(),
-                caller_version: 1,
-                target_service: "back".into(),
-                method: "GET".into(),
-                path: "/".into(),
+        let call = claims(uuid::Uuid::new_v4());
+        let issued_at = call.issued_at + issued;
+        signed(
+            setting,
+            &Claims {
                 issued_at,
                 expires_at: issued_at + 30,
-                jti: uuid::Uuid::new_v4(),
-                depth: 1,
-                on_behalf_of: None,
-                acting_for: None,
+                ..call
             },
         )
-        .expect("a token")
     }
 
     async fn answered(inbound: Inbound, sent: &[(&str, &[u8])]) -> (String, Vec<String>) {
         let accepting = Accepting {
             inbound,
-            keys: Arc::new(keys(KEYS)),
+            keys: Arc::new(
+                service_identity::ServiceIdentityKeys::from_setting(Some(KEYS)).expect("keys"),
+            ),
         };
         let app = Router::new()
             .route(

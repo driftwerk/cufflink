@@ -4,41 +4,21 @@ use axum::http::HeaderMap;
 use axum::routing::get;
 use axum::Router;
 use common::otlp::{Capture, Signal};
+use common::request_id::is_minted;
+use common::service_identity::{self, Claims, KEYS};
 use common::{infra, PlatformProcess, Tenant, TestDb};
-use cufflink_platform::auth::service_identity::{self, Claims, ServiceIdentityKeys};
 use cufflink_test_guests::Profile;
 use reqwest::Method;
 use serde_json::{json, Value};
 
 const REQUEST_ID: &str = "request.id";
-const SERVICE_IDENTITY: &str = service_identity::HEADER;
-const KEYS: &str = "k1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
-fn is_minted(id: &str) -> bool {
-    uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
-}
-
+const SERVICE_IDENTITY: &str = cufflink_platform::auth::service_identity::HEADER;
 fn token(tenant_id: uuid::Uuid) -> String {
-    let now = chrono::Utc::now().timestamp();
-    service_identity::mint(
-        &ServiceIdentityKeys::from_setting(Some(KEYS)).expect("keys"),
-        &Claims {
-            tenant_id,
-            caller_service: "front".into(),
-            caller_service_id: uuid::Uuid::new_v4(),
-            caller_version: 1,
-            target_service: "notes".into(),
-            method: "GET".into(),
-            path: "/_meta/health".into(),
-            issued_at: now,
-            expires_at: now + 30,
-            jti: uuid::Uuid::new_v4(),
-            depth: 1,
-            on_behalf_of: None,
-            acting_for: None,
-        },
-    )
-    .expect("token")
+    service_identity::token(&Claims {
+        target_service: "notes".into(),
+        path: "/_meta/health".into(),
+        ..service_identity::claims(tenant_id)
+    })
 }
 
 struct World {

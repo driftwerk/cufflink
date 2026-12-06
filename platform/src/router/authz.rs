@@ -7,6 +7,7 @@ use crate::auth::scope::{self, EffectiveScope, RequestedScope, RowPredicate};
 use crate::auth::AuthUser;
 use crate::deployer::manifest::{ColumnDefinition, ServiceManifest, TableDefinition};
 use crate::errors::{PlatformError, PlatformResult};
+use crate::middleware::run::Caller;
 use crate::registry::RegisteredService;
 use crate::router::bind::{self, SqlValue};
 use crate::router::postures::{continued_call, delegated_user, ServiceCaller, Target};
@@ -59,6 +60,17 @@ fn data_leaf<'a>(manifest: &ServiceManifest, path: &'a str) -> &'a str {
         .unwrap_or(":id")
 }
 
+fn data_route(leaf: &str, path: &str) -> String {
+    let suffix = match (leaf, path.split('/').filter(|s| !s.is_empty()).nth(1)) {
+        (_, None) => "",
+        ("graphql", Some("schema")) => "/schema",
+        (_, Some("batch")) => "/batch",
+        (_, Some("stream")) => "/stream",
+        (_, Some(_)) => "/:id",
+    };
+    format!("/{leaf}{suffix}")
+}
+
 pub(crate) async fn resolve_data_route(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -72,9 +84,11 @@ pub(crate) async fn resolve_data_route(
         .get_by_slug(tenant_slug, service_name)
         .await
         .ok_or_else(|| PlatformError::NotFound(format!("Service '{}' not found", service_name)))?;
-    crate::telemetry::resolve(
+    let leaf = data_leaf(&service.manifest, &target.path);
+    service.resolve(
         &service.scope().of_kind(Kind::Crud),
-        data_leaf(&service.manifest, &target.path),
+        leaf,
+        &data_route(leaf, &target.path),
     );
     let tenant = state
         .tenants
@@ -96,6 +110,12 @@ pub(crate) async fn resolve_data_route(
         Some(delegated) => Some(delegated),
         None => bind_principal(state, principal, &tenant, headers)?,
     };
+    Caller {
+        user: principal.as_ref(),
+        partner: None,
+        call: call.as_ref(),
+    }
+    .record(&service.manifest.observability.claims);
     Ok(DataRoute {
         service,
         tenant,
@@ -447,18 +467,25 @@ mod owner_param_tests {
             }],
             ..Default::default()
         };
-        for (path, leaf) in [
-            ("/notes", "notes"),
-            ("/notes/97c9e5c1-3f4a-4d0f-a53a-2273c4be3aad", "notes"),
-            ("/notes/stream", "notes"),
-            ("/graphql", "graphql"),
-            ("/graphql/schema", "graphql"),
-            ("/ledger", ":id"),
-            ("/zzz-9f3c", ":id"),
-            ("/", ":id"),
-            ("", ":id"),
+        for (path, leaf, route) in [
+            ("/notes", "notes", "/notes"),
+            (
+                "/notes/97c9e5c1-3f4a-4d0f-a53a-2273c4be3aad",
+                "notes",
+                "/notes/:id",
+            ),
+            ("/notes/stream", "notes", "/notes/stream"),
+            ("/notes/batch", "notes", "/notes/batch"),
+            ("/graphql", "graphql", "/graphql"),
+            ("/graphql/schema", "graphql", "/graphql/schema"),
+            ("/ledger", ":id", "/:id"),
+            ("/ledger/1", ":id", "/:id/:id"),
+            ("/zzz-9f3c", ":id", "/:id"),
+            ("/", ":id", "/:id"),
+            ("", ":id", "/:id"),
         ] {
             assert_eq!(data_leaf(&manifest, path), leaf, "{path}");
+            assert_eq!(data_route(leaf, path), route, "{path}");
         }
     }
 

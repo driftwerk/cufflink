@@ -25,13 +25,13 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Uri};
 use axum::response::{IntoResponse, Response};
 use cufflink_telemetry::Kind;
+use cufflink_types::route_path::RoutePattern;
 use cufflink_types::{CustomRouteDefinition, RoutingMode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::info;
 
 const HANDLER_BUDGET: Duration = Duration::from_secs(30);
 
@@ -72,12 +72,13 @@ pub(crate) async fn run(state: &Arc<AppState>, call: CustomCall) -> Response {
     let started = std::time::Instant::now();
     let labels = route_label(&call).map(|route| (call.service.name.clone(), route));
     if let Some(route) = call.service.manifest.custom_routes.get(call.route) {
-        crate::telemetry::resolve(
+        call.service.resolve(
             &call
                 .service
                 .scope()
                 .running(Kind::Route, route.handler.as_str()),
             route_leaf(route, call.strict.is_some()),
+            &route_template(route, call.strict.is_some()),
         );
     }
     let response = dispatch(state, call)
@@ -104,6 +105,14 @@ fn route_label(call: &CustomCall) -> Option<String> {
             Some(_) => route.path.clone(),
             None => route.handler.clone(),
         })
+}
+
+fn route_template(route: &CustomRouteDefinition, strict: bool) -> String {
+    match strict {
+        false => format!("/_fn/{}", route.handler),
+        true => RoutePattern::parse(&route.path)
+            .map_or_else(|_| route.path.clone(), |pattern| pattern.to_route()),
+    }
 }
 
 fn route_leaf(route: &CustomRouteDefinition, strict: bool) -> &str {
@@ -189,6 +198,9 @@ async fn dispatch(state: &Arc<AppState>, call: CustomCall) -> Result<Response, R
         &target,
     )
     .await?;
+    principal
+        .caller(call.as_ref())
+        .record(&service.manifest.observability.claims);
     let (auth_user, principal) = principal.into_parts();
     let actor = actor(call.as_ref(), &auth_user, principal.as_ref());
 
@@ -344,11 +356,6 @@ async fn dispatch(state: &Arc<AppState>, call: CustomCall) -> Result<Response, R
     drop(request_json);
     drop(value_held);
 
-    info!(
-        tenant = %service.tenant_slug,
-        service = %service.name,
-        "Executing WASM handler '{}'", route.handler
-    );
     let output = execute(
         state,
         Execution {
