@@ -27,7 +27,7 @@ mod source;
 mod warmer;
 
 use apps::Apps;
-use config::{Scope, WebRunnerConfig};
+use config::{Events, Scope, WebRunnerConfig};
 use converge::Converger;
 use process_manager::ProcessManager;
 use source::{Shared, Source, TenantScoped};
@@ -52,18 +52,33 @@ async fn main() -> eyre::Result<()> {
         port = config.runner_port,
         base_domain = %config.base_domain,
         hostname_format = config.hostname_format.as_str(),
+        events = config.events.as_str(),
         "Starting Cufflink Web Runner"
     );
     let shutdown = Shutdown::new(config.shutdown_grace);
 
     let source = Arc::new(source(&config, &vars).await?);
 
-    let nats =
-        cufflink_nats::connect(&config.nats_url, "cufflink-web-runner", &config.nats_auth).await?;
-    info!(
-        "NATS client started for {} (connects in the background)",
-        cufflink_nats::redact_urls(&config.nats_url)
-    );
+    let nats = match &config.events {
+        Events::Nats { url, auth } => {
+            let nats = cufflink_nats::connect(url, "cufflink-web-runner", auth).await?;
+            info!(
+                "NATS client started for {} (connects in the background)",
+                cufflink_nats::redact_urls(url)
+            );
+            Some(nats)
+        }
+        Events::Off { nats_url_ignored } => {
+            if *nats_url_ignored {
+                warn!("NATS_URL is ignored: WEB_EVENTS is off");
+            }
+            info!(
+                every = config.reconcile.every.as_secs(),
+                "Deploy events are off: the runner makes no NATS connection and applies a release or rollback at its next reconcile"
+            );
+            None
+        }
+    };
 
     let process_manager = Arc::new(ProcessManager::new(
         config.port_range.clone(),
@@ -108,24 +123,10 @@ async fn main() -> eyre::Result<()> {
             .reconciling(config.reconcile.every, shutdown.token()),
     );
 
-    let (deploys, undeploys) = source.subjects();
-    let nats_sub = nats.subscribe(deploys.clone()).await?;
-    let listening = Arc::new(AtomicBool::new(true));
-    shutdown.spawn_loop(
-        "deploy_events",
-        handle_deploy_events(
-            nats_sub,
-            deploys,
-            converger,
-            shutdown.token(),
-            listening.clone(),
-        ),
-    );
-    let nats_unsub = nats.subscribe(undeploys.clone()).await?;
-    shutdown.spawn_loop(
-        "undeploy_events",
-        handle_undeploy_events(nats_unsub, undeploys, apps.clone(), shutdown.token()),
-    );
+    let listening = match &nats {
+        Some(nats) => Some(listen(nats, converger, apps.clone(), &shutdown).await?),
+        None => None,
+    };
 
     let proxy_state = Arc::new(proxy::ProxyState::new(
         process_manager.clone(),
@@ -142,7 +143,12 @@ async fn main() -> eyre::Result<()> {
         }
     };
     let app = cufflink_supervisor::ops::routes(
-        move || listening.load(Ordering::SeqCst) && source.ready(),
+        move || {
+            listening
+                .as_deref()
+                .is_none_or(|listening| listening.load(Ordering::SeqCst))
+                && source.ready()
+        },
         shutdown.clone(),
         config.status_token.clone(),
         status,
@@ -201,7 +207,7 @@ async fn main() -> eyre::Result<()> {
             ("http", http.is_some()),
             ("tasks", shutdown::drained(tasks)),
         ],
-        nats.drain(),
+        nats.as_ref().map(async_nats::Client::drain),
     )
     .await
 }
@@ -257,6 +263,33 @@ async fn source(
             )?)))
         }
     }
+}
+
+async fn listen(
+    nats: &async_nats::Client,
+    converger: Arc<Converger>,
+    apps: Arc<Apps>,
+    shutdown: &Shutdown,
+) -> eyre::Result<Arc<AtomicBool>> {
+    let (deploys, undeploys) = apps.source.subjects();
+    let deploy_sub = nats.subscribe(deploys.clone()).await?;
+    let listening = Arc::new(AtomicBool::new(true));
+    shutdown.spawn_loop(
+        "deploy_events",
+        handle_deploy_events(
+            deploy_sub,
+            deploys,
+            converger,
+            shutdown.token(),
+            listening.clone(),
+        ),
+    );
+    let undeploy_sub = nats.subscribe(undeploys.clone()).await?;
+    shutdown.spawn_loop(
+        "undeploy_events",
+        handle_undeploy_events(undeploy_sub, undeploys, apps, shutdown.token()),
+    );
+    Ok(listening)
 }
 
 struct Listening(Arc<AtomicBool>);

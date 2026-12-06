@@ -134,6 +134,24 @@ where
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    On,
+    Off,
+}
+
+impl FromStr for Switch {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim() {
+            "on" => Ok(Switch::On),
+            "off" => Ok(Switch::Off),
+            other => Err(format!("expected on or off, not {other:?}")),
+        }
+    }
+}
+
 pub struct Vars<F>(pub F);
 
 impl<F: Fn(&str) -> Option<String>> Vars<F> {
@@ -406,6 +424,23 @@ mod tests {
         assert_eq!(vars.positive("N", 1u32).expect("set"), 3);
         assert_eq!(vars.positive("M", 1u32).expect("unset"), 1);
         assert_eq!(vars.parsed("M", 0u32).expect("unset"), 0);
+    }
+
+    #[test]
+    fn a_switch_is_on_or_off_and_refused_by_name_otherwise() {
+        let vars = Vars(|name: &str| match name {
+            "ON" => Some("on".to_string()),
+            "OFF" => Some(" off ".to_string()),
+            "YES" => Some("yes".to_string()),
+            _ => None,
+        });
+        assert_eq!(vars.parsed("ON", Switch::Off).expect("on"), Switch::On);
+        assert_eq!(vars.parsed("OFF", Switch::On).expect("off"), Switch::Off);
+        assert_eq!(vars.parsed("UNSET", Switch::On).expect("unset"), Switch::On);
+        assert_eq!(
+            vars.parsed("YES", Switch::On).expect_err("yes").to_string(),
+            "YES has an invalid value \"yes\": expected on or off, not \"yes\""
+        );
     }
 
     #[test]

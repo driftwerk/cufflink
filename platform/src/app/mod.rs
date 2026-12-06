@@ -484,7 +484,7 @@ pub async fn serve(platform: Platform, listener: TcpListener) -> eyre::Result<()
             ("http", http.is_some()),
             ("tasks", shutdown::drained(tasks)),
         ],
-        crate::nats_conn::flush_and_drain(&state.nats),
+        Some(crate::nats_conn::flush_and_drain(&state.nats)),
     )
     .await;
     startup_failed.map_or(finished, Err)

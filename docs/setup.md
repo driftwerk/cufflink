@@ -585,14 +585,15 @@ A `JOB_*` value the worker cannot use (not a number, a `JOB_LEASE_SECS` below `3
 | `CUFFLINK_RUNNER_KEY` / `CUFFLINK_RUNNER_KEY_FILE` | *(unset)* | With `WEB_TENANT`, the tenant's runner key or a file holding it; refused without `WEB_TENANT` |
 | `WEB_RECONCILE_SECS` | `30` | How often the runner reads the current deployment of the apps it runs and switches one that runs another bundle; with `WEB_TENANT`, the same call checks its key. Must be positive ([converging](deployment.md#web-runner)) |
 | `WEB_POLL_SECS` | `30` | With `WEB_TENANT`, an alias of `WEB_RECONCILE_SECS`, read only when that is unset; a shared runner ignores it |
-| `NATS_URL` | `nats://localhost:4222` | NATS server |
-| `NATS_CREDS_FILE` / `NATS_NKEY_SEED` / `NATS_USER` + `NATS_PASSWORD` | *(unset)* | NATS credentials, as for the platform |
+| `WEB_EVENTS` | `on` | `on` or `off`. On, the runner subscribes to deploy and undeploy events on NATS and applies each at once. Off, it makes no NATS connection, uses no `NATS_*` setting and converges by `WEB_RECONCILE_SECS` alone: a release or rollback lands within one period, and an undeploy stops the app only when the runner restarts ([without NATS](deployment.md#web-runner)) |
+| `NATS_URL` | `nats://localhost:4222` | NATS server; with `WEB_EVENTS=off`, ignored and logged as such |
+| `NATS_CREDS_FILE` / `NATS_NKEY_SEED` / `NATS_USER` + `NATS_PASSWORD` | *(unset)* | NATS credentials, as for the platform; unused with `WEB_EVENTS=off` |
 | `RUNNER_PORT` | `3100` | Listen port |
 | `APPS_DIR` | `./apps` | Where app artifacts are unpacked and run; must be writable by the runner (uid `10001` in the image), checked at startup |
 | `CUFFLINK_BASE_DOMAIN` | *(required)* | Public DNS suffix, e.g. `example.com` (compose uses `localhost`) |
 | `CUFFLINK_PUBLIC_SCHEME` | `https` | `http` only for a local stack without TLS |
 | `CUFFLINK_HOSTNAME_FORMAT` | `flat` | `flat` → `{service}--{tenant}.{base}`; `hierarchical` → nested labels under the base domain |
-| `SHUTDOWN_GRACE_SECS` | `45` | Grace from SIGTERM to exit: proxied requests finish, then every Next.js child is stopped, then NATS and telemetry flush |
+| `SHUTDOWN_GRACE_SECS` | `45` | Grace from SIGTERM to exit: proxied requests finish, then every Next.js child is stopped, then NATS (with deploy events on) and telemetry flush |
 | `WEB_CHILD_STOP_TIMEOUT_SECS` | `10` | How long a child gets between SIGTERM and SIGKILL, at shutdown and when a replaced child has drained |
 | `WEB_DRAIN_GRACE_SECS` | `30` | How long a replaced child may finish the requests it was given before SIGTERM; `0` kills it at once; above `3600` is refused at startup ([draining](deployment.md#web-runner)) |
 | `STORAGE_BACKEND`, `S3_*`, `GCS_BUCKET` | *(required without `WEB_TENANT`)* | Object storage holding the web artifacts |

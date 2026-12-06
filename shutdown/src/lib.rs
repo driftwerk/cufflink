@@ -196,16 +196,18 @@ pub fn drained(tasks: Option<DrainOutcome>) -> bool {
 pub async fn finish<N, E>(
     shutdown: &Shutdown,
     work: &[(&'static str, bool)],
-    nats: N,
+    nats: Option<N>,
 ) -> eyre::Result<()>
 where
     N: Future<Output = Result<(), E>>,
     E: fmt::Display,
 {
-    match phase_within(shutdown, "nats", DEPENDENCY_FLUSH_CAP, nats).await {
-        Some(Err(e)) => warn!(error = %e, "NATS drain failed"),
-        None => warn!("NATS did not flush within its cap"),
-        Some(Ok(())) => {}
+    if let Some(nats) = nats {
+        match phase_within(shutdown, "nats", DEPENDENCY_FLUSH_CAP, nats).await {
+            Some(Err(e)) => warn!(error = %e, "NATS drain failed"),
+            None => warn!("NATS did not flush within its cap"),
+            Some(Ok(())) => {}
+        }
     }
     phase_within(
         shutdown,
@@ -402,19 +404,51 @@ mod tests {
         shutdown.trigger();
         let flushed = async { Ok::<(), &str>(()) };
         assert!(
-            finish(&shutdown, &[("http", true), ("tasks", true)], flushed)
+            finish(&shutdown, &[("http", true), ("tasks", true)], Some(flushed))
                 .await
                 .is_ok()
         );
         let wedged = std::future::pending::<Result<(), &str>>();
-        assert!(finish(&shutdown, &[("tasks", true)], wedged).await.is_ok());
-        let failed = async { Err::<(), _>("connection lost") };
-        let err = finish(&shutdown, &[("http", false), ("tasks", false)], failed)
+        assert!(finish(&shutdown, &[("tasks", true)], Some(wedged))
             .await
-            .expect_err("overran work phases");
+            .is_ok());
+        let failed = async { Err::<(), _>("connection lost") };
+        let err = finish(
+            &shutdown,
+            &[("http", false), ("tasks", false)],
+            Some(failed),
+        )
+        .await
+        .expect_err("overran work phases");
         assert_eq!(
             err.to_string(),
             "shutdown overran the grace period in phases: http, tasks"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_without_a_nats_client_runs_no_nats_phase() {
+        let recorder = cufflink_telemetry::metrics_builder()
+            .expect("builder")
+            .build_recorder();
+        let handle = recorder.handle();
+        let shutdown = Shutdown::new(Duration::from_millis(200));
+        shutdown.trigger();
+        let runtime = tokio::runtime::Handle::current();
+        let finished = metrics::with_local_recorder(&recorder, || {
+            tokio::task::block_in_place(|| {
+                runtime.block_on(finish(
+                    &shutdown,
+                    &[("tasks", true)],
+                    None::<std::future::Ready<Result<(), &str>>>,
+                ))
+            })
+        });
+        assert!(finished.is_ok());
+        let rendered = handle.render();
+        assert!(
+            rendered.contains("phase=\"telemetry\"") && !rendered.contains("phase=\"nats\""),
+            "{rendered}"
         );
     }
 

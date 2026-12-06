@@ -943,6 +943,23 @@ read the file once, as they start.
   whose bundle records no hash is switched to by its events alone. A deploy
   event, and a switch, clear the app's remembered failed cold start and
   unknown host, so its next request reads the current version again.
+- **Without NATS.** `WEB_EVENTS=off` (default `on`) runs the runner with no
+  NATS connection, for a network with no route to NATS: it subscribes to
+  nothing, uses no `NATS_*` setting (a `NATS_URL` set beside it is logged
+  as ignored) and converges by its reconcile alone. It logs its mode as it
+  starts (`events="on"` or `events="off"`), and `WEB_RECONCILE_SECS` (or
+  `WEB_POLL_SECS`) of `0` is refused at startup, so a runner with events off
+  always reconciles. The trade-off is what only an event does:
+  - a release or a rollback lands within one `WEB_RECONCILE_SECS` instead of
+    at once;
+  - an undeploy (the app or its tenant deleted) does not stop the app's
+    processes: they keep serving until the runner restarts;
+  - a version whose bundle records no hash is never switched to, and a
+    bundle whose new process failed its health check is tried again only
+    once the app's current bundle changes;
+  - a host the runner found no deployment for is remembered as unknown for
+    up to 10 s, so an app's first requests after its first release can
+    still answer 404 for that long.
 - An app's stdout and stderr are logged at `debug` under the target
   `web_child` (they may carry the app's users' data): lines cut at 8 KiB, at
   most 100 lines per stream per 10 s, the rest counted in a summary line.
@@ -951,7 +968,8 @@ read the file once, as they start.
   ([children's telemetry](#childrens-telemetry)).
 - The runner's own routes live under `/_cufflink/`, so they never hide an
   app's paths: `/_cufflink/ready` answers 503 until the deploy listener is
-  subscribed, while a tenant-scoped runner's key is not accepted, and once
+  subscribed (with `WEB_EVENTS=off`, which has none, it does not wait for
+  one), while a tenant-scoped runner's key is not accepted, and once
   the runner is shutting down; `/_cufflink/status` and
   `/_cufflink/metrics` need `Authorization: Bearer $WEB_STATUS_TOKEN`
   and are not served without the token. `/health` stays where it was.
@@ -1135,7 +1153,7 @@ again as it arrives) and each app's configs from the runner API
 (`/api/runner/web`); a bundle uploaded before bundles were hashed cannot be
 served that way and must be uploaded again. It answers 404 for a host of
 another tenant, subscribes only `deploy.web.<tenant>.>` and
-`undeploy.web.<tenant>.>`, refuses an event that names another tenant, and
+`undeploy.web.<tenant>.>` (nothing with `WEB_EVENTS=off`), refuses an event that names another tenant, and
 takes a deploy event only as a sign to read that app's deployment from the
 runner API, never its bundle, hash or service from the event. One call
 to the runner API every `WEB_RECONCILE_SECS` both checks its key and
@@ -1153,7 +1171,8 @@ then stops its apps and serves again at its next reconcile with the new
 key, within one `WEB_RECONCILE_SECS`.
 
 **Network.** Its apps run with the runner's network, so give the runner a
-network that reaches `PLATFORM_URL` and NATS alone: no route to Postgres,
+network that reaches `PLATFORM_URL` and NATS alone (`PLATFORM_URL` alone with
+`WEB_EVENTS=off`, [without NATS](#web-runner)): no route to Postgres,
 Redis, object storage or the monitoring stack, and NATS only with the
 runner's own user (below). A runner that exports telemetry also reaches
 a collector's OTLP port ([a runner's collector](#a-runners-collector)). The extension runner's
