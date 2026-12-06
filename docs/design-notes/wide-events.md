@@ -14,8 +14,8 @@ request id stops at the platform's edge. This note designs the "wide event"
 - structured fields on guest log lines;
 - one request id from the first hop to the last consumer.
 
-Section 16 lists the questions for the owner, each with a recommended
-default. Nothing in this note is left to the implementation to decide. The
+Section 16 records the owner's decisions. Nothing in this note is left to
+the implementation to decide. The
 implementation leaves no todo and no partial path behind. It writes no
 comment that is not strictly needed, and it duplicates no code: where two
 paths do the same thing today, they become one (sections 4.3 and 7.3).
@@ -81,6 +81,12 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
 | Host functions are grouped into features (`HOST_FEATURES`). A module declares the SDK features it uses in its `cufflink.features` section, and a platform that does not advertise one refuses the deploy | `platform/src/wasm_runtime/host/mod.rs:530-597`, `cufflink-fn/src/features.rs` |
 | The SDK's native build routes host calls to a thread-local `HostSet`, which the `test-host` feature installs. Off wasm, `log::*` is a no-op | `cufflink-fn/src/host/mod.rs`, `cufflink-fn/src/log.rs:35-38` |
 | `cufflink_testkit::otlp::Capture` receives a platform's OTLP export in integration tests | `platform/tests/telemetry_scope.rs` |
+| A subscription's `ack` defaults to `always`: every answered delivery is `Outcome::Ok`, whatever its status. Only `on_success` reads the answer (`answered`). A failed delivery also logs `Subscription handler error for <subject>: <reason>` at error | `types/src/manifest/subscription.rs:78-85`, `nats_manager/subscriptions.rs:544-552`, `636-643` |
+| The platform's own outbox rows (CRUD events, audit, webhooks) go through `_cufflink.outbox_enqueue_own` whenever the service has a role of its own (`RoleMode::SetLocal`, `Login`), with the headers `traced_nats_headers` gave at write time | `outbox/writer.rs:112-146`, `outbox/emit.rs:383` |
+| A guest that enqueues in its own transaction calls the same function from its SQL. The function takes arrays (`TEXT[], TEXT[], BYTEA[], JSONB[], UUID[]`) and stores each row's `headers` as given, so those rows carry whatever the guest passed, usually nothing | `tenant_migrations/V2__service_enqueue.sql` |
+| A tenant migration a platform does not embed fails its plan (`PlanError::Missing`): the outbox's bootstrap and the relay's leader then refuse the tenant | `migrate/src/plan.rs:99-102`, `outbox/bootstrap.rs:117-133`, `outbox/relay.rs:475-478` |
+| The worker runs guests through the platform crate's `WasmEngine`, so it links the host functions of its own release | `worker/src/main.rs:136` |
+| `cors_layer` already exposes every response header (`expose_headers(Any)`) under an origin list, and `permissive` does too | `platform/src/app/layers.rs:149-158` |
 
 ## 2. The run and its event
 
@@ -97,9 +103,9 @@ emitted by the binary that did the work, when the work ends.
 | `_meta/health` | `request` | **no** | a probe: gateways and monitors poll it every few seconds for each service. It stays a metric |
 | Anything outside `/svc/`: `/health`, `/ready`, `/metrics`, the management and runner APIs (`/api/*`), and unknown paths | `request` | **no** | these are not runs of a tenant's handler. Runners poll the runner API every few seconds, and a deploy is logged by the deployer. They stay metrics |
 | An in-process service call | the callee's `request` | yes, the callee's event | as a request (section 4.3) |
-| A subscription message | `subscription` | yes | when the handler answers or fails |
+| A subscription message, to a guest handler or to one of the platform's own (`delete_cascade`, `update_field`, `webhook`) | `subscription` | yes | when the handler answers or fails |
 | A schedule fire run inline | `schedule` | yes, unless the run is idle (section 6.2) | when the handler answers or fails |
-| A schedule fire enqueued as a job | `schedule` | yes, with `cufflink.job.id` | when the job is enqueued; the job emits its own on the worker |
+| A schedule fire enqueued as a job | `schedule` | only when the enqueue fails (`failed`, `error.type=enqueue`) | the job is the fire's unit of work: its record, on the worker, carries `cufflink.schedule.*` and `cufflink.job.id`, and an idle job emits none (section 6.2) |
 | A schedule fire passed over (`superseded`, `Coalesced`) | `schedule` | no | the handler did not run; `cufflink_schedule_runs_total` counts it |
 | A worker job (`worker_route`, `hook`, `job`) | `worker_job` | yes, on the worker | when the job ends |
 | An event-stream reduction | `sse_event` | only when it fails | a reducer runs once per open stream per message: success stays a span |
@@ -139,8 +145,8 @@ lives under `cufflink.`, so no platform field can collide with a guest's
 
 | Attribute | Type | Value |
 |-----------|------|-------|
-| `http.request.method` | string | the method, bounded as the metrics bound it: a method outside the standard set is `_OTHER` (semconv) |
-| `http.route` | string | the route template the handler resolved: the declared path (`/orders/:id`), the table, `graphql`, `_meta/{leaf}` or `_jobs`. Absent when unresolved |
+| `http.request.method` | string | the method, from the set the metrics name. A method outside it is `_OTHER`, as semconv asks; the metric's own label for it stays `other` |
+| `http.route` | string | the route template the handler resolved, relative to the service and always starting with `/`: the declared path (`/orders/:id`), `/{table}` or `/{table}/:id`, `/graphql`, `/_meta/{leaf}` or `/_jobs/:id`. Absent when unresolved |
 | `http.response.status_code` | int | the status |
 | `user_agent.original` | string | the `User-Agent`, cut to 256 bytes |
 
@@ -193,6 +199,7 @@ request span keeps the `url.path` it exports today (section 8).
 | `cufflink.event.dropped` | int | guest fields refused by sections 5.3 and 5.4; absent when none |
 | `cufflink.event.truncated` | int | guest string values cut to the limit (5.3); absent when none |
 | `cufflink.idle` | bool | the guest called `idle()` on a run whose record is still emitted (6.2) |
+| `cufflink.answered.status` | int | the status a subscription's guest answered, when it answered one |
 | `cufflink.delivery.dead_lettered` | bool | the message was dead-lettered (2.3) |
 
 A tally is present only when non-zero, so a run that queried nothing has no
@@ -204,11 +211,14 @@ A tally is present only when non-zero, so a run that queried nothing has no
 |-----------|------|-------|
 | `error.type` | string | the class of the failure (section 2.7); only on `failed` and `cancelled` |
 | `cufflink.error.message` | string | the platform's own text for the failure, cut to 512 bytes |
-| `error.code` | string | the guest's domain code, set with `event::error_code` (section 5.2); any outcome |
+| `cufflink.error.code` | string | the guest's domain code, set with `event::error_code` (section 5.2); any outcome |
 
 `error.message` is deprecated in the semantic conventions in favour of
-domain attributes. That is why the platform's text is
-`cufflink.error.message`.
+domain attributes, and `error.type`'s own note asks for domain-specific
+attributes for domain error identifiers. A name under `error.` that the
+conventions do not define could be given another meaning by a later
+release of them. So the platform's text is `cufflink.error.message`, and the
+guest's code, which the platform writes for it, is `cufflink.error.code`.
 
 **The guest's fields** follow, under the rules of section 5.3.
 
@@ -238,6 +248,13 @@ level is the record's severity, so Loki's `detected_level` and
 
 **Subscriptions and inline schedules** (`nats_manager::delivery::Outcome` and `HandlerFailure`)
 
+The run's outcome is read from what the handler did, never from the ack
+mode. Under `ack = always`, the default, every answered delivery is
+`Outcome::Ok` and is acknowledged, so `finish` reads the guest's answer
+itself, through the same `guest_response::answer` that `on_success` uses:
+a 4xx answer is `refused` and a 5xx `failed`, while the `Decision` stays
+`Ack`. The answered status is `cufflink.answered.status`.
+
 | What happened | Outcome | `error.type` | Record |
 |---------------|---------|--------------|--------|
 | `Outcome::Ok` | `ok` | — | yes, or none for an idle schedule run |
@@ -248,12 +265,21 @@ level is the record's severity, so Loki's `detected_level` and
 | `Outcome::Retry`, the guest answered 5xx or an unreadable answer | `failed` | the status, or `invalid_answer` | yes |
 | `HandlerFailure::Failed`: a trap, an out-of-memory, a timeout | `failed` | `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | yes |
 | `HandlerFailure::Settled` (undelivered with an answer) | by the settled outcome, as above | | yes |
-| `HandlerFailure::Interrupted` (shutdown in the run) | `cancelled` | `interrupted` | yes |
-| `HandlerFailure::NotStarted`, `HandlerFailure::Deferred` (capacity) | — | — | **no**: the handler never ran, `cufflink_wasm_*` metrics count it, and the redelivery is its run |
+| `HandlerFailure::Interrupted`, or `Outcome::Interrupted` (shutdown in the run) | `cancelled` | `interrupted` | yes |
+| `HandlerFailure::NotStarted`, `HandlerFailure::Deferred`, or `Outcome::NotStarted`, `Outcome::Deferred` (capacity) | — | — | **no**: the handler never ran, `cufflink_wasm_*` metrics count it, and the redelivery is its run |
+| A platform handler (`delete_cascade`, `update_field`, `webhook`) that returns an error | `failed` | `runtime` | yes |
+
+The match on `Outcome` is exhaustive, with no wildcard arm, so a variant
+added later fails to compile until it is mapped.
 
 A dead-lettered message is a `refused` or `failed` run whose `Decision` adds
-`cufflink.delivery.dead_lettered=true`. A schedule's `Outcome::Retry` from an
-enqueue failure is `failed` with `error.type=enqueue`.
+`cufflink.delivery.dead_lettered=true`. A schedule fire whose job cannot be
+enqueued is `failed` with `error.type=enqueue`.
+
+`Subscription handler error for <subject>: <reason>`
+(`subscriptions.rs:636-643`) goes: the run's `failed` record, at error,
+carries the same facts. Its `reason` could quote a guest's answer, which
+never enters a record (2.7).
 
 **Worker jobs**: by the job's result, as for subscriptions. A refused job
 identity is not a run of the guest: it stays the existing
@@ -291,11 +317,14 @@ the root span, and emits the record:
 pub enum RunEnd {
     Http { status: StatusCode },
     Cancelled,
-    Delivery { outcome: Outcome, decision: Option<Decision> },
+    Delivery { outcome: Outcome, answered: Option<StatusCode>, decision: Option<Decision> },
     Failed { class: ErrorClass, message: String },
     Enqueued { job_id: Uuid },
 }
 ```
+
+`Enqueued` sets the root span's attributes and emits no record: the job's
+own record is the fire's (table 2.1).
 
 - **The record** is one `tracing` event, target `cufflink::run`, at `INFO` or
   `ERROR`, emitted inside the root span. Its message is the body. It has one
@@ -304,7 +333,7 @@ pub enum RunEnd {
   event as every other line is carried.
 - **The OTLP record** goes through the existing `ScopeLayer` and
   `ScopeLogProcessor` path:
-  1. `on_event` sees target `cufflink::run`.
+  1. `on_event` sees target `cufflink::run` or `cufflink::guest` (6.1).
   2. It places the typed attributes in a thread-local beside `EventScope`,
      as it already places the scope.
   3. `stamp` adds them to the `SdkLogRecord` as typed `AnyValue`s and drops
@@ -458,11 +487,22 @@ record per request.
 The Loki defaults of 3.x allow 128 structured-metadata entries and 64 KiB of
 them per record. These limits matter:
 
-- Section 2.2 holds at most 52 platform attributes, with every optional one
-  present and 8 claims.
+- One run holds at most 43 attributes of section 2.2. An HTTP run is the
+  widest: the 11 that are always present, 4 of HTTP, 14 of the caller with
+  8 claims, 11 tallies and 3 of failure. A message run holds at most 32,
+  a job run 39.
 - The resource attributes Loki does not index add up to 8.
-- The guest's limit of 48 keys (5.4) keeps a record at 108 entries at most.
+- Loki also stores the record's own fields and its scope as structured
+  metadata: `trace_id`, `span_id`, `severity_text`, `severity_number`,
+  `flags`, `observed_timestamp`, `scope_name` and `scope_version`, and it
+  adds `detected_level`. That is 9 more.
+- The guest's limit of 48 keys (5.4) therefore keeps a record at 108
+  entries at most, 20 under the limit.
 - The guest's 4 KiB of values keeps a record far under the size limit.
+
+A unit test in `cufflink_telemetry::run` builds the widest record of each
+kind with every guest key used, adds the fields Loki adds (one constant
+list), and asserts the count stays at or under 128.
 
 ## 4. The HTTP path
 
@@ -482,10 +522,16 @@ then excludes the time `TraceLayer` spends opening the span, a few
 microseconds. Its labels do not change.
 
 ```rust
-// app/layers.rs, innermost first
-.layer(TraceLayer::new_for_http().make_span_with(…))   // on_response removed
+// app/layers.rs: each `.layer` wraps the ones before it, so `run::http`
+// sits inside `TraceLayer`, outside the rate limiter and CORS
 .layer(axum::middleware::from_fn(middleware::run::http))
+.layer(TraceLayer::new_for_http().make_span_with(…))   // on_response removed
+.layer(middleware::request_id::propagate_layer())
+.layer(middleware::request_id::accept_layer(config.request_id))
 ```
+
+Sitting outside the rate limiter and CORS is what lets a 429 and a
+preflight leave their unscoped records (table 2.1).
 
 On a request that emits no record (table 2.1: outside `/svc/`, or
 `_meta/health`), `run::http` runs the inner service and records the
@@ -518,7 +564,12 @@ emits its callee's event exactly as an HTTP call to the callee does.
 Feature `wide_events`:
 
 ```rust
-("wide_events", &["cufflink_event_set", "cufflink_event_idle", "cufflink_log_fields"]),
+("wide_events", &[
+    "cufflink_event_set",
+    "cufflink_event_idle",
+    "cufflink_log_fields",
+    "cufflink_run_headers",
+]),
 ```
 
 | Function | Signature | Does |
@@ -526,6 +577,7 @@ Feature `wide_events`:
 | `cufflink_event_set` | `(fields_ptr: i32, fields_len: i32) -> i32` | reads a JSON object of scalars and sets each entry on the run's event; returns how many entries were dropped |
 | `cufflink_event_idle` | `() -> i32` | marks the run idle (6.2); returns 1 when the mark applies to this run's kind, 0 otherwise |
 | `cufflink_log_fields` | `(level: i32, msg_ptr: i32, msg_len: i32, fields_ptr: i32, fields_len: i32)` | logs `msg` at `level` with the fields (section 6) |
+| `cufflink_run_headers` | `() -> i32` | answers the run's propagation headers (7.3) as a JSON array of `[name, value]` pairs, the shape of the outbox's `headers` column, through `respond` and `get_host_response` as `get_config` does; returns the answer's length |
 
 - **One encoding for every function: a JSON object whose values are strings,
   integers, floats or booleans.** An integer that fits `i64` is an `i64`.
@@ -553,6 +605,8 @@ pub fn set<'a>(key: &str, value: impl Into<Value<'a>>);
 pub fn extend<'a>(fields: &[(&str, Value<'a>)]);
 pub fn error_code(code: &str);
 pub fn idle();
+pub fn run_headers() -> Vec<(String, String)>;
+pub use cufflink_types::event::{check_key, KeyError};
 ```
 
 ```rust
@@ -563,19 +617,29 @@ pub fn info_with(msg: &str, fields: &[(&str, event::Value<'_>)]);
 pub fn debug_with(msg: &str, fields: &[(&str, event::Value<'_>)]);
 ```
 
-- **None of these return anything.** Enrichment must never fail a handler or
+- The `event` module and the `log::*_with` functions exist only under the
+  `wide-events` feature. A module that does not enable it can never import
+  a function of 5.1, so it instantiates on every platform and worker.
+- **None of the enrichment calls return anything.** Enrichment must never fail a handler or
   make it branch. A dropped field is counted on the event
   (`cufflink.event.dropped`) and in a metric (5.5), and the guest's work goes
   on.
-- `error_code(code)` sets `error.code`, the one `error.` attribute a guest
-  may write. The code must match `[a-z0-9_.]{1,64}`, or it is dropped. It is
-  a dedicated call so that the rest of `error.` stays the platform's.
+- `error_code(code)` sets `cufflink.error.code`, the one `cufflink.`
+  attribute a guest may write. It goes through `cufflink_event_set` under
+  that key, which the host accepts from no other call. The code must match
+  `[a-z0-9_.]{1,64}`, or it is dropped (reason `value`). It is a dedicated
+  call so that every other `cufflink.` name stays the platform's.
 - `extend` sends one host call for many fields.
+- `run_headers()` is what a guest passes as the `headers` of the outbox rows
+  it enqueues in its own transaction (7.3). Off a run it is empty.
+- `check_key` is the rule of 5.3, re-exported so that a guest's own tests
+  can hold its key constants to it without depending on `cufflink-types`.
 
 **Off wasm.**
 - With `test-host`, the calls go to the thread's `HostSet`, which gains
   `event: Option<Rc<dyn EventHost>>`.
-- Without a host, they are no-ops, as `log::*` is.
+- Without a host, they are no-ops, as `log::*` is, and `run_headers()` is
+  empty.
 
 **The test host** gains `pub events: EventRecorder`. It records one
 `RecordedRun { fields: BTreeMap<String, RecordedValue>, error_code, idle,
@@ -591,7 +655,9 @@ assert!(host.events.runs().iter().all(|run| !run.idle));
 ```
 
 `TestHost::call` starts a run before the handler and ends it after, so each
-call's fields are its own.
+call's fields are its own. The test run's `run_headers()` is one
+`X-Request-Id`, minted per call and readable as `run.request_id`, so a test
+can assert the headers a guest stored with its outbox rows.
 
 ### 5.3 Keys
 
@@ -607,12 +673,25 @@ drop.
   - `messaging.`, `db.`, `error.`, `exception.`, `service.`
   - `deployment.`, `telemetry.`, `otel.`, `client.`, `server.`, `network.`
   - `code.`, `log.`, `event.`, `request.`
-- **Reserved exact keys:** `trace_id`, `span_id`, `level`, `detected_level`,
-  `severity`, `message` and `body`.
-- **Loki names.** A key whose Loki name (every `.` turned to `_`) equals the
-  Loki name of a different key already on the record is dropped. For
-  example, `order_id` is dropped after `order.id`, and `request_id` always
-  is. This rule is what keeps a Loki query unambiguous.
+- **Reserved exact keys:** `level`, `severity`, `message` and `body`.
+- **Loki names.** A key's Loki name is the key with every `.` turned to
+  `_`. Two keys with one Loki name make a Loki query ambiguous, and a guest
+  sets its fields before the platform adds most of its own at `finish`. So
+  a key is dropped when its Loki name:
+  - begins with `cufflink_`, which the open-ended `cufflink.claim.<name>`
+    takes;
+  - equals the Loki name of any attribute the platform writes (2.2) or of
+    any resource attribute (`service_name`, `service_version`,
+    `service_instance_id`, `deployment_environment_name`, …). The list is
+    the platform's own attribute constants, so it cannot drift from them;
+  - equals a field Loki stores of its own (section 3): `trace_id`,
+    `span_id`, `severity_text`, `severity_number`, `flags`,
+    `observed_timestamp`, `scope_name`, `scope_version` or `detected_level`;
+  - equals the Loki name of a different guest key already on the run, so
+    `order_id` is dropped after `order.id`.
+
+  `request_id`, `user_id` and `cufflink_outcome` are therefore always
+  dropped, whatever the order of the calls.
 - **Setting a key again** replaces its value. It does not count again
   against the limit.
 - **Values.**
@@ -673,10 +752,10 @@ shows up here without reading a single record.
 - `Schedule '<name>' failed: <reason>` (`work.rs:368-371`). The run's
   `failed` event, at error, says the same thing with its fields.
 
-The `A fire's job is enqueued` line (`work.rs:302`) also goes: the fire's
-event carries `cufflink.job.id`.
+The `A fire's job is enqueued` line (`work.rs:302`) also goes: the job's
+event carries `cufflink.schedule.name` and `cufflink.job.id`.
 
-**Idle.** A schedule run is idle when its handler found nothing to do: no
+**Idle.** A schedule run, inline or the job a fire enqueued, is idle when its handler found nothing to do: no
 candidate rows, the feature switched off, nothing due. It is not idle when
 it did any work, even if the work failed.
 - The guest says so with `event::idle()`. Only the guest knows.
@@ -690,8 +769,8 @@ it did any work, even if the work failed.
   - the run's `cufflink.event.dropped` is non-zero.
 
   So idle never hides a fault.
-- On a run of any other kind, `idle()` returns 0, changes nothing, and
-  adds `cufflink.idle=true` to the record. A consumer that skipped a
+- On a run of any other kind, `idle()` returns 0 and does not suppress the
+  record; it only adds `cufflink.idle=true` to it. A consumer that skipped a
   message still leaves its event, because a message's journey is exactly
   what a reader looks for.
 
@@ -716,14 +795,19 @@ arbitrary or huge text into spans, records and headers.
 
 | Setting | Values | Default |
 |---------|--------|---------|
-| `CUFFLINK_REQUEST_ID_INBOUND` | `keep` (keep a well-formed incoming id), `mint` (always mint) | `keep` |
+| `CUFFLINK_REQUEST_ID_INBOUND` | `keep` (keep a well-formed incoming id), `mint` (mint for every request but a service call's) | `keep` |
 
 `mint` is for a platform that faces clients directly with no edge that sets
-the id.
+the id. Under `mint`, a well-formed id on a request that carries the
+service-identity header (`service_identity::HEADER`) is still kept, so a
+service call made over HTTP keeps its caller's id (7.3). The layer runs
+before authentication and does not verify that token: a client that forges
+the header chooses only its correlation id, and authentication refuses its
+request, whose `refused` record then names that id.
 
-The response's CORS headers expose `x-request-id`. `cors_layer` adds it to
-`expose_headers`, so a browser app can read the id of a failed call and
-report it.
+A browser app can already read the id of a failed call: `cors_layer`
+exposes every response header (`expose_headers(Any)`, section 1), so
+nothing changes there.
 
 ### 7.2 The id in the scope
 
@@ -756,40 +840,53 @@ The consequences:
 ### 7.3 Outbound
 
 There is one function and one header name.
-`telemetry::inject_current_context(&mut carrier)` writes `X-Request-Id`
-from `Scope::current()` beside `traceparent` and `tracestate`.
-`traced_nats_headers` calls it, so every path in the table of section 1
-carries the id with no change at its call site.
+`telemetry::inject_current_context(&mut carrier, guest)` writes
+`X-Request-Id` from `Scope::current()` beside `traceparent` and
+`tracestate`. Its second argument says what becomes of a guest-set id:
+`GuestId::Replace` on every platform hop, `GuestId::Keep` on a fetch.
+`traced_nats_headers` passes `Replace`, so every NATS path of section 1
+carries the id with no change at its call site. The three fetch paths
+(`host/http.rs:125`, `275` and `traced` at `596`) pass `Keep`.
 
 | Path | The id | A guest-set `X-Request-Id` |
 |------|--------|----------------------------|
-| NATS publish and request (`host/nats.rs`) | written | dropped, as `traceparent` is |
+| NATS publish and request (`host/nats.rs`) | written | dropped: `x-request-id` joins `TRACE_HEADERS` |
 | Outbox rows the platform writes (`outbox/emit.rs`) | stored in the row's headers when it is written, inside the run; the relay publishes the stored headers later, outside it | n/a |
-| Outbox rows a guest enqueues in its own transaction (`_cufflink.outbox_enqueue_own`) | stored the same way, through the run's transaction setting (below) | a guest-passed `traceparent`, `tracestate` or `X-Request-Id` is replaced |
+| Outbox rows a guest enqueues in its own transaction (`_cufflink.outbox_enqueue_own`) | stored when the guest passes `event::run_headers()` as the rows' `headers` (below) | the guest's choice, as today |
 | Worker dispatch, jobs, extension calls | written | n/a |
-| Service calls, over HTTP and in process | written | dropped |
-| `http_fetch*` | written **only when the guest set none** | **kept** |
+| Service calls, over HTTP and in process | written | dropped: `x-request-id` joins `RESERVED_HEADERS` (`host/service_call.rs:35`) |
+| `http_fetch*` | written **only when the guest set none**, matched without regard to case | **kept** |
 
 A fetch keeps the guest's own `X-Request-Id`. Third-party APIs give that
 header meanings of their own (some treat it as an idempotency key), and a
 guest that sets it means it. Inside the platform's own hops the platform's
 id always wins, so a consumer's id is the one its publisher ran under.
 
-**A guest's own outbox rows.** A guest that enqueues in its own transaction calls
-`_cufflink.outbox_enqueue_own(kind, subject, payload, headers, msg_id)` from its SQL (`tenant_migrations/V2`). The
-platform never sees those rows, so today they carry neither `traceparent` nor a request id, and their consumers start
-traces of their own. The fix has two parts:
-- **A transaction setting.** When the host opens a guest transaction (`db_v2`'s `begin`, beside `statement_timeout`'s
-  `set_config`), it also runs `SELECT set_config('cufflink.run_headers', $1, true)`. The value is the JSON array of
-  `[name, value]` pairs that `inject_current_context` would write. `is_local` is `true`, so the setting ends with the
-  transaction and never outlives it on a pooled connection.
-- **The function reads it.** A tenant migration, `V3__enqueue_run_headers.sql`, replaces `outbox_enqueue_own`.
-  The replacement sets each row's headers to the given headers with `traceparent`, `tracestate` and `X-Request-Id`
-  removed, followed by those of `current_setting('cufflink.run_headers', true)`. A missing or empty setting adds
-  nothing, so a call outside a platform transaction behaves as today.
+**A guest's own outbox rows.** A guest that enqueues in its own transaction
+calls `_cufflink.outbox_enqueue_own` from its SQL, and the platform never
+sees those rows. Today they carry whatever `headers` the guest passed,
+usually none, so their consumers start traces of their own and mint ids.
+The function already takes each row's headers, so the fix is the guest's
+own: it passes `event::run_headers()` (5.2), the headers the platform would
+have written, as those rows' `headers`. A guest keeps its enqueue in one
+helper of its own, so that is one call site.
 
-A guest can call `set_config` itself and so choose these headers for its own rows. That gives it nothing it lacks
-today: it already passes the `headers` argument. The id is correlation, never authority (7.1).
+No tenant migration is needed, and none is made. Two alternatives were
+weighed and rejected:
+- A transaction setting (`set_config('cufflink.run_headers', …, true)`)
+  read by a replaced `outbox_enqueue_own`. A tenant migration `V3` is
+  fatal to a platform that does not embed it (`PlanError::Missing`,
+  section 1): during every roll an older task, and after any rollback the
+  older release, would refuse the outbox's bootstrap and its relay. The
+  replacement would also strip the headers of the platform's own rows,
+  which go through the same function under a role of their own, wherever a
+  transaction carried no setting, and the setting would have to reach every
+  path that opens a guest transaction.
+- A trigger on `_cufflink.outbox`: the same tenant migration, with the same
+  hazard.
+
+A guest that passes headers of its own choosing gains nothing it lacks
+today. The id is correlation, never authority (7.1).
 
 **Reading is case-insensitive.** **Writing uses `X-Request-Id`**, the header
 casing every hop shares. NATS header names are case-sensitive on the wire,
@@ -827,11 +924,12 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
 | A guest built with an SDK before this release | Its runs emit events with every platform field. Its `[wasm]` lines are unchanged apart from their target. It cannot add fields. |
 | A module using `wide-events` deployed to a platform that does not advertise `wide_events` | The CLI refuses it before upload, and the platform refuses the deploy with 422, as for every feature (`docs/versions.md`). It never fails at instantiation. |
 | A new SDK without the `wide-events` feature, on an old platform | Unchanged: it imports nothing new. |
-| A new platform with an old worker | The worker emits no job events and ignores `X-Request-Id`, so its jobs' lines carry no `request.id` until it is upgraded. Upgrade platforms before workers, the documented order. |
+| A new platform with an old worker | The worker links the host functions of its own release (section 1). It emits no job events and ignores `X-Request-Id`, and a module built with `wide-events` fails to instantiate on it, because the deploy check reads only the platform's features. So workers are upgraded with the platform, before any module that uses `wide-events` is deployed. The release notes state this order, as `docs/building-on-cufflink.md` already does for guests ("roll the platform first"). |
+| A new worker with an old platform | Its jobs carry no `X-Request-Id`, so each job mints one; job events are emitted as on a new platform. |
 | An old consumer of a message the new platform published | The `X-Request-Id` header is ignored. |
 | A message published by an old platform, consumed by a new one | It has no header, so the consumer mints an id. |
 | Outbox rows written before the upgrade | They carry no stored id and are relayed as before. Their consumers mint an id. |
-| The tenant migration `V3__enqueue_run_headers.sql` | It replaces one function with the same signature and grants, applied as the tenant migrations already are, so no guest's SQL changes |
+| The tenant database | Unchanged: no tenant migration is added (7.3), so a rollback to an older release, or an older task beside a newer one during a roll, reads the same `_cufflink` schema history. |
 | A manifest without `observability` | Byte-identical: the field is skipped when empty, and the manifest's hash is unchanged. |
 | Queries or alerts on the removed `Executing…`, `completed:` or `Schedule … failed` lines | They stop matching. The release notes name each line and its replacement query (`cufflink_event="run"` and `cufflink_outcome="failed"`). |
 | `RUST_LOG` directives naming `cufflink_platform::wasm_runtime::host::log` | They no longer match guest lines. Name `cufflink::guest`. |
@@ -844,7 +942,9 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
 - **`cufflink-types::event`**: one test per rule in 5.3 and 5.4.
   - The syntax.
   - Each reserved prefix and exact key.
-  - The Loki-name collision.
+  - The Loki-name rule: `cufflink_` names, each platform and resource
+    attribute's Loki name, each field Loki stores of its own, and a second
+    guest key with one Loki name.
   - A repeated key replaces its value and does not count again.
   - The count and byte limits.
   - String cutting at a character boundary.
@@ -854,7 +954,8 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
   - A non-object body.
 - **`cufflink_telemetry::run`**:
   - `finish` maps every row of the tables in 2.3 to its outcome, level,
-    `error.type` and body.
+    `error.type` and body, under both ack modes.
+  - The widest record of each kind stays within Loki's 128 entries (3).
   - Tallies sum.
   - An idle mark is ignored for each condition of 6.2.
   - A dropped guard finishes `cancelled`.
@@ -872,7 +973,8 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
   `Scope::current()` answers it.
 - **`inject_current_context`**:
   - It writes `X-Request-Id` from the scope.
-  - The fetch path keeps a guest's id.
+  - The fetch path keeps a guest's id, whatever its casing, and writes no
+    second one.
   - The NATS and service-call paths replace it.
   - Reading is case-insensitive.
 - **Manifest validator**:
@@ -884,6 +986,7 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
   `declare_features!` compares with `[features]` (the existing test).
 - **SDK**:
   - `Value`'s `From` impls.
+  - `run_headers()` parses the host's answer, and is empty off a run.
   - `extend` encodes one object.
   - `EventRecorder` applies the shared rules.
   - Each `TestHost::call` is its own run.
@@ -901,7 +1004,10 @@ A test guest, `test-guests/guests/events.rs`, has these handlers:
 | `consume` | a subscription handler that sets `order.id` |
 | `sweep` | a schedule that calls `idle()` and answers 200 |
 | `sweep_failing` | a schedule that calls `idle()` and answers 500 |
-| `flood` | sets 60 keys, a 300-byte value, `cufflink.x`, and `order_id` after `order.id` |
+| `flood` | sets 60 keys, a 300-byte value, `cufflink.x`, `user_id`, and `order_id` after `order.id` |
+| `enqueue` | enqueues an outbox row in its own transaction with `event::run_headers()` as its headers |
+| `consume_always` | a subscription with `ack = always` that answers 500 |
+| `sweep_job` | a schedule run as a job that calls `idle()` and answers 200 |
 
 `platform/tests/run_events.rs` drives the platform with
 `cufflink_testkit::otlp::Capture`. It asserts each record's fields and the
@@ -921,7 +1027,7 @@ root span's attributes. The first five tests are #140's acceptance list:
    - No `Executing` line is written.
    - Neither the event nor any span holds the email or name of the token.
 2. **HTTP refused.** 422, `cufflink.outcome=refused`, info, and
-   `error.code=order_closed`. There is no `error.type`.
+   `cufflink.error.code=order_closed`. There is no `error.type`.
 3. **HTTP failed.** 500, `cufflink.outcome=failed`, error level,
    `error.type=trap`, and the platform's message.
    - The guest's `order.id`, set before the trap, is present.
@@ -936,20 +1042,22 @@ root span's attributes. The first five tests are #140's acceptance list:
    - No `completed:` line is written.
 5. **Scheduled no-op.** `sweep` fires twice and leaves no `cufflink::run`
    record. The schedule's span is exported, and
-   `cufflink_schedule_runs_total{result="ok"}` counts 2.
+   `cufflink_schedule_runs_total{result="ok"}` counts 2. `sweep_job` fires
+   twice and leaves no record either, on the platform or on the worker.
 6. **Idle never hides a fault.** `sweep_failing` leaves a `failed` record at
    error despite `idle()`.
 7. **Limits.** `flood`'s record holds:
    - 48 guest keys;
    - the cut value;
-   - no `cufflink.x` and no `order_id`;
+   - no `cufflink.x`, no `user_id` other than the platform's, and no
+     `order_id`;
    - `cufflink.event.dropped` and the matching
      `cufflink_guest_event_fields_dropped_total` by reason.
 8. **Request id through every hop.**
    - The id reaches a consumer of an outbox event the platform wrote, and a
-     consumer of one the guest enqueued with `outbox_enqueue_own` in its own
-     transaction, together with the run's `traceparent`. A `traceparent` the
-     guest passed to the function is replaced.
+     consumer of the row `enqueue` stored with `event::run_headers()`,
+     together with the run's `traceparent`. The platform's own rows written
+     under a service role keep the `traceparent` they carried before.
    - It reaches the callee of an in-process service call, whose own record
      carries it. The guest-set `X-Request-Id` on that call is replaced.
    - It reaches a fetch target as a header. A guest-set one is kept.
@@ -957,7 +1065,7 @@ root span's attributes. The first five tests are #140's acceptance list:
 9. **Inbound trust.**
    - A 65-byte id is replaced, and the response echoes the replacement.
    - Under `CUFFLINK_REQUEST_ID_INBOUND=mint`, a well-formed id is replaced
-     too.
+     too, and a well-formed id on a service call over HTTP is kept.
 10. **Unresolved and probes.**
     - A request for an undeclared handler leaves one unscoped `refused`
       record with no `http.route`.
@@ -965,9 +1073,11 @@ root span's attributes. The first five tests are #140's acceptance list:
       and `_meta/health` leave none.
 11. **Cancelled.** A client that drops the connection before a slow
     handler answers leaves `cufflink.outcome=cancelled` at info.
-12. **Old guests.**
+12. **Ack always.** `consume_always`'s delivery is acknowledged, and its
+    record is `failed` at error with `cufflink.answered.status=500`.
+13. **Old guests.**
     - A module built without `wide-events` emits events with every platform
-      field.
+      field, and imports none of 5.1's functions.
     - Its `[wasm]` lines are unchanged except for their target.
     - A module with `wide-events` is refused with 422 by a platform built
       without the feature. This uses the existing features test pattern.
@@ -988,7 +1098,8 @@ the removed lines move to the new records.
   - the `event` API and `log::*_with`;
   - the key rules and limits;
   - `idle()` and what it means;
-  - the test host's `events`.
+  - the test host's `events`;
+  - `event::run_headers()` for outbox rows a guest enqueues itself.
 - `docs/versions.md`: `wide_events` and `wide-events`.
 - `docs/building-on-cufflink.md`: the manifest's `observability.claims` and
   the PII stance.
@@ -999,7 +1110,9 @@ the removed lines move to the new records.
   - the removed lines and their replacements;
   - the `RUST_LOG` target change;
   - the deprecation of `http.method` on spans;
-  - the inbound request-id rule.
+  - the inbound request-id rule;
+  - the upgrade order: workers with the platform, before any module that
+    uses `wide-events`.
 
 Each implementation PR updates the pages for what it ships. No PR leaves a
 page describing behaviour that is not yet there.
@@ -1013,11 +1126,14 @@ its own tests and docs.
 |----|----------|------------|
 | 1. `telemetry: run events` | `cufflink_telemetry::run` (`RunEvent`, `RunFacts`, `RunEnd`, `ErrorClass`, `finish`), typed attribute stamping in `ScopeLayer` and `ScopeLogProcessor`, root-span attributes, `request.id` in the scope, `service.instance.id` on the resource. Unit tests | — |
 | 2. `types: event rules` | `cufflink-types::event`: key syntax, reserved names, Loki-name collision, limits, value parsing. Unit tests | — |
-| 3. `platform: request id end to end` | `request_id::accept`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context`, the fetch exception, `cufflink.run_headers` and `V3__enqueue_run_headers.sql`, extraction in consumers, jobs and the worker, CORS `expose_headers`. Integration tests 8 (without the worker and event parts) and 9 | 1 |
+| 3. `platform: request id end to end` | `request_id::accept` and its service-call rule under `mint`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context` with `GuestId`, the fetch exception, `x-request-id` in `TRACE_HEADERS` and `RESERVED_HEADERS`, extraction in consumers, jobs and the worker. Integration tests 8 (without the guest-enqueued row, the worker and event parts) and 9 | 1 |
 | 4. `platform: HTTP run events` | `middleware::run` and `run::serve`, `RUN` replacing `RESOLVED`, the in-process path folded in, the caller and `observability.claims` with its validator, `ErrorClass` from `PlatformError`, CRUD and hook tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span. Integration tests 1–3 (without the guest fields), 10 and 11 | 1, 3 |
-| 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions, schedules (inline and enqueued), worker jobs, failed reductions and `on_migrate`; the exhaustive outcome mapping; the removed `Executing…`, `completed:`, `Schedule … failed` and `job is enqueued` lines. Integration test 4 (without the guest fields) | 1, 3 |
-| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `wide_events` and `wide-events`, the `event` module and `log::*_with`, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`. Integration tests 1–8 completed, and 12 | 2, 4, 5 |
-| 7. `docs and monitoring` | the observability, wasm-guide, versions and building-on pages, the dashboards' TraceQL and "Runs" panel, the release notes | 6 |
+| 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed reductions and `on_migrate`; the exhaustive outcome mapping; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `job is enqueued` lines. Integration tests 4 and 12 (without the guest fields) | 1, 3 |
+| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`. Integration tests 1–8 completed, and 13 | 2, 4, 5 |
+| 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 |
+
+Each of PRs 1–6 updates the pages of section 12 for what it ships, as the
+rule above it says; PR 7 holds only what describes the release as a whole.
 
 PRs 1 and 2 run in parallel. 3 follows 1. 4 and 5 run in parallel after 3.
 6 joins them. One minor release carries them all, because the SDK feature
@@ -1053,14 +1169,18 @@ yes.
 | The OTLP exporter is down | The batch processor drops records as it does today; stdout still has every run |
 | The platform shuts down in a request | The guard finishes it `cancelled`; the batch processor flushes on shutdown as today |
 | A claim the manifest names is an object | Not recorded |
+| A path segment is a secret (a link token) | It is never on the event, which holds the route template. The request span keeps `url.path` (8, Q3), so Tempo holds it for its retention, behind the operator's access to Tempo |
+| A guest enqueues outbox rows without `event::run_headers()` | They are relayed as today; their consumers mint ids and start traces of their own |
 | A guest writes a field whose value is an email | The platform cannot know; the key rules cannot either. `docs/wasm-guide.md` states the rule: ids, codes and amounts, never personal data. The service's own review enforces it |
 
-## 16. Owner questions
+## 16. Owner decisions
 
-| # | Question | Recommended default |
-|---|----------|---------------------|
+Decided on 6 Dec: the owner took every recommended default.
+
+| # | Question | Decision |
+|---|----------|----------|
 | Q1 | Should a client be able to choose its request id (`keep`), or should the platform always mint one by default? | `keep`, bounded by 7.1. An edge proxy sets the id, so the edge's access line and the run's event share it. `mint` is there for a platform that faces clients directly |
-| Q2 | Should the guest key allowance be 48 keys and 4 KiB per run? | Yes. With the platform's fields it stays under Loki's default of 128 entries per record |
+| Q2 | Should the guest key allowance be 48 keys and 4 KiB per run? | Yes. With the platform's widest run and the fields Loki adds of its own, a record holds at most 108 entries, under Loki's default of 128 (section 3) |
 | Q3 | Should `http.method` and `url.path` stay on the request span for one minor release? | Keep both now. Remove `http.method` in the next minor release. Keep `url.path` |
 | Q4 | Should unresolved requests under `/svc/` (scanner traffic, 429s) emit records, and should requests outside `/svc/` and `_meta/health` stay unrecorded? | Yes to both. Unresolved `/svc/` requests are the evidence of a scan, and they stay off every service's stream. Probes and control-plane polls are most of a quiet platform's requests (one measured install: about 95%), and they stay metrics |
 | Q5 | Should the OIDC identity claims be refused outright in `observability.claims`, rather than allowed with a warning? | Refuse. A platform that is open source cannot let an author put emails into every install's logs by one line |
