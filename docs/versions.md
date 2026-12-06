@@ -1530,6 +1530,7 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     still answer 404 for that long.
 - The on/off parser the platform uses for `WASM_WAIT_RELEASE` is now shared
   with the web runner; it accepts exactly what it did.
+- A telemetry test no longer depends on the order the tests run in.
 - The local stack's `docker-compose.yml` keeps Postgres 18, whose data
   directories it already holds; CI's service containers run Postgres 19.
 
@@ -1539,8 +1540,10 @@ give that runner a network that reaches `PLATFORM_URL` alone
 ([network](deployment.md#tenant-scoped-web-runner)). A runner that reaches
 NATS keeps the default: it applies releases, rollbacks and undeploys at
 once. Upgrade the runner before setting the variable: an older runner
-ignores `WEB_EVENTS` and keeps connecting to NATS. Its NATS user can be
-removed once it runs with events off. `WEB_RECONCILE_SECS` (or
+ignores `WEB_EVENTS` and keeps connecting to NATS. To retire the runner's
+NATS user, unset its `NATS_*` settings first: a `NATS_PASSWORD_FILE` or
+`NATS_NKEY_SEED_FILE` is still read at start, and one naming a file that
+cannot be read stops the runner from starting. `WEB_RECONCILE_SECS` (or
 `WEB_POLL_SECS`) of `0` is refused at startup, as before, so a runner with
 events off always reconciles.
 
