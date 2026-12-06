@@ -546,7 +546,8 @@ Feature `wide_events`:
 // cufflink-fn/src/event.rs
 pub enum Value<'a> { Str(Cow<'a, str>), I64(i64), F64(f64), Bool(bool) }
 // From<&str>, From<String>, From<&String>, From<i64>, From<i32>, From<u32>,
-// From<usize> (saturating to i64), From<f64>, From<bool>, From<uuid::Uuid> (with the existing uuid support)
+// From<usize> (saturating to i64), From<f64>, From<bool>. No From<Uuid>: the SDK links uuid only off wasm,
+// so a guest passes an id as text
 
 pub fn set<'a>(key: &str, value: impl Into<Value<'a>>);
 pub fn extend<'a>(fields: &[(&str, Value<'a>)]);
@@ -763,7 +764,8 @@ carries the id with no change at its call site.
 | Path | The id | A guest-set `X-Request-Id` |
 |------|--------|----------------------------|
 | NATS publish and request (`host/nats.rs`) | written | dropped, as `traceparent` is |
-| Outbox rows (`outbox/emit.rs`) | stored in the row's headers when it is written, inside the run; the relay publishes the stored headers later, outside it | dropped |
+| Outbox rows the platform writes (`outbox/emit.rs`) | stored in the row's headers when it is written, inside the run; the relay publishes the stored headers later, outside it | n/a |
+| Outbox rows a guest enqueues in its own transaction (`_cufflink.outbox_enqueue_own`) | stored the same way, through the run's transaction setting (below) | a guest-passed `traceparent`, `tracestate` or `X-Request-Id` is replaced |
 | Worker dispatch, jobs, extension calls | written | n/a |
 | Service calls, over HTTP and in process | written | dropped |
 | `http_fetch*` | written **only when the guest set none** | **kept** |
@@ -772,6 +774,22 @@ A fetch keeps the guest's own `X-Request-Id`. Third-party APIs give that
 header meanings of their own (some treat it as an idempotency key), and a
 guest that sets it means it. Inside the platform's own hops the platform's
 id always wins, so a consumer's id is the one its publisher ran under.
+
+**A guest's own outbox rows.** A guest that enqueues in its own transaction calls
+`_cufflink.outbox_enqueue_own(kind, subject, payload, headers, msg_id)` from its SQL (`tenant_migrations/V2`). The
+platform never sees those rows, so today they carry neither `traceparent` nor a request id, and their consumers start
+traces of their own. The fix has two parts:
+- **A transaction setting.** When the host opens a guest transaction (`db_v2`'s `begin`, beside `statement_timeout`'s
+  `set_config`), it also runs `SELECT set_config('cufflink.run_headers', $1, true)`. The value is the JSON array of
+  `[name, value]` pairs that `inject_current_context` would write. `is_local` is `true`, so the setting ends with the
+  transaction and never outlives it on a pooled connection.
+- **The function reads it.** A tenant migration, `V3__enqueue_run_headers.sql`, replaces `outbox_enqueue_own`.
+  The replacement sets each row's headers to the given headers with `traceparent`, `tracestate` and `X-Request-Id`
+  removed, followed by those of `current_setting('cufflink.run_headers', true)`. A missing or empty setting adds
+  nothing, so a call outside a platform transaction behaves as today.
+
+A guest can call `set_config` itself and so choose these headers for its own rows. That gives it nothing it lacks
+today: it already passes the `headers` argument. The id is correlation, never authority (7.1).
 
 **Reading is case-insensitive.** **Writing uses `X-Request-Id`**, the header
 casing every hop shares. NATS header names are case-sensitive on the wire,
@@ -813,6 +831,7 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
 | An old consumer of a message the new platform published | The `X-Request-Id` header is ignored. |
 | A message published by an old platform, consumed by a new one | It has no header, so the consumer mints an id. |
 | Outbox rows written before the upgrade | They carry no stored id and are relayed as before. Their consumers mint an id. |
+| The tenant migration `V3__enqueue_run_headers.sql` | It replaces one function with the same signature and grants, applied as the tenant migrations already are, so no guest's SQL changes |
 | A manifest without `observability` | Byte-identical: the field is skipped when empty, and the manifest's hash is unchanged. |
 | Queries or alerts on the removed `Executing…`, `completed:` or `Schedule … failed` lines | They stop matching. The release notes name each line and its replacement query (`cufflink_event="run"` and `cufflink_outcome="failed"`). |
 | `RUST_LOG` directives naming `cufflink_platform::wasm_runtime::host::log` | They no longer match guest lines. Name `cufflink::guest`. |
@@ -927,8 +946,10 @@ root span's attributes. The first five tests are #140's acceptance list:
    - `cufflink.event.dropped` and the matching
      `cufflink_guest_event_fields_dropped_total` by reason.
 8. **Request id through every hop.**
-   - The id reaches a consumer of an outbox event, written in `ok`'s
-     transaction.
+   - The id reaches a consumer of an outbox event the platform wrote, and a
+     consumer of one the guest enqueued with `outbox_enqueue_own` in its own
+     transaction, together with the run's `traceparent`. A `traceparent` the
+     guest passed to the function is replaced.
    - It reaches the callee of an in-process service call, whose own record
      carries it. The guest-set `X-Request-Id` on that call is replaced.
    - It reaches a fetch target as a header. A guest-set one is kept.
@@ -992,7 +1013,7 @@ its own tests and docs.
 |----|----------|------------|
 | 1. `telemetry: run events` | `cufflink_telemetry::run` (`RunEvent`, `RunFacts`, `RunEnd`, `ErrorClass`, `finish`), typed attribute stamping in `ScopeLayer` and `ScopeLogProcessor`, root-span attributes, `request.id` in the scope, `service.instance.id` on the resource. Unit tests | — |
 | 2. `types: event rules` | `cufflink-types::event`: key syntax, reserved names, Loki-name collision, limits, value parsing. Unit tests | — |
-| 3. `platform: request id end to end` | `request_id::accept`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context`, the fetch exception, extraction in consumers, jobs and the worker, CORS `expose_headers`. Integration tests 8 (without the worker and event parts) and 9 | 1 |
+| 3. `platform: request id end to end` | `request_id::accept`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context`, the fetch exception, `cufflink.run_headers` and `V3__enqueue_run_headers.sql`, extraction in consumers, jobs and the worker, CORS `expose_headers`. Integration tests 8 (without the worker and event parts) and 9 | 1 |
 | 4. `platform: HTTP run events` | `middleware::run` and `run::serve`, `RUN` replacing `RESOLVED`, the in-process path folded in, the caller and `observability.claims` with its validator, `ErrorClass` from `PlatformError`, CRUD and hook tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span. Integration tests 1–3 (without the guest fields), 10 and 11 | 1, 3 |
 | 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions, schedules (inline and enqueued), worker jobs, failed reductions and `on_migrate`; the exhaustive outcome mapping; the removed `Executing…`, `completed:`, `Schedule … failed` and `job is enqueued` lines. Integration test 4 (without the guest fields) | 1, 3 |
 | 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `wide_events` and `wide-events`, the `event` module and `log::*_with`, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`. Integration tests 1–8 completed, and 12 | 2, 4, 5 |
