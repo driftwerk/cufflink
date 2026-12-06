@@ -801,10 +801,11 @@ arbitrary or huge text into spans, records and headers.
 `mint` is for a platform that faces clients directly with no edge that sets
 the id. Under `mint`, a well-formed id on a request that carries the
 service-identity header (`service_identity::HEADER`) is still kept, so a
-service call made over HTTP keeps its caller's id (7.3). The layer runs
-before authentication and does not verify that token: a client that forges
-the header chooses only its correlation id, and authentication refuses its
-request, whose `refused` record then names that id.
+service call made over HTTP keeps its caller's id (7.3). The layer checks
+that token itself (`service_identity::authentic`: format, key, signature and
+lifetime) and keeps the id only when it is authentic, since a public posture
+logs an invalid identity and continues rather than refusing the request. A
+client that forges the header therefore gets a minted id.
 
 A browser app can already read the id of a failed call: `cors_layer`
 exposes every response header (`expose_headers(Any)`, section 1), so
@@ -1071,7 +1072,8 @@ root span's attributes. The first five tests are #140's acceptance list:
 9. **Inbound trust.**
    - A 65-byte id is replaced, and the response echoes the replacement.
    - Under `CUFFLINK_REQUEST_ID_INBOUND=mint`, a well-formed id is replaced
-     too, and a well-formed id on a service call over HTTP is kept.
+     too, including under a forged service-identity token, and a well-formed
+     id on a service call over HTTP with an authentic token is kept.
 10. **Unresolved and probes.**
     - A request for an undeclared handler leaves one unscoped `refused`
       record with no `http.route`.
