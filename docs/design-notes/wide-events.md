@@ -91,10 +91,11 @@ emitted by the binary that did the work, when the work ends.
 
 | What runs | Root span | Emits | When |
 |-----------|-----------|-------|------|
-| A request to a custom route, a table, GraphQL, `_meta/*` or a job poll | `request` | yes | when the response head is ready |
+| A request to a custom route, a table, GraphQL, `_meta/*` other than `_meta/health`, or a job poll | `request` | yes | when the response head is ready |
 | An event-stream request (SSE) | `request` | yes, kind of its route | when the stream opens (the response head). Its close stays the existing `sse_close` span. Emitting at close would keep a run open for hours and lose the record to a restart |
-| A request no handler resolved (`METHOD unmatched`), or one answered before a handler ran (429, 413, 503, a CORS preflight) | `request` | yes, unscoped | when the response head is ready |
-| `/health`, `/ready`, `/metrics` | `request` | **no** | probes run every few seconds on every replica; they stay metrics |
+| A request under `/svc/` no handler resolved (`METHOD unmatched`), or one answered before a handler ran (429, 413, 503, a CORS preflight) | `request` | yes, unscoped | when the response head is ready |
+| `_meta/health` | `request` | **no** | a probe: gateways and monitors poll it every few seconds for each service. It stays a metric |
+| Anything outside `/svc/`: `/health`, `/ready`, `/metrics`, the management and runner APIs (`/api/*`), and unknown paths | `request` | **no** | these are not runs of a tenant's handler. Runners poll the runner API every few seconds, and a deploy is logged by the deployer. They stay metrics |
 | An in-process service call | the callee's `request` | yes, the callee's event | as a request (section 4.3) |
 | A subscription message | `subscription` | yes | when the handler answers or fails |
 | A schedule fire run inline | `schedule` | yes, unless the run is idle (section 6.2) | when the handler answers or fails |
@@ -486,8 +487,10 @@ microseconds. Its labels do not change.
 .layer(axum::middleware::from_fn(middleware::run::http))
 ```
 
-On a request to `/health`, `/ready` or `/metrics`, `run::http` runs the inner
-service and records the histogram as today, and creates no `RunEvent`.
+On a request that emits no record (table 2.1: outside `/svc/`, or
+`_meta/health`), `run::http` runs the inner service and records the
+histogram as today. It creates no `RunEvent`. The predicate is one
+function, `run::emits(path)`, unit-tested on each row of table 2.1.
 
 ### 4.2 What reaches `RUN`
 
@@ -937,7 +940,8 @@ root span's attributes. The first five tests are #140's acceptance list:
 10. **Unresolved and probes.**
     - A request for an undeclared handler leaves one unscoped `refused`
       record with no `http.route`.
-    - `/health` and `/ready` leave none.
+    - `/health`, `/ready`, `/metrics`, `GET /api/version`, the runner API
+      and `_meta/health` leave none.
 11. **Cancelled.** A client that drops the connection before a slow
     handler answers leaves `cufflink.outcome=cancelled` at info.
 12. **Old guests.**
@@ -1037,5 +1041,5 @@ yes.
 | Q1 | Should a client be able to choose its request id (`keep`), or should the platform always mint one by default? | `keep`, bounded by 7.1. An edge proxy sets the id, so the edge's access line and the run's event share it. `mint` is there for a platform that faces clients directly |
 | Q2 | Should the guest key allowance be 48 keys and 4 KiB per run? | Yes. With the platform's fields it stays under Loki's default of 128 entries per record |
 | Q3 | Should `http.method` and `url.path` stay on the request span for one minor release? | Keep both now. Remove `http.method` in the next minor release. Keep `url.path` |
-| Q4 | Should unresolved requests (scanner traffic, 429s) emit records? | Yes, unscoped. They are the evidence of a scan, and they stay off every service's stream |
+| Q4 | Should unresolved requests under `/svc/` (scanner traffic, 429s) emit records, and should requests outside `/svc/` and `_meta/health` stay unrecorded? | Yes to both. Unresolved `/svc/` requests are the evidence of a scan, and they stay off every service's stream. Probes and control-plane polls are most of a quiet platform's requests (one measured install: about 95%), and they stay metrics |
 | Q5 | Should the OIDC identity claims be refused outright in `observability.claims`, rather than allowed with a warning? | Refuse. A platform that is open source cannot let an author put emails into every install's logs by one line |
