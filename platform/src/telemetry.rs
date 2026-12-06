@@ -179,6 +179,12 @@ impl<C: Carrier> opentelemetry::propagation::Injector for Injecting<'_, C> {
 
 const TRACE_HEADERS: [&str; 2] = ["traceparent", "tracestate"];
 
+pub const PROPAGATED_HEADERS: [&str; 3] = [
+    TRACE_HEADERS[0],
+    TRACE_HEADERS[1],
+    crate::middleware::request_id::HEADER,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestId {
     Replace,
@@ -197,7 +203,7 @@ pub fn inject_current_context(carrier: &mut impl Carrier, guest: GuestId) {
         return;
     }
     carrier.clear(request_id::HEADER);
-    if let Some(id) = Scope::current().and_then(|scope| scope.request_id) {
+    if let Some(id) = cufflink_telemetry::scope::current_request_id() {
         carrier.put(request_id::NAME, &id);
     }
 }
@@ -376,6 +382,50 @@ mod tests {
         let mut guests = map(&[("Traceparent", "00-1-2-01"), ("TraceState", "a=1")]);
         inject_current_context(&mut guests, GuestId::Keep);
         assert_eq!(guests, map(&[]));
+    }
+
+    #[test]
+    fn a_hop_replaces_a_guests_trace_headers_on_either_carrier_and_carries_an_unscoped_id() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let guests = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut seen = None;
+        let exported = support::exported_by(|| {
+            let request = cufflink_telemetry::scopable_span!(parent: None, "request").entered();
+            request.record(cufflink_telemetry::scope::REQUEST_ID, "req-1");
+            let mut pairs = map(&[
+                ("Traceparent", guests),
+                ("TraceState", "vendor=1"),
+                ("x-request-id", "forged"),
+            ]);
+            inject_current_context(&mut pairs, GuestId::Replace);
+            let mut headers = header_map(&[
+                ("traceparent", guests),
+                ("tracestate", "vendor=1"),
+                ("x-request-id", "guest-1"),
+            ]);
+            inject_current_context(&mut headers, GuestId::Keep);
+            seen = Some((pairs, headers));
+        });
+        let (pairs, headers) = seen.expect("ran");
+        let ours = format!(
+            "00-{}-{}-01",
+            exported.span("request").span_context.trace_id(),
+            exported.span("request").span_context.span_id()
+        );
+        assert_eq!(
+            pairs,
+            map(&[
+                ("traceparent", &ours),
+                ("tracestate", ""),
+                ("X-Request-Id", "req-1")
+            ])
+        );
+        assert_eq!(headers.len(), 3, "{headers:?}");
+        assert_eq!(headers["traceparent"], ours.as_str());
+        assert_eq!(headers["tracestate"], "");
+        assert_eq!(headers["x-request-id"], "guest-1");
     }
 
     #[test]

@@ -99,7 +99,7 @@ fn current_trace_context() -> Option<Value> {
     (!carrier.is_empty()).then(|| json!(carrier))
 }
 
-fn carried(job: &WasmJob) -> impl Iterator<Item = (&str, &str)> {
+fn stored_context(job: &WasmJob) -> impl Iterator<Item = (&str, &str)> {
     job.trace_context
         .as_ref()
         .and_then(Value::as_object)
@@ -109,14 +109,14 @@ fn carried(job: &WasmJob) -> impl Iterator<Item = (&str, &str)> {
 }
 
 pub fn enqueued_under(job: &WasmJob) -> Option<opentelemetry::Context> {
-    let carrier: HashMap<String, String> = carried(job)
+    let carrier: HashMap<String, String> = stored_context(job)
         .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     crate::telemetry::context_from_map(&carrier)
 }
 
 pub fn enqueued_request_id(job: &WasmJob) -> Option<&str> {
-    crate::middleware::request_id::carried(carried(job))
+    crate::middleware::request_id::carried(stored_context(job))
 }
 
 fn refused_for_backlog(unfinished: i64) -> Option<PlatformError> {
