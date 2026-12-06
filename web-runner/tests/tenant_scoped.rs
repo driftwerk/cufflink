@@ -192,7 +192,7 @@ impl World {
         assert_eq!(status, 200, "{revoked}");
     }
 
-    async fn runner(&self, events: &[(&str, &str)]) -> ChildProcess {
+    async fn runner(&self, ports: &str, events: &[(&str, &str)]) -> ChildProcess {
         let (apps, key_file) = (
             self.apps.path().to_string_lossy().to_string(),
             self.key_file.to_string_lossy().to_string(),
@@ -204,7 +204,7 @@ impl World {
             ("CUFFLINK_BASE_DOMAIN", BASE_DOMAIN),
             ("CUFFLINK_PUBLIC_SCHEME", "http"),
             ("APPS_DIR", apps.as_str()),
-            ("WEB_PORT_RANGE", "21020-21030"),
+            ("WEB_PORT_RANGE", ports),
             ("WEB_STATUS_TOKEN", TOKEN),
             ("RUST_LOG", "info,cufflink_web_runner=debug"),
         ]
@@ -296,7 +296,10 @@ async fn a_tenant_scoped_runner_serves_its_tenant_from_the_runner_api_alone() {
     assert_eq!(status, 200, "{body}");
     let first_key = w.rotate_key().await;
     let mut runner = w
-        .runner(&[("NATS_URL", w.nats_url), ("WEB_POLL_SECS", "1")])
+        .runner(
+            "21020-21030",
+            &[("NATS_URL", w.nats_url), ("WEB_POLL_SECS", "1")],
+        )
         .await;
     until_ready(&runner, 200).await;
 
@@ -400,11 +403,14 @@ async fn a_runner_with_deploy_events_off_converges_by_reconcile_alone() {
     nats.set_nonblocking(true).expect("nonblocking");
     let nats_url = format!("nats://{}", nats.local_addr().expect("its address"));
     let mut runner = w
-        .runner(&[
-            ("WEB_EVENTS", "off"),
-            ("WEB_RECONCILE_SECS", "1"),
-            ("NATS_URL", nats_url.as_str()),
-        ])
+        .runner(
+            "21060-21070",
+            &[
+                ("WEB_EVENTS", "off"),
+                ("WEB_RECONCILE_SECS", "1"),
+                ("NATS_URL", nats_url.as_str()),
+            ],
+        )
         .await;
     until_ready(&runner, 200).await;
     served_marker(&runner, &w.a, "a-1").await;

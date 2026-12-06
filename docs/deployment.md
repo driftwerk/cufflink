@@ -952,8 +952,11 @@ read the file once, as they start.
   always reconciles. The trade-off is what only an event does:
   - a release or a rollback lands within one `WEB_RECONCILE_SECS` instead of
     at once;
-  - an undeploy (the app or its tenant deleted) does not stop the app's
-    processes: they keep serving until the runner restarts;
+  - a deleted app's processes are not stopped: they keep serving until the
+    runner restarts, as a shared runner's apps of a deleted tenant do (a
+    [tenant-scoped](#tenant-scoped-web-runner) runner still stops every app
+    of its tenant once the tenant is deleted, since the platform then
+    refuses its key);
   - a version whose bundle records no hash is never switched to, and a
     bundle whose new process failed its health check is tried again only
     once the app's current bundle changes;
