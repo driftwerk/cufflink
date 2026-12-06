@@ -274,6 +274,7 @@ struct RunFacts {
     waited: Duration,
     idle: bool,
     warned: bool,
+    ended: Option<Instant>,
     finished: bool,
 }
 
@@ -348,6 +349,7 @@ impl RunEvent {
                 waited: Duration::ZERO,
                 idle: false,
                 warned: false,
+                ended: None,
                 finished: false,
             })),
         }
@@ -398,6 +400,19 @@ impl RunEvent {
         }
     }
 
+    /// Marks the end of the run's work: its duration runs to the first mark,
+    /// or to [`RunEvent::finish`] when nothing marked it.
+    pub fn ended(&self) {
+        self.facts().ended.get_or_insert_with(Instant::now);
+    }
+
+    fn elapsed(&self, facts: &RunFacts) -> Duration {
+        facts
+            .ended
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started)
+    }
+
     pub fn finish(self, end: RunEnd) {
         let mut facts = self.facts();
         if std::mem::replace(&mut facts.finished, true) {
@@ -406,7 +421,7 @@ impl RunEvent {
         let Some(verdict) = end.verdict() else {
             return;
         };
-        let elapsed = self.started.elapsed();
+        let elapsed = self.elapsed(&facts);
         let attributes = facts.attributes(&verdict, &end, elapsed);
         let records = end.records()
             && !(self.scheduled

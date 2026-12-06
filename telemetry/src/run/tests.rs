@@ -295,6 +295,17 @@ fn a_duration_is_in_milliseconds_to_the_microsecond() {
 }
 
 #[test]
+fn a_duration_runs_to_the_first_mark_of_the_runs_end() {
+    let event = RunEvent::new(Span::none());
+    event.ended();
+    let marked = event.elapsed(&event.facts());
+    std::thread::sleep(Duration::from_millis(5));
+    event.ended();
+    assert_eq!(event.elapsed(&event.facts()), marked);
+    event.finish(RunEnd::NotStarted);
+}
+
+#[test]
 fn the_platforms_message_is_cut_to_its_limit() {
     let (_, _, message) = verdict(RunEnd::Failed(Failure {
         class: ErrorClass::Internal,
