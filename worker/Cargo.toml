@@ -44,6 +44,7 @@ futures-util = { workspace = true }
 
 axum = { workspace = true }
 metrics = { workspace = true }
+opentelemetry = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 
 [dev-dependencies]

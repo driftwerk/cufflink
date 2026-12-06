@@ -22,7 +22,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{Caller, Linker};
 
-const TRACE_HEADERS: [&str; 2] = ["traceparent", "tracestate"];
+const TRACE_HEADERS: [&str; 3] = [
+    "traceparent",
+    "tracestate",
+    crate::middleware::request_id::HEADER,
+];
 
 #[derive(Clone)]
 pub enum NatsPublishPolicy {

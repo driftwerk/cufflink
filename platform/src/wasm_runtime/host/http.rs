@@ -8,6 +8,7 @@ use crate::egress::{
     EgressDenied, EgressError, EgressGuard, EgressPolicy, EgressTarget, OutboundRequest,
 };
 use crate::policy::PolicySet;
+use crate::telemetry::GuestId;
 use crate::wasm_runtime::budget::{Capacity, ChargedJson, ChargedJsonError, Hold, Refused};
 use cufflink_types::host::http::{
     FetchRequestV2, FetchResponseV2, HttpErrorEnvelope, HttpErrorKind, MultipartPart,
@@ -119,10 +120,7 @@ pub(super) fn register(
             )
             .entered();
             for item in &mut items {
-                item.headers.retain(|k, _| {
-                    !k.eq_ignore_ascii_case("traceparent") && !k.eq_ignore_ascii_case("tracestate")
-                });
-                crate::telemetry::inject_current_context(&mut item.headers);
+                crate::telemetry::inject_current_context(&mut item.headers, GuestId::Keep);
             }
 
             let default_timeout = outbound_http_timeout();
@@ -269,10 +267,7 @@ fn http_fetch_host(
         server = %server(&url)
     )
     .entered();
-    headers.retain(|k, _| {
-        !k.eq_ignore_ascii_case("traceparent") && !k.eq_ignore_ascii_case("tracestate")
-    });
-    crate::telemetry::inject_current_context(&mut headers);
+    crate::telemetry::inject_current_context(&mut headers, GuestId::Keep);
 
     let (url, _url_held) = url.into_parts();
     let (body, _body_held) = match body_len > 0 {
@@ -592,17 +587,7 @@ fn recorded(outcome: Result<FetchResponseV2, HttpErrorEnvelope>) -> FetchRespons
 }
 
 fn traced(mut plan: Plan) -> Plan {
-    let mut carrier = HashMap::new();
-    crate::telemetry::inject_current_context(&mut carrier);
-    let headers = &mut plan.request.headers;
-    ["traceparent", "tracestate"].iter().for_each(|name| {
-        headers.remove(*name);
-    });
-    headers.extend(
-        carrier
-            .iter()
-            .filter_map(|(name, value)| header(name, value).ok()),
-    );
+    crate::telemetry::inject_current_context(&mut plan.request.headers, GuestId::Keep);
     plan
 }
 

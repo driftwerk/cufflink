@@ -367,7 +367,10 @@ fn subscription_span(
         scoped_span!(
             parent: None,
             "subscription",
-            identity.scope(None).running(Kind::Subscription, handler),
+            identity
+                .scope(None)
+                .running(Kind::Subscription, handler)
+                .with_request_id(crate::middleware::request_id::of_message_or_minted(headers)),
             otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
             otel.kind = "consumer",
             otel.status_code = tracing::field::Empty,
@@ -1117,6 +1120,40 @@ mod tests {
         assert!(crate::telemetry::support::is_a_root_under_a_task(|| {
             subscription_span(&identity, "on_book", "dw.acme.books.created", None)
         }));
+    }
+
+    #[test]
+    fn a_message_runs_under_the_request_id_it_carries_or_a_minted_one() {
+        let identity = crate::schedules::tests::identity("acme", "notes");
+        let mut carrying = HeaderMap::new();
+        carrying.insert("X-Request-Id", "req-1");
+        let mut malformed = HeaderMap::new();
+        malformed.insert("x-request-id", "req 1");
+        let mut seen = Vec::new();
+        crate::telemetry::support::exported_by(|| {
+            for headers in [Some(&carrying), Some(&malformed), None] {
+                let _delivery =
+                    subscription_span(&identity, "on_book", "dw.acme.books.created", headers)
+                        .entered();
+                identity
+                    .scope(Some(3))
+                    .running(Kind::Subscription, "on_book")
+                    .record_on(&tracing::Span::current());
+                seen.push(cufflink_telemetry::Scope::current().and_then(|scope| scope.request_id));
+            }
+        });
+        let seen: Vec<String> = seen
+            .into_iter()
+            .flatten()
+            .map(|id| id.to_string())
+            .collect();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0], "req-1");
+        assert!(
+            seen[1..].iter().all(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "{seen:?}"
+        );
+        assert_ne!(seen[1], seen[2]);
     }
 
     #[test]

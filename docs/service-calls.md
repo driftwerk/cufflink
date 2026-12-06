@@ -30,6 +30,10 @@ if response.is_success() {
   `cookie`, `x-api-key`, the forwarded client address headers
   (`x-forwarded-for`, `x-real-ip`, `forwarded`, `cf-connecting-ip`),
   `host` and connection headers a guest sets are dropped.
+- The call carries the caller's `traceparent` and `X-Request-Id`, so the
+  callee runs in the caller's trace and under its request id. A
+  `traceparent`, `tracestate` or `X-Request-Id` a guest sets on the call is
+  dropped.
 - On the platform the call runs in-process through the same routing, postures
   and error handling as an external request. On a worker it goes to
   `PLATFORM_INTERNAL_URL`.

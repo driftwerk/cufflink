@@ -2118,7 +2118,7 @@ let reply = nats::request(
 | `http::fetch_bytes(&HttpRequest)` | `Result<HttpResponse, HttpError>` | Feature `http-v2`: binary bodies both ways, repeated headers, redirects on or off, `max_response_bytes` up to `HOST_HTTP_V2_MAX_RESPONSE_BYTES`; errors carry a kind (`denied`, `timeout`, `too_large`, …) |
 | `http::multipart(&HttpRequest, &[Part::text(..), Part::file(..)])` | `Result<HttpResponse, HttpError>` | Feature `http-v2`: a `multipart/form-data` request |
 
-`headers` is `&[(&str, &str)]`. Default budgets are 28 s per request and 20 s to connect; every budget, requested or defaulted, is clamped to the handler's remaining execution time (never below 500 ms), so inside a `job(timeout = 900)` handler you can ask for minutes and inside a route you cannot exceed 30 s.
+`headers` is `&[(&str, &str)]`. A fetch carries the run's `traceparent` and its [request id](observability.md#the-request-id) as `X-Request-Id`. A `traceparent` or `tracestate` you set is replaced, but an `X-Request-Id` you set, in any casing, is sent as you set it and the run's is not added: some APIs give that header a meaning of their own. On a publish and a service call the platform's id always replaces a guest's. Default budgets are 28 s per request and 20 s to connect; every budget, requested or defaulted, is clamped to the handler's remaining execution time (never below 500 ms), so inside a `job(timeout = 900)` handler you can ask for minutes and inside a route you cannot exceed 30 s.
 
 `FetchResponse` fields and methods:
 

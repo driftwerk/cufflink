@@ -1,10 +1,33 @@
+use cufflink_platform::middleware::request_id;
 use cufflink_platform::nats_manager::pump::PumpExit;
+use cufflink_platform::repo::wasm_jobs::WasmJob;
+use cufflink_platform::router::jobs::{enqueued_request_id, enqueued_under};
 use cufflink_telemetry::GaugeGuard;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub const KINDS: [&str; 3] = ["sync", "async", "long"];
 
 pub fn span(kind: &'static str, headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
+    opened(
+        kind,
+        headers.and_then(cufflink_platform::telemetry::context_from_nats_headers),
+        &request_id::of_message_or_minted(headers),
+    )
+}
+
+pub fn enqueued(job: &WasmJob) -> tracing::Span {
+    opened(
+        "long",
+        enqueued_under(job),
+        &enqueued_request_id(job).map_or_else(request_id::minted, str::to_owned),
+    )
+}
+
+fn opened(
+    kind: &'static str,
+    parent: Option<opentelemetry::Context>,
+    request_id: &str,
+) -> tracing::Span {
     let span = cufflink_telemetry::scopable_span!(
         parent: None,
         "worker_job",
@@ -12,8 +35,8 @@ pub fn span(kind: &'static str, headers: Option<&async_nats::HeaderMap>) -> trac
         otel.kind = "consumer",
         job.kind = kind,
     );
-    if let Some(parent) = headers.and_then(cufflink_platform::telemetry::context_from_nats_headers)
-    {
+    span.record(cufflink_telemetry::scope::REQUEST_ID, request_id);
+    if let Some(parent) = parent {
         let _ = span.set_parent(parent);
     }
     span
