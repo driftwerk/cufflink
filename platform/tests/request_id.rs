@@ -171,7 +171,7 @@ async fn an_outbox_event_carries_its_request_id_and_trace_to_its_consumer() {
         "subject": "dw.{tenant}.notes.items.created", "handler": "say", "handler_type": "wasm",
     }]);
     w.deploy(&manifest, &common::guest::module_bytes()).await;
-    common::until_loops(&[&w.platform], 2.0)
+    common::until_loops(&[&w.platform], 1.0)
         .await
         .expect("in time");
 
