@@ -5,7 +5,7 @@ use crate::nats_manager::subscriptions::{answered, delivery_meta, run_handler, R
 use crate::registry::ServiceIdentity;
 use crate::repo::wasm_jobs;
 use crate::router::jobs::{enqueue_job, JobIdentity, JobRequest};
-use crate::runs::{Ended, Running};
+use crate::runs::{record_commit, Ended, Running};
 use crate::AppState;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
@@ -261,6 +261,7 @@ async fn run_inline(ctx: &ScheduleContext, event: &RunEvent, request: &GuestRequ
 }
 
 fn not_enqueued(message: &str, cause: impl std::fmt::Display) -> Fired {
+    tracing::error!(error = %cause, "A schedule fire was not enqueued: {message}");
     Fired {
         outcome: retry(format!("{message}: {cause}")),
         ran: Some(Ran::Error),
@@ -305,9 +306,7 @@ async fn enqueue(
             format_args!("{}/{}", ctx.identity.tenant_slug, ctx.identity.service_name),
         );
     };
-    if let Some(commit) = &service.commit_hash {
-        event.set(attribute::COMMIT, commit.clone());
-    }
+    record_commit(event, service.commit_hash.as_deref());
     let request_json = match request.to_value() {
         Ok(request_json) => request_json,
         Err(e) => return not_enqueued("the fire's request cannot be written", e),
@@ -615,6 +614,34 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_fire_not_enqueued_logs_its_cause_beside_its_failed_end() {
+        use crate::telemetry::support::{exported_by, log_attribute, log_trace, span_trace};
+        let exported = exported_by(|| {
+            let _fire = tracing::info_span!("fire").entered();
+            let fired = not_enqueued(
+                "the fire's job was not enqueued",
+                "the jobs table is locked",
+            );
+            assert_eq!(
+                fired.ended,
+                Ended::failed(
+                    ErrorClass::Enqueue,
+                    Some("the fire's job was not enqueued".into())
+                )
+            );
+            assert_eq!(fired.ran, Some(Ran::Error));
+        });
+        let cause =
+            exported.log("A schedule fire was not enqueued: the fire's job was not enqueued");
+        assert_eq!(cause.severity_text(), Some("ERROR"));
+        assert_eq!(
+            log_attribute(cause, "error").as_deref(),
+            Some("the jobs table is locked")
+        );
+        assert_eq!(log_trace(cause), Some(span_trace(exported.span("fire"))));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::deployer::manifest::{HandlerType, SubscriptionDefinition};
 use crate::deployer::validator::is_safe_identifier;
-use crate::egress::{EgressPolicy, EgressTarget, OutboundRequest};
+use crate::egress::{EgressError, EgressPolicy, EgressTarget, OutboundRequest};
 use crate::nats_manager::consumers::plan::DesiredConsumer;
 use crate::nats_manager::consumers::LoopKey;
 use crate::nats_manager::delivery::{decide, Decision, Outcome};
@@ -12,7 +12,7 @@ use crate::nats_manager::reconciler::{DesiredLoop, RunningLoop, Served, WorkSpec
 use crate::nats_manager::subjects::{is_valid_publish_subject, PLATFORM_INBOX_PREFIX};
 use crate::registry::ServiceIdentity;
 use crate::router::guest_response;
-use crate::runs::{Ended, Running};
+use crate::runs::{record_commit, Ended, Running};
 use crate::schedules::work::ScheduleWork;
 use crate::shutdown::DrainOutcome;
 use crate::tenant_sessions::{Purpose, Statements};
@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tracing::Instrument;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 pub const FEATURES: &[&str] = &[
     cufflink_types::features::NATS_CONSUMER_CONFIG,
@@ -492,26 +492,58 @@ pub(crate) enum HandlerFailure {
     Interrupted(eyre::Report),
     NotStarted(eyre::Report),
     Failed {
-        class: ErrorClass,
+        ended: Ended,
         reason: eyre::Report,
     },
     Deferred {
         after: Duration,
+        ended: Ended,
         reason: eyre::Report,
     },
     Settled {
         answer: Option<Answer>,
+        ended: Ended,
         reason: String,
     },
 }
 
 impl HandlerFailure {
+    fn unanswered(error: ExecutionError, what: &str, at_hard_deadline: bool) -> Self {
+        let ended = Ended::unanswered(&error, at_hard_deadline);
+        let report = |error: ExecutionError| match error {
+            ExecutionError::DeadlineExceeded { budget } => {
+                eyre::eyre!("WASM {what} handler timed out after {}s", budget.as_secs())
+            }
+            other => eyre::eyre!("WASM execution error: {other}"),
+        };
+        match error {
+            ExecutionError::Undelivered { reason, answer } => Self::Settled {
+                answer,
+                ended,
+                reason,
+            },
+            ExecutionError::Overloaded { retry_after, .. } => Self::Deferred {
+                after: retry_after,
+                ended,
+                reason: report(error),
+            },
+            ExecutionError::NotStarted => Self::NotStarted(report(error)),
+            error if error.interrupted_by_shutdown(at_hard_deadline) => {
+                Self::Interrupted(report(error))
+            }
+            error => Self::Failed {
+                ended,
+                reason: report(error),
+            },
+        }
+    }
+
     pub(crate) fn outcome(&self) -> Outcome {
         match self {
             HandlerFailure::Interrupted(_) => Outcome::Interrupted,
             HandlerFailure::NotStarted(_) => Outcome::NotStarted,
             HandlerFailure::Deferred { after, .. } => Outcome::Deferred { after: *after },
-            HandlerFailure::Settled { answer, reason } => answer.clone().map_or_else(
+            HandlerFailure::Settled { answer, reason, .. } => answer.clone().map_or_else(
                 || Outcome::Retry {
                     after: None,
                     reason: reason.clone(),
@@ -528,20 +560,16 @@ impl HandlerFailure {
     pub(crate) fn ended(&self) -> Ended {
         match self {
             HandlerFailure::Interrupted(_) => Ended::interrupted(),
-            HandlerFailure::NotStarted(_) | HandlerFailure::Deferred { .. } => Ended::NotStarted,
-            HandlerFailure::Failed { class, reason } => {
-                Ended::failed(*class, Some(reason.to_string()))
-            }
-            HandlerFailure::Settled { answer, reason } => answer.as_ref().map_or_else(
-                || Ended::failed(ErrorClass::Runtime, Some(undelivered(reason))),
-                Ended::answered,
-            ),
+            HandlerFailure::NotStarted(_) => Ended::NotStarted,
+            HandlerFailure::Failed { ended, .. }
+            | HandlerFailure::Deferred { ended, .. }
+            | HandlerFailure::Settled { ended, .. } => ended.clone(),
         }
     }
 
     fn reply(&self) -> String {
         match self {
-            HandlerFailure::Settled { reason, .. } => undelivered(reason),
+            HandlerFailure::Settled { reason, .. } => format!("WASM execution error: {reason}"),
             HandlerFailure::Interrupted(reason)
             | HandlerFailure::NotStarted(reason)
             | HandlerFailure::Failed { reason, .. }
@@ -550,14 +578,10 @@ impl HandlerFailure {
     }
 }
 
-fn undelivered(reason: &str) -> String {
-    format!("WASM execution error: {reason}")
-}
-
 impl From<eyre::Report> for HandlerFailure {
     fn from(reason: eyre::Report) -> Self {
         HandlerFailure::Failed {
-            class: ErrorClass::Internal,
+            ended: Ended::failed(ErrorClass::Internal, Some(reason.to_string())),
             reason,
         }
     }
@@ -676,7 +700,7 @@ async fn handle_message(
     let reply_inbox = reply_inbox(msg.headers.as_ref());
 
     let handled = async {
-        match ctx.handler_type {
+        let handled = match ctx.handler_type {
             HandlerType::DeleteCascade => HandlerOutcome::SideEffect(
                 handle_delete_cascade(&ctx.state, &ctx.identity, &ctx.config, &payload).await,
             ),
@@ -696,7 +720,11 @@ async fn handle_message(
             HandlerType::Wasm => {
                 HandlerOutcome::Rpc(handle_wasm(ctx, running.event(), &payload, meta).await)
             }
+        };
+        if let HandlerOutcome::SideEffect(Err(cause)) = &handled {
+            error!(handler_type = ctx.handler_type.as_str(), error = %cause, "A platform handler failed");
         }
+        handled
     }
     .instrument(handler_span)
     .await;
@@ -846,9 +874,7 @@ pub(crate) async fn run_handler(
         .scope()
         .running(run.kind, handler_name)
         .record_on(&tracing::Span::current());
-    if let Some(commit) = &service.commit_hash {
-        run.event.set(attribute::COMMIT, commit.clone());
-    }
+    record_commit(run.event, service.commit_hash.as_deref());
 
     let compiled = wasm_engine
         .get_module(
@@ -890,40 +916,8 @@ pub(crate) async fn run_handler(
             },
         )
         .await
-        .map_err(|e| {
-            let e = match e {
-                ExecutionError::Undelivered { reason, answer } => {
-                    return HandlerFailure::Settled { answer, reason };
-                }
-                e => e,
-            };
-            let class = e.class();
-            let interrupted = e.interrupted_by_shutdown(state.shutdown.hard_deadline_reached());
-            let not_started = matches!(e, ExecutionError::NotStarted);
-            let deferred = match &e {
-                ExecutionError::Overloaded { retry_after, .. } => Some(*retry_after),
-                _ => None,
-            };
-            let report = match e {
-                ExecutionError::DeadlineExceeded { budget } => eyre::eyre!(
-                    "WASM {} handler timed out after {}s",
-                    what,
-                    budget.as_secs()
-                ),
-                other => eyre::eyre!("WASM execution error: {}", other),
-            };
-            match (deferred, not_started, interrupted) {
-                (Some(after), _, _) => HandlerFailure::Deferred {
-                    after,
-                    reason: report,
-                },
-                (None, true, _) => HandlerFailure::NotStarted(report),
-                (None, false, true) => HandlerFailure::Interrupted(report),
-                (None, false, false) => HandlerFailure::Failed {
-                    class,
-                    reason: report,
-                },
-            }
+        .map_err(|error| {
+            HandlerFailure::unanswered(error, what, state.shutdown.hard_deadline_reached())
         })
 }
 
@@ -1103,13 +1097,17 @@ async fn handle_webhook(
         body: Some(serde_json::to_vec(event)?),
         timeout: WEBHOOK_HANDLER_TIMEOUT,
     };
-    let response = state.egress.send(request, &check, true).await?;
+    let response = state
+        .egress
+        .send(request, &check, true)
+        .await
+        .map_err(EgressError::without_url)?;
     let status = response.status();
     info!("webhook: {} {} -> {}", method, url, status);
     if status.is_success() {
         Ok(())
     } else {
-        Err(eyre::eyre!("webhook {url} answered {status}"))
+        Err(eyre::eyre!("the webhook answered {status}"))
     }
 }
 
@@ -1502,6 +1500,13 @@ mod delivery_tests {
         let ran = |settled, answered| Ended::Ran { settled, answered };
         let rpc = |text: &str| HandlerOutcome::Rpc(Ok(output(text)));
         let failed = |class, message: &str| Ended::failed(class, Some(message.into()));
+        let unanswered = |error| {
+            HandlerOutcome::Rpc(Err(HandlerFailure::unanswered(
+                error,
+                "subscription",
+                false,
+            )))
+        };
         let cases = [
             (rpc(r#"{"ok":true}"#), ran(Settled::Handled, Some(200))),
             (
@@ -1525,35 +1530,42 @@ mod delivery_tests {
                 Ended::failed(ErrorClass::InvalidAnswer, None),
             ),
             (
-                HandlerOutcome::Rpc(Err(HandlerFailure::Failed {
-                    class: ErrorClass::Trap,
-                    reason: eyre::eyre!("WASM execution error: WASM trap: unreachable"),
-                })),
+                unanswered(ExecutionError::Trap("unreachable".into())),
                 failed(
                     ErrorClass::Trap,
                     "WASM execution error: WASM trap: unreachable",
                 ),
             ),
             (
-                HandlerOutcome::Rpc(Err(HandlerFailure::Settled {
-                    answer: None,
+                unanswered(ExecutionError::Undelivered {
                     reason: "the answer is over its cap".into(),
-                })),
+                    answer: None,
+                }),
                 failed(
                     ErrorClass::Runtime,
                     "WASM execution error: the answer is over its cap",
                 ),
             ),
+            (unanswered(ExecutionError::NotStarted), Ended::NotStarted),
             (
-                HandlerOutcome::Rpc(Err(HandlerFailure::NotStarted(eyre::eyre!("full")))),
-                Ended::NotStarted,
+                unanswered(ExecutionError::Overloaded {
+                    reason: crate::wasm_runtime::budget::Reason::Memory,
+                    retry_after: Duration::from_secs(1),
+                    ran: true,
+                }),
+                Ended::Overloaded {
+                    class: ErrorClass::Status(503),
+                    message: "WASM execution error: WASM guest capacity exhausted (memory)".into(),
+                },
             ),
             (
-                HandlerOutcome::Rpc(Err(HandlerFailure::Deferred {
-                    after: Duration::from_secs(1),
-                    reason: eyre::eyre!("full"),
-                })),
-                Ended::NotStarted,
+                HandlerOutcome::Rpc(Err(HandlerFailure::from(eyre::eyre!(
+                    "No WASM module loaded for acme/notes v3"
+                )))),
+                failed(
+                    ErrorClass::Internal,
+                    "No WASM module loaded for acme/notes v3",
+                ),
             ),
             (HandlerOutcome::SideEffect(Ok(())), Ended::handled()),
             (
@@ -1569,6 +1581,26 @@ mod delivery_tests {
                 handled.outcome(AckMode::Always)
             );
         }
+        let timed_out = HandlerFailure::unanswered(
+            ExecutionError::DeadlineExceeded {
+                budget: Duration::from_secs(30),
+            },
+            "subscription",
+            false,
+        );
+        assert_eq!(
+            timed_out.ended(),
+            failed(
+                ErrorClass::DeadlineExceeded,
+                "WASM execution timed out after 30s"
+            ),
+            "a run records what every kind of run records"
+        );
+        assert_eq!(
+            timed_out.reply(),
+            "WASM subscription handler timed out after 30s",
+            "its caller is answered as it always was"
+        );
         let answered_500 = rpc(r#"{"__status":500,"__body":{}}"#);
         assert_eq!(answered_500.outcome(AckMode::Always), Outcome::Ok);
         assert!(matches!(
@@ -1627,12 +1659,18 @@ mod delivery_tests {
 
     #[test]
     fn an_answer_past_the_response_cap_settles_as_it_says() {
-        let failure = |status: u16, delivery| HandlerFailure::Settled {
-            answer: Some(guest_response::Answer {
-                status: axum::http::StatusCode::from_u16(status).expect("a status"),
-                delivery,
-            }),
-            reason: "past the cap".into(),
+        let failure = |status: u16, delivery| {
+            HandlerFailure::unanswered(
+                ExecutionError::Undelivered {
+                    reason: "past the cap".into(),
+                    answer: Some(guest_response::Answer {
+                        status: axum::http::StatusCode::from_u16(status).expect("a status"),
+                        delivery,
+                    }),
+                },
+                "subscription",
+                false,
+            )
         };
         assert_eq!(failure(200, None).outcome(), Outcome::Ok);
         assert!(matches!(

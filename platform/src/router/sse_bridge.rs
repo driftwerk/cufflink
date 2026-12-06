@@ -4,7 +4,7 @@ use crate::registry::{RegisteredService, ServiceIdentity};
 use crate::router::charged_guest_text;
 use crate::router::custom::{execute, Execution};
 use crate::router::sse::SseSlot;
-use crate::runs::Running;
+use crate::runs::{Ended, Running, Settlement};
 use crate::wasm_runtime::budget::{ChargedJson, Hold, STEP};
 use crate::wasm_runtime::{Class, CompiledModule, GuestOutput, InvocationKind};
 use crate::AppState;
@@ -310,7 +310,7 @@ impl Reducer {
         identity: &ServiceIdentity,
         state: &Value,
         message: &async_nats::Message,
-    ) -> Result<(Reduction, Hold), String> {
+    ) -> Result<(Reduction, Hold), Unreduced> {
         let mut held = self
             .state
             .wasm_engine
@@ -329,7 +329,7 @@ impl Reducer {
                 .request(identity, &self.handler, state, message_json(message)),
             &mut held,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| Unreduced::Failed(e.to_string()))?;
         let output = execute(
             &self.state,
             Execution {
@@ -344,9 +344,44 @@ impl Reducer {
             },
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(Unreduced::from)?;
         drop(held);
-        Reduction::read(output)
+        Reduction::read(output).map_err(Unreduced::Failed)
+    }
+}
+
+/// Why a reduction left no state: the platform stopped it, or it failed.
+#[derive(Debug)]
+enum Unreduced {
+    Stopped { ended: Ended, reason: String },
+    Failed(String),
+}
+
+impl From<PlatformError> for Unreduced {
+    fn from(error: PlatformError) -> Self {
+        let ended = match &error {
+            PlatformError::Execution {
+                class: ErrorClass::Interrupted,
+                ..
+            } => Ended::interrupted(),
+            PlatformError::Execution {
+                class: ErrorClass::Cancelled,
+                ..
+            } => Ended::Cancelled,
+            _ => return Self::Failed(error.to_string()),
+        };
+        Self::Stopped {
+            ended,
+            reason: error.to_string(),
+        }
+    }
+}
+
+impl std::fmt::Display for Unreduced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped { reason, .. } | Self::Failed(reason) => f.write_str(reason),
+        }
     }
 }
 
@@ -558,7 +593,7 @@ impl Delivery {
         };
         let identity = reducer.service.identity();
         let span = reduction_span(&identity, &reducer.handler, message);
-        let run = Running::abandoned_as(RunEvent::new(span.clone()), RunEnd::Reduced);
+        let run = reduction_run(&span);
         let reduction = reducer
             .reduce(&identity, &self.state, message)
             .instrument(span.clone())
@@ -600,6 +635,10 @@ fn reduction_span(
     )
 }
 
+fn reduction_run(span: &tracing::Span) -> Running {
+    Running::abandoned_as(RunEvent::new(span.clone()), RunEnd::Reduced)
+}
+
 struct Reduced {
     events: Vec<SseEvent>,
     hold: Hold,
@@ -615,7 +654,7 @@ fn settled(
     span: &tracing::Span,
     run: Running,
     state: &mut Value,
-    reduction: Result<(Reduction, Hold), String>,
+    reduction: Result<(Reduction, Hold), Unreduced>,
 ) -> Option<Reduced> {
     match reduction {
         Ok((
@@ -656,11 +695,16 @@ fn settled(
             span.in_scope(
                 || tracing::warn!(handler, %error, "Event-stream reducer failed; message dropped"),
             );
-            failed(
-                run,
-                ErrorClass::ReducerFailed,
-                "the reducer failed; its message is dropped".to_owned(),
-            );
+            match error {
+                Unreduced::Stopped { ended, .. } => {
+                    run.finish(ended.end(Settlement::Settled));
+                }
+                Unreduced::Failed(_) => failed(
+                    run,
+                    ErrorClass::ReducerFailed,
+                    "the reducer failed; its message is dropped".to_owned(),
+                ),
+            }
             None
         }
     }
@@ -945,7 +989,7 @@ mod tests {
         let failed = reduced_under_a_request(
             &message("{}"),
             &mut state,
-            Err("the reducer answered 500".into()),
+            Err(Unreduced::Failed("the reducer answered 500".into())),
         );
         let oversized = reduced_under_a_request(
             &message("{}"),
@@ -977,6 +1021,41 @@ mod tests {
             assert_eq!(
                 log_attribute(run, "cufflink.outcome").as_deref(),
                 Some("failed")
+            );
+        }
+    }
+
+    #[test]
+    fn a_reduction_the_platform_stopped_is_not_the_reducers_failure() {
+        use crate::telemetry::support::log_attribute;
+        let execution = |class| PlatformError::Execution {
+            class,
+            message: "WASM execution aborted: platform is shutting down".into(),
+        };
+        assert!(matches!(
+            Unreduced::from(execution(ErrorClass::Trap)),
+            Unreduced::Failed(_)
+        ));
+        for (class, outcome, error_type) in [
+            (ErrorClass::Interrupted, "cancelled", "interrupted"),
+            (ErrorClass::Cancelled, "cancelled", "cancelled"),
+        ] {
+            let mut state = json!({"seen": 0});
+            let exported = reduced_under_a_request(
+                &message("{}"),
+                &mut state,
+                Err(Unreduced::from(execution(class))),
+            );
+            assert_eq!(state, json!({"seen": 0}));
+            let run = exported.run();
+            assert_eq!(run.severity_text(), Some("INFO"));
+            assert_eq!(
+                log_attribute(run, "cufflink.outcome").as_deref(),
+                Some(outcome)
+            );
+            assert_eq!(
+                log_attribute(run, "error.type").as_deref(),
+                Some(error_type)
             );
         }
     }
@@ -1021,14 +1100,19 @@ mod tests {
     fn reduced_under_a_request(
         message: &async_nats::Message,
         state: &mut Value,
-        reduction: Result<(Reduction, Hold), String>,
+        reduction: Result<(Reduction, Hold), Unreduced>,
     ) -> crate::telemetry::support::Exported {
         let identity = crate::schedules::tests::identity("acme", "receipts");
         crate::telemetry::support::exported_by(|| {
             let _request = tracing::info_span!("request").entered();
             let span = reduction_span(&identity, "on_progress", message);
-            let run = Running::new(RunEvent::new(span.clone()));
-            drop(settled("on_progress", &span, run, state, reduction));
+            drop(settled(
+                "on_progress",
+                &span,
+                reduction_run(&span),
+                state,
+                reduction,
+            ));
         })
     }
 

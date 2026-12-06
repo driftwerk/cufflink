@@ -133,9 +133,7 @@ pub fn resolve(resolved: Resolved<'_>) {
     let _ = RUN.try_with(|run| {
         if let Some(event) = &run.event {
             event.set(attribute::HTTP_ROUTE, route.to_owned());
-            if let Some(commit) = commit {
-                event.set(attribute::COMMIT, commit.to_owned());
-            }
+            crate::runs::record_commit(event, commit);
         }
         run.route.set(Some(name));
     });

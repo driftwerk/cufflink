@@ -89,8 +89,10 @@ pub(crate) fn retry_uncommitted(after: std::time::Duration) -> PlatformError {
     }
 }
 
-pub(crate) fn map_execution_error(subject: &str, err: ExecutionError) -> PlatformError {
-    let message = match &err {
+/// The platform's own words for an execution error of `subject`, which a
+/// client receives and a run records.
+pub(crate) fn execution_message(subject: &str, err: &ExecutionError) -> String {
+    match err {
         ExecutionError::DeadlineExceeded { budget } => {
             format!("{subject} execution timed out after {}s", budget.as_secs())
         }
@@ -100,14 +102,19 @@ pub(crate) fn map_execution_error(subject: &str, err: ExecutionError) -> Platfor
         ExecutionError::NotStarted => {
             format!("{subject} execution not started: platform is shutting down")
         }
+        other => format!("{subject} execution error: {other}"),
+    }
+}
+
+pub(crate) fn map_execution_error(subject: &str, err: ExecutionError) -> PlatformError {
+    match err {
         ExecutionError::Overloaded {
             retry_after, ran, ..
-        } => return retry_later(*retry_after, *ran),
-        other => format!("{subject} execution error: {other}"),
-    };
-    PlatformError::Execution {
-        class: err.class(),
-        message,
+        } => retry_later(retry_after, ran),
+        err => PlatformError::Execution {
+            class: err.class(),
+            message: execution_message(subject, &err),
+        },
     }
 }
 

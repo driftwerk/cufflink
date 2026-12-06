@@ -1,6 +1,7 @@
 use crate::auth::extractor::AuthMethod;
 use crate::auth::AuthUser;
 use crate::router::postures::ServiceCaller;
+use crate::runs::Running;
 use crate::telemetry::{record_response, run_event, running, span_name_for_path};
 use axum::{
     extract::Request,
@@ -40,7 +41,7 @@ pub async fn http(request: Request, next: Next) -> Response {
 
 /// Serves `request` through `inner` as one run under `root`, the request's
 /// span: a request that leaves a record finishes its event with the answer,
-/// or `cancelled` when it is dropped first. Answers the route name the
+/// or as [`Running`] finishes one dropped first. Answers the route name the
 /// handler resolved.
 pub(crate) async fn serve<F>(
     root: &Span,
@@ -54,9 +55,11 @@ where
     let finishing = Finishing {
         root: root.clone(),
         method,
-        event: emits(request.uri().path()).then(|| opened(root, method, request.headers())),
+        run: emits(request.uri().path())
+            .then(|| Running::new(opened(root, method, request.headers()))),
     };
-    let (response, route) = running(finishing.event.clone(), inner(request)).await;
+    let event = finishing.run.as_ref().map(|run| run.event().clone());
+    let (response, route) = running(event, inner(request)).await;
     finishing.answered(&response);
     (response, route)
 }
@@ -88,25 +91,17 @@ fn opened(root: &Span, method: &'static str, headers: &HeaderMap) -> RunEvent {
 struct Finishing {
     root: Span,
     method: &'static str,
-    event: Option<RunEvent>,
+    run: Option<Running>,
 }
 
 impl Finishing {
-    fn answered(mut self, response: &Response) {
-        match self.event.take() {
-            Some(event) => event.finish(RunEnd::Http {
+    fn answered(self, response: &Response) {
+        match self.run {
+            Some(run) => run.finish(RunEnd::Http {
                 status: response.status().as_u16(),
                 failure: response.extensions().get::<Failure>().cloned(),
             }),
             None => record_response(&self.root, self.method, response.status()),
-        }
-    }
-}
-
-impl Drop for Finishing {
-    fn drop(&mut self) {
-        if let Some(event) = self.event.take() {
-            event.finish(RunEnd::Cancelled);
         }
     }
 }
@@ -321,6 +316,12 @@ mod tests {
             answer
         }
 
+        async fn panics() -> Response {
+            use axum::response::IntoResponse;
+            resolving("panics", StatusCode::OK.into_response());
+            panic!("the handler panics")
+        }
+
         fn app() -> axum::Router {
             use axum::response::IntoResponse;
             use axum::routing::get;
@@ -353,6 +354,7 @@ mod tests {
                         std::future::pending::<Response>().await
                     }),
                 )
+                .route("/svc/{tenant}/{service}/panics", get(panics))
                 .layer(axum::middleware::from_fn(http))
                 .layer(
                     tower_http::trace::TraceLayer::new_for_http().make_span_with(
@@ -367,8 +369,7 @@ mod tests {
                 )
         }
 
-        fn served(path: &str) -> Exported {
-            use tower::ServiceExt;
+        fn exported(path: &str, serve: impl AsyncFnOnce(Request)) -> Exported {
             let request = Request::get(path)
                 .header(header::USER_AGENT, "probe/1.0")
                 .body(axum::body::Body::empty())
@@ -378,10 +379,23 @@ mod tests {
                     .enable_time()
                     .build()
                     .expect("runtime");
-                runtime.block_on(async {
-                    let _ = tokio::time::timeout(Duration::from_millis(50), app().oneshot(request))
-                        .await;
-                });
+                runtime.block_on(serve(request));
+            })
+        }
+
+        fn served(path: &str) -> Exported {
+            use tower::ServiceExt;
+            exported(path, async |request| {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(50), app().oneshot(request)).await;
+            })
+        }
+
+        fn panicked(path: &str) -> Exported {
+            use tower::ServiceExt;
+            exported(path, async |request| {
+                let joined = tokio::spawn(app().oneshot(request)).await;
+                assert!(joined.is_err_and(|error| error.is_panic()));
             })
         }
 
@@ -490,6 +504,32 @@ mod tests {
                 Some("cancelled")
             );
             assert_eq!(statuses(exported.span("acme/notes/slow")), 0);
+        }
+
+        #[test]
+        fn a_request_a_panic_drops_is_a_failure_of_the_platforms() {
+            let exported = panicked("/svc/acme/notes/panics");
+            let [record] = records(&exported)[..] else {
+                panic!("one run record");
+            };
+            assert_eq!(record.severity_text(), Some("ERROR"));
+            for (name, value) in [
+                (attribute::OUTCOME, "failed"),
+                (attribute::ERROR_TYPE, "internal"),
+                (
+                    attribute::ERROR_MESSAGE,
+                    "the platform panicked during the run",
+                ),
+            ] {
+                assert_eq!(
+                    log_attribute(record, name).as_deref(),
+                    Some(value),
+                    "{name}"
+                );
+            }
+            let span = exported.span("acme/notes/panics");
+            assert_eq!(statuses(span), 0);
+            assert!(matches!(span.status, Status::Error { .. }));
         }
     }
 

@@ -4,7 +4,7 @@ use crate::nats_conn::{
     hand_back, next_or_hand_back, start_fetch, BatchStep, FetchError, HandBack, Pull, PullBatch,
     NAK_DRAIN_BUDGET,
 };
-use crate::runs::Ending;
+use crate::runs::{Ending, Settlement};
 use crate::shutdown::Shutdown;
 use async_nats::jetstream::{self, consumer::PullConsumer, AckKind};
 use chrono::{DateTime, Utc};
@@ -63,6 +63,7 @@ pub trait Delivery: HandBack + Sync + 'static {
 
 /// What handling a message came to: the outcome its delivery is settled
 /// by, and the run of a handler it ended, if one began.
+#[must_use]
 pub struct Handled {
     pub outcome: Outcome,
     pub run: Option<Ending>,
@@ -350,9 +351,17 @@ impl<M: Delivery> Pump<M> {
         let decision = self.work.decide(&outcome, &meta);
         let dead_lettered = self.settle(&msg, &meta, &decision).await;
         if let Some(run) = run {
-            run.finish(dead_lettered);
+            run.finish(settlement(&outcome, &decision, dead_lettered));
         }
         self.count(result_label(&outcome, &decision), 1);
+    }
+}
+
+fn settlement(outcome: &Outcome, decision: &Decision, dead_lettered: bool) -> Settlement {
+    match (dead_lettered, outcome, decision) {
+        (true, ..) => Settlement::DeadLettered,
+        (false, Outcome::Deferred { .. }, Decision::Nak(_)) => Settlement::Deferred,
+        (false, ..) => Settlement::Settled,
     }
 }
 
@@ -586,6 +595,7 @@ impl DeadLetters for jetstream::Context {
 mod tests {
     use super::*;
     use crate::nats_conn::Closable;
+    use crate::runs::Ended;
     use futures_util::StreamExt;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -729,6 +739,7 @@ mod tests {
     struct FakeWork {
         takes: Duration,
         panics_on: Option<u64>,
+        ends: Option<Ended>,
         outcome: Outcome,
         decision: Decision,
         running: Arc<AtomicUsize>,
@@ -741,6 +752,7 @@ mod tests {
             Self {
                 takes,
                 panics_on: None,
+                ends: None,
                 outcome: Outcome::Ok,
                 decision: Decision::Ack,
                 running: Arc::default(),
@@ -765,7 +777,7 @@ mod tests {
                 Arc::clone(&self.most_at_once),
                 Arc::clone(&self.handled),
             );
-            let (takes, outcome) = (self.takes, self.outcome.clone());
+            let (takes, outcome, ends) = (self.takes, self.outcome.clone(), self.ends.clone());
             async move {
                 let now = running.fetch_add(1, Ordering::SeqCst) + 1;
                 most.fetch_max(now, Ordering::SeqCst);
@@ -773,7 +785,15 @@ mod tests {
                 running.fetch_sub(1, Ordering::SeqCst);
                 assert!(!panics, "the handler panics");
                 handled.fetch_add(1, Ordering::SeqCst);
-                outcome.into()
+                Handled {
+                    outcome,
+                    run: ends.map(|ended| {
+                        crate::runs::Running::new(cufflink_telemetry::run::RunEvent::new(
+                            tracing::info_span!("delivery"),
+                        ))
+                        .ended(ended)
+                    }),
+                }
             }
             .boxed()
         }
@@ -1237,6 +1257,123 @@ mod tests {
                 .filter(|event| !matches!(event, Event::Fetched(_)))
                 .collect();
             assert_eq!(told, expected, "{decision:?} accepted={queue_accepts}");
+        }
+    }
+
+    #[test]
+    fn a_run_is_settled_as_its_delivery_was() {
+        let deferred = Outcome::Deferred {
+            after: Duration::from_secs(1),
+        };
+        let given_up = Decision::DeadLetterThenTerm {
+            reason: "capacity".into(),
+        };
+        let naked = Decision::Nak(Duration::from_secs(1));
+        for (outcome, decision, dead_lettered, settled) in [
+            (&deferred, &naked, false, Settlement::Deferred),
+            (&deferred, &given_up, false, Settlement::Settled),
+            (&deferred, &given_up, true, Settlement::DeadLettered),
+            (&Outcome::Ok, &Decision::Ack, false, Settlement::Settled),
+            (&Outcome::Interrupted, &naked, false, Settlement::Settled),
+        ] {
+            assert_eq!(
+                settlement(outcome, decision, dead_lettered),
+                settled,
+                "{outcome:?} {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_records_what_became_of_its_delivery() {
+        use crate::telemetry::support::{exported_by, log_attribute};
+        use cufflink_telemetry::run::{ErrorClass, Settled};
+        use opentelemetry::logs::AnyValue;
+        let overloaded = || Ended::Overloaded {
+            class: ErrorClass::Status(503),
+            message: "WASM guest capacity exhausted (memory)".into(),
+        };
+        let deferred = || Outcome::Deferred {
+            after: Duration::from_secs(1),
+        };
+        let retried = || Outcome::Retry {
+            after: None,
+            reason: "r".into(),
+        };
+        let given_up = || Decision::DeadLetterThenTerm { reason: "r".into() };
+        let refused = Ended::Ran {
+            settled: Settled::Refused,
+            answered: Some(503),
+        };
+        for (ended, outcome, decision, queue_accepts, recorded) in [
+            (
+                refused.clone(),
+                retried(),
+                given_up(),
+                true,
+                Some(("refused", true)),
+            ),
+            (
+                refused,
+                retried(),
+                given_up(),
+                false,
+                Some(("refused", false)),
+            ),
+            (
+                overloaded(),
+                deferred(),
+                Decision::Nak(Duration::from_secs(1)),
+                true,
+                None,
+            ),
+            (
+                overloaded(),
+                deferred(),
+                given_up(),
+                true,
+                Some(("failed", true)),
+            ),
+        ] {
+            let exported = exported_by(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .start_paused(true)
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    let work = FakeWork {
+                        ends: Some(ended.clone()),
+                        decision: decision.clone(),
+                        outcome: outcome.clone(),
+                        ..FakeWork::new(Duration::ZERO)
+                    };
+                    let running = start(
+                        config(1, 1, None),
+                        work,
+                        vec![Fetch::Messages(vec![1])],
+                        queue_accepts,
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    stop_and_join(running).await;
+                });
+            });
+            let records = exported.runs();
+            let seen = records.first().map(|record| {
+                (
+                    log_attribute(record, "cufflink.outcome"),
+                    record.attributes_iter().any(|(key, value)| {
+                        key.as_str() == "cufflink.delivery.dead_lettered"
+                            && *value == AnyValue::Boolean(true)
+                    }),
+                )
+            });
+            assert!(records.len() <= 1, "{ended:?} {decision:?}");
+            assert_eq!(
+                seen,
+                recorded.map(|(outcome, dead_lettered)| (Some(outcome.to_owned()), dead_lettered)),
+                "{ended:?} {decision:?} accepted={queue_accepts}"
+            );
         }
     }
 }

@@ -36,14 +36,16 @@ pub fn letter_of(job: &WasmJob, at: DateTime<Utc>) -> DeadLetter {
     }
 }
 
-pub async fn file(state: &AppState, job: &WasmJob) {
+/// Files a failed job's dead letter, and answers whether it was filed.
+pub async fn file(state: &AppState, job: &WasmJob) -> bool {
     if let Err(e) = publish_dead_letter(&state.jetstream, &letter_of(job, Utc::now())).await {
         warn!(job_id = %job.id, error = %e, "Could not file a job's dead letter; the reclaimer files it");
-        return;
+        return false;
     }
     if let Err(e) = wasm_jobs::set_dead_lettered(&state.platform_db, job.id).await {
         warn!(job_id = %job.id, error = %e, "Could not record a job's dead letter as filed");
     }
+    true
 }
 
 #[cfg(test)]

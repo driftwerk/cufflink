@@ -3,7 +3,7 @@ use cufflink_platform::nats_manager::pump::PumpExit;
 use cufflink_platform::repo::deployments::ExecutionContext;
 use cufflink_platform::repo::wasm_jobs::WasmJob;
 use cufflink_platform::router::jobs::{enqueued_request_id, enqueued_under};
-use cufflink_platform::runs::Running;
+use cufflink_platform::runs::{record_commit, Running};
 use cufflink_telemetry::run::RunEvent;
 use cufflink_telemetry::GaugeGuard;
 use cufflink_types::event::attribute;
@@ -61,9 +61,7 @@ pub fn started(
         None => RunEvent::new(root),
     };
     event.set(attribute::JOB_KIND, kind);
-    if let Some(commit) = &context.commit_hash {
-        event.set(attribute::COMMIT, commit.clone());
-    }
+    record_commit(&event, context.commit_hash.as_deref());
     Running::new(event)
 }
 

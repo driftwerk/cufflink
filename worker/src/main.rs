@@ -23,7 +23,7 @@ use cufflink_platform::nats_manager::pump::{
 use cufflink_platform::nats_manager::subjects::{patterns_overlap, PLATFORM_INBOX_PREFIX};
 use cufflink_platform::redis_conn::RedisHandle;
 use cufflink_platform::repo::deployments::{execution_context, ExecutionContext};
-use cufflink_platform::runs::{Ended, Ending};
+use cufflink_platform::runs::{Ended, Ending, Settlement};
 use cufflink_platform::shutdown::{self, Shutdown, DEPENDENCY_FLUSH_CAP};
 use cufflink_platform::storage::S3Storage;
 use cufflink_platform::tenant_db::TenantPoolManager;
@@ -396,7 +396,7 @@ async fn reply_to_sync_job(
     .instrument(jobs::span("sync", msg.headers.as_ref()))
     .await;
     if let Some(run) = run {
-        run.finish(false);
+        run.finish(Settlement::Settled);
     }
     jobs::record("sync", if outcome.is_ok() { "ok" } else { "error" });
 

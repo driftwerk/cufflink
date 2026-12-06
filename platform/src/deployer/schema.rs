@@ -7,7 +7,7 @@ use crate::policy::PolicyKey;
 use crate::registry::RegisteredService;
 use crate::repo::deployments::{Adoption, Snapshot};
 use crate::repo::services::Service;
-use crate::runs::{Ended, Running};
+use crate::runs::{record_commit, Ended, Running, Settlement};
 use crate::schema_manager::adopt::{self, AdoptionReport};
 use crate::schema_manager::executor::{
     apply_schema, check_adoption, ensure_schema, execute_online, execute_phase,
@@ -19,14 +19,16 @@ use crate::schema_manager::migrate_exec::MigrationRef;
 use crate::schema_manager::sql_migrations::{self, MigrationsReport};
 use crate::tenant_sessions::{Purpose, ServiceSessions};
 use crate::AppState;
+use axum::http::StatusCode;
 use cufflink_telemetry::run::{ErrorClass, RunEvent};
 use cufflink_telemetry::{scoped_span, Kind};
-use cufflink_types::event::attribute;
 use cufflink_types::manifest::validate::folded;
 use cufflink_types::{HistoryMode, SchemaDiff};
+use futures_util::FutureExt;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tracing::{info, Instrument};
 use uuid::Uuid;
@@ -538,10 +540,8 @@ async fn migrate(state: &Arc<AppState>, hook: &Hook<'_>, body: Value) -> Platfor
             .running(Kind::OnMigrate, hook.name)
     );
     let run = Running::new(RunEvent::new(span.clone()));
-    if let Some(commit) = &hook.service.commit_hash {
-        run.event().set(attribute::COMMIT, commit.clone());
-    }
-    let ran = crate::router::crud::execute_hook_as(
+    record_commit(run.event(), hook.service.commit_hash.as_deref());
+    let caught = AssertUnwindSafe(crate::router::crud::execute_hook_as(
         crate::wasm_runtime::InvocationKind::OnMigrate,
         crate::wasm_runtime::Class::Committed,
         state,
@@ -550,17 +550,36 @@ async fn migrate(state: &Arc<AppState>, hook: &Hook<'_>, body: Value) -> Platfor
         body,
         None,
         None,
-    )
+    ))
+    .catch_unwind()
     .instrument(span)
     .await;
-    let ended = match &ran {
-        Ok(_) => Ended::handled(),
-        Err(_) => Ended::failed(ErrorClass::Runtime, None),
+    let ran = match caught {
+        Ok(ran) => ran,
+        Err(panic) => {
+            run.panicked();
+            std::panic::resume_unwind(panic)
+        }
     };
-    run.finish(ended.end(false));
+    let ended = ran.as_ref().map_or_else(unmigrated, |_| Ended::handled());
+    run.finish(ended.end(Settlement::Settled));
     ran.map(drop).map_err(|e| {
         PlatformError::SchemaMigration(format!("on_migrate hook '{}' failed: {}", hook.name, e))
     })
+}
+
+fn unmigrated(error: &PlatformError) -> Ended {
+    match error {
+        PlatformError::Execution { class, message } => Ended::failed(*class, Some(message.clone())),
+        PlatformError::RetryLater { message, .. } => Ended::failed(
+            ErrorClass::Status(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+            Some(message.clone()),
+        ),
+        PlatformError::Internal(message) => {
+            Ended::failed(ErrorClass::Internal, Some(message.clone()))
+        }
+        _ => Ended::failed(ErrorClass::Runtime, None),
+    }
 }
 
 fn applied_before(error: PlatformError, report: Option<&MigrationsReport>) -> PlatformError {
@@ -602,6 +621,40 @@ fn on_migrate_body(diff: &SchemaDiff) -> PlatformResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_on_migrate_hook_that_failed_names_what_stopped_it_and_never_the_guests_words() {
+        let failed = |class, message: &str| Ended::failed(class, Some(message.into()));
+        for (error, ended) in [
+            (
+                PlatformError::Execution {
+                    class: ErrorClass::Trap,
+                    message: "Hook execution error: WASM trap: unreachable".into(),
+                },
+                failed(
+                    ErrorClass::Trap,
+                    "Hook execution error: WASM trap: unreachable",
+                ),
+            ),
+            (
+                crate::router::retry_later(std::time::Duration::from_secs(1), false),
+                failed(
+                    ErrorClass::Status(503),
+                    "guest capacity exhausted; the request was not run",
+                ),
+            ),
+            (
+                PlatformError::Internal("no WASM module is loaded".into()),
+                failed(ErrorClass::Internal, "no WASM module is loaded"),
+            ),
+            (
+                PlatformError::Validation("Hook error: loan 42 is still out".into()),
+                Ended::failed(ErrorClass::Runtime, None),
+            ),
+        ] {
+            assert_eq!(unmigrated(&error), ended, "{error}");
+        }
+    }
 
     fn request_text(diff: &SchemaDiff) -> String {
         let service = RegisteredService {

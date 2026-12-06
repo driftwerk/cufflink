@@ -80,6 +80,16 @@ pub enum EgressError {
     Http(#[from] reqwest::Error),
 }
 
+impl EgressError {
+    /// The error without the URL it names, which can carry a credential.
+    pub fn without_url(self) -> Self {
+        match self {
+            Self::Http(error) => Self::Http(error.without_url()),
+            error => error,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EgressTarget {
     pub url: Url,

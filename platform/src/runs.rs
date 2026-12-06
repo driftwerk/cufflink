@@ -1,8 +1,26 @@
-use crate::router::guest_response;
+use crate::router::{execution_message, guest_response};
 use crate::wasm_runtime::{Answer, ExecutionError, GuestOutput};
-use cufflink_telemetry::run::{ErrorClass, RunEnd, RunEvent, Settled};
+use cufflink_telemetry::run::{ErrorClass, Failure, RunEnd, RunEvent, Settled};
 use cufflink_types::delivery::DeliveryControl;
+use cufflink_types::event::attribute;
 use uuid::Uuid;
+
+/// Records the commit a run's deployment named, when it named one.
+pub fn record_commit(event: &RunEvent, commit: Option<&str>) {
+    if let Some(commit) = commit {
+        event.set(attribute::COMMIT, commit.to_owned());
+    }
+}
+
+/// How the delivery of a run's message or job was settled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settlement {
+    /// Put off for capacity without spending an attempt: the delivery that
+    /// follows is the run.
+    Deferred,
+    Settled,
+    DeadLettered,
+}
 
 /// How a run of a handler ended, read from what the handler did and never
 /// from how its delivery is acknowledged.
@@ -11,6 +29,12 @@ pub enum Ended {
     Ran {
         settled: Settled,
         answered: Option<u16>,
+    },
+    /// Refused or stopped for want of capacity: no run when its delivery is
+    /// deferred, and a failed one when it is given up or spends an attempt.
+    Overloaded {
+        class: ErrorClass,
+        message: String,
     },
     Cancelled,
     NotStarted,
@@ -68,18 +92,23 @@ impl Ended {
         )
     }
 
+    /// The one reading of an execution error as the end of a run, whatever
+    /// kind of run it ended, in the words a request's client receives.
     pub fn unanswered(error: &ExecutionError, at_hard_deadline: bool) -> Self {
+        let message = || execution_message("WASM", error);
         match error {
-            ExecutionError::NotStarted | ExecutionError::Overloaded { ran: false, .. } => {
-                Self::NotStarted
-            }
+            ExecutionError::NotStarted => Self::NotStarted,
             ExecutionError::Cancelled => Self::Cancelled,
             ExecutionError::Undelivered {
                 answer: Some(answer),
                 ..
             } => Self::answered(answer),
+            ExecutionError::Overloaded { .. } => Self::Overloaded {
+                class: error.class(),
+                message: message(),
+            },
             error if error.interrupted_by_shutdown(at_hard_deadline) => Self::interrupted(),
-            error => Self::failed(error.class(), Some(error.to_string())),
+            error => Self::failed(error.class(), Some(message())),
         }
     }
 
@@ -90,11 +119,21 @@ impl Ended {
         }
     }
 
-    pub fn end(self, dead_lettered: bool) -> RunEnd {
+    pub fn end(self, settlement: Settlement) -> RunEnd {
+        let dead_lettered = settlement == Settlement::DeadLettered;
         match self {
             Self::Ran { settled, answered } => RunEnd::Delivery {
                 settled,
                 answered,
+                dead_lettered,
+            },
+            Self::Overloaded { .. } if settlement == Settlement::Deferred => RunEnd::NotStarted,
+            Self::Overloaded { class, message } => RunEnd::Delivery {
+                settled: Settled::Failed {
+                    class,
+                    message: Some(message),
+                },
+                answered: None,
                 dead_lettered,
             },
             Self::Cancelled => RunEnd::Cancelled,
@@ -104,9 +143,16 @@ impl Ended {
     }
 }
 
+fn panicked() -> RunEnd {
+    RunEnd::Failed(Failure {
+        class: ErrorClass::Internal,
+        message: "the platform panicked during the run".to_owned(),
+    })
+}
+
 /// A run under way. A run whose future is dropped before it ends, by a
 /// client that went away or a binary that stopped, ends as it was told to
-/// when it began.
+/// when it began; one a Rust panic drops is a failure of the platform's.
 #[derive(Debug)]
 pub struct Running {
     event: RunEvent,
@@ -131,6 +177,7 @@ impl Running {
 
     pub fn ended(mut self, ended: Ended) -> Ending {
         self.abandoned = None;
+        self.event.ended();
         Ending {
             event: self.event.clone(),
             ended: Some(ended),
@@ -141,19 +188,31 @@ impl Running {
         self.abandoned = None;
         self.event.clone().finish(end);
     }
+
+    /// Finishes a run a Rust panic stopped, where the panic is caught before
+    /// the run is dropped.
+    pub fn panicked(self) {
+        self.finish(panicked());
+    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(end) = self.abandoned.take() {
+            let end = if std::thread::panicking() {
+                panicked()
+            } else {
+                end
+            };
             self.event.clone().finish(end);
         }
     }
 }
 
 /// A run that has ended and waits for its delivery to be settled, which
-/// alone knows whether the message was dead-lettered. One dropped before
-/// that is finished as not dead-lettered.
+/// alone knows whether it was deferred or dead-lettered. One dropped before
+/// that, a panic's drop included, is finished as settled: its handler had
+/// already ended.
 #[derive(Debug)]
 pub struct Ending {
     event: RunEvent,
@@ -161,20 +220,20 @@ pub struct Ending {
 }
 
 impl Ending {
-    pub fn finish(mut self, dead_lettered: bool) {
-        self.end(dead_lettered);
+    pub fn finish(mut self, settlement: Settlement) {
+        self.end(settlement);
     }
 
-    fn end(&mut self, dead_lettered: bool) {
+    fn end(&mut self, settlement: Settlement) {
         if let Some(ended) = self.ended.take() {
-            self.event.clone().finish(ended.end(dead_lettered));
+            self.event.clone().finish(ended.end(settlement));
         }
     }
 }
 
 impl Drop for Ending {
     fn drop(&mut self) {
-        self.end(false);
+        self.end(Settlement::Settled);
     }
 }
 
@@ -242,14 +301,19 @@ mod tests {
     fn an_execution_error_ends_its_run_by_what_stopped_it() {
         let unanswered = |error: ExecutionError| Ended::unanswered(&error, false);
         assert_eq!(unanswered(ExecutionError::NotStarted), Ended::NotStarted);
-        assert_eq!(
-            unanswered(ExecutionError::Overloaded {
-                reason: crate::wasm_runtime::budget::Reason::Memory,
-                retry_after: Duration::from_secs(1),
-                ran: false,
-            }),
-            Ended::NotStarted
-        );
+        for ran in [false, true] {
+            assert_eq!(
+                unanswered(ExecutionError::Overloaded {
+                    reason: crate::wasm_runtime::budget::Reason::Memory,
+                    retry_after: Duration::from_secs(1),
+                    ran,
+                }),
+                Ended::Overloaded {
+                    class: ErrorClass::Status(503),
+                    message: "WASM execution error: WASM guest capacity exhausted (memory)".into(),
+                }
+            );
+        }
         assert_eq!(unanswered(ExecutionError::Cancelled), Ended::Cancelled);
         assert_eq!(
             unanswered(ExecutionError::ShuttingDown),
@@ -263,8 +327,21 @@ mod tests {
             ran(Settled::Handled, Some(422))
         );
         assert_eq!(
+            unanswered(ExecutionError::Undelivered {
+                reason: "the answer is over its cap".into(),
+                answer: None,
+            }),
+            Ended::failed(
+                ErrorClass::Runtime,
+                Some("WASM execution error: the answer is over its cap".into())
+            )
+        );
+        assert_eq!(
             unanswered(ExecutionError::Trap("unreachable".into())),
-            Ended::failed(ErrorClass::Trap, Some("WASM trap: unreachable".into()))
+            Ended::failed(
+                ErrorClass::Trap,
+                Some("WASM execution error: WASM trap: unreachable".into())
+            )
         );
         let deadline = ExecutionError::DeadlineExceeded {
             budget: Duration::from_secs(30),
@@ -277,6 +354,60 @@ mod tests {
             )
         );
         assert_eq!(Ended::unanswered(&deadline, true), Ended::interrupted());
+    }
+
+    #[test]
+    fn a_run_refused_for_capacity_is_a_run_only_once_its_delivery_is_not_deferred() {
+        let overloaded = || Ended::Overloaded {
+            class: ErrorClass::Status(503),
+            message: "WASM guest capacity exhausted (memory)".into(),
+        };
+        let failed = |dead_lettered| RunEnd::Delivery {
+            settled: Settled::Failed {
+                class: ErrorClass::Status(503),
+                message: Some("WASM guest capacity exhausted (memory)".into()),
+            },
+            answered: None,
+            dead_lettered,
+        };
+        assert_eq!(overloaded().end(Settlement::Deferred), RunEnd::NotStarted);
+        assert_eq!(overloaded().end(Settlement::Settled), failed(false));
+        assert_eq!(overloaded().end(Settlement::DeadLettered), failed(true));
+    }
+
+    #[test]
+    fn a_run_a_panic_drops_is_a_failure_of_the_platforms() {
+        use crate::telemetry::support::{exported_by, log_attribute};
+        let exported = exported_by(|| {
+            let unwound = std::panic::catch_unwind(|| {
+                let _running = Running::abandoned_as(
+                    RunEvent::new(tracing::info_span!("reduced")),
+                    RunEnd::Reduced,
+                );
+                panic!("the platform panics");
+            });
+            assert!(unwound.is_err());
+            Running::new(RunEvent::new(tracing::info_span!("caught"))).panicked();
+        });
+        let records = exported.runs();
+        assert_eq!(records.len(), 2);
+        for record in records {
+            assert_eq!(record.severity_text(), Some("ERROR"));
+            for (name, value) in [
+                ("cufflink.outcome", "failed"),
+                ("error.type", "internal"),
+                (
+                    "cufflink.error.message",
+                    "the platform panicked during the run",
+                ),
+            ] {
+                assert_eq!(
+                    log_attribute(record, name).as_deref(),
+                    Some(value),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -303,20 +434,23 @@ mod tests {
     #[test]
     fn only_a_run_that_ran_carries_whether_its_message_was_dead_lettered() {
         assert_eq!(
-            Ended::refused().end(true),
+            Ended::refused().end(Settlement::DeadLettered),
             RunEnd::Delivery {
                 settled: Settled::Refused,
                 answered: None,
                 dead_lettered: true,
             }
         );
-        assert_eq!(Ended::NotStarted.end(true), RunEnd::NotStarted);
-        assert_eq!(Ended::Cancelled.end(false), RunEnd::Cancelled);
+        assert_eq!(
+            Ended::NotStarted.end(Settlement::DeadLettered),
+            RunEnd::NotStarted
+        );
+        assert_eq!(Ended::Cancelled.end(Settlement::Settled), RunEnd::Cancelled);
         assert_eq!(
             Ended::Enqueued {
                 job_id: Uuid::nil()
             }
-            .end(false),
+            .end(Settlement::Settled),
             RunEnd::Enqueued {
                 job_id: Uuid::nil()
             }

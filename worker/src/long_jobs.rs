@@ -14,7 +14,7 @@ use cufflink_platform::router::jobs::state::{
     classify, decide_job, inspect, Attempt, Inspection, JobDecision, JobErrorClass,
 };
 use cufflink_platform::router::jobs::{count_transition, dead_letter, fail_lost, JOB_RETENTION};
-use cufflink_platform::runs::{Ended, Ending, Running};
+use cufflink_platform::runs::{Ended, Ending, Running, Settlement};
 use cufflink_platform::wasm_runtime::budget::Hold;
 use cufflink_platform::wasm_runtime::{Class, Invocation, InvocationKind, WasmEngine};
 use cufflink_platform::AppState;
@@ -338,12 +338,12 @@ impl LongJobs {
                 async {
                     let Attempted {
                         attempt,
-                        hold: _response,
+                        hold: _hold,
                         run,
                     } = self.execute(&claim, claimed_at).await;
-                    let (outcome, dead_lettered) = self.conclude(&claim, attempt).await;
+                    let (outcome, settlement) = self.conclude(&claim, attempt).await;
                     if let Some(run) = run {
-                        run.finish(dead_lettered);
+                        run.finish(settlement);
                     }
                     outcome
                 }
@@ -485,7 +485,7 @@ impl LongJobs {
         }
     }
 
-    async fn conclude(&self, claim: &Claim, attempt: Attempt) -> (Outcome, bool) {
+    async fn conclude(&self, claim: &Claim, attempt: Attempt) -> (Outcome, Settlement) {
         let Claim { job, fence } = claim;
         let written = match &attempt {
             Attempt::Completed(result) => {
@@ -516,19 +516,20 @@ impl LongJobs {
             }
             Attempt::LeaseLost => Ok((Transition::Executed, Fenced::Lost, Outcome::Ok)),
         };
+        let settled = |transition| settlement(&attempt, transition);
         match written {
             Ok((transition, Fenced::Held, outcome)) => {
                 transition.count();
-                (outcome, transition == Transition::Failed)
+                (outcome, settled(Some(transition)))
             }
             Ok((transition, Fenced::Lost, _)) => {
                 fence_lost(transition.op(), fence);
                 jobs::record("long", "lease_lost");
-                (Outcome::Ok, false)
+                (Outcome::Ok, settled(None))
             }
             Err(e) => {
                 error!("Failed to record how job {} ended: {}", job.id, e);
-                (retry_in(STORE_RETRY, e.to_string()), false)
+                (retry_in(STORE_RETRY, e.to_string()), settled(None))
             }
         }
     }
@@ -581,13 +582,22 @@ impl LongJobs {
             }
             JobDecision::Fail => {
                 let failed = wasm_jobs::fail(self.pool(), fence, failure, JOB_RETENTION).await?;
-                if let Some(failed) = &failed {
-                    dead_letter::file(&self.app_state, failed).await;
-                }
+                let filed = match &failed {
+                    Some(failed) => dead_letter::file(&self.app_state, failed).await,
+                    None => false,
+                };
                 let fenced = failed.map_or(Fenced::Lost, |_| Fenced::Held);
-                Ok((Transition::Failed, fenced, Outcome::Ok))
+                Ok((Transition::Failed { filed }, fenced, Outcome::Ok))
             }
         }
+    }
+}
+
+fn settlement(attempt: &Attempt, transition: Option<Transition>) -> Settlement {
+    match (attempt, transition) {
+        (Attempt::Deferred(_), _) => Settlement::Deferred,
+        (_, Some(Transition::Failed { filed: true })) => Settlement::DeadLettered,
+        _ => Settlement::Settled,
     }
 }
 
@@ -610,7 +620,7 @@ fn job_run(root: tracing::Span, job: &WasmJob, context: &ExecutionContext) -> Ru
 enum Transition {
     Completed,
     Retried { crashed: bool },
-    Failed,
+    Failed { filed: bool },
     Released,
     Deferred,
     Executed,
@@ -621,7 +631,7 @@ impl Transition {
         match self {
             Transition::Completed => "complete",
             Transition::Retried { .. } => "retry",
-            Transition::Failed => "fail",
+            Transition::Failed { .. } => "fail",
             Transition::Released => "release",
             Transition::Deferred => "defer",
             Transition::Executed => "execute",
@@ -633,7 +643,7 @@ impl Transition {
             Transition::Completed => Some(("completed", "ok")),
             Transition::Retried { crashed: true } => Some(("retry", "crashed")),
             Transition::Retried { crashed: false } => Some(("retry", "retry")),
-            Transition::Failed => Some(("failed", "failed")),
+            Transition::Failed { .. } => Some(("failed", "failed")),
             Transition::Released => Some(("released", "interrupted")),
             Transition::Deferred => Some(("deferred", "deferred")),
             Transition::Executed => None,
@@ -1038,12 +1048,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_settled_as_its_attempt_was() {
+        let failed = || Attempt::failed(JobErrorClass::Capacity, "capacity");
+        for (attempt, transition, settled) in [
+            (
+                Attempt::Deferred(Duration::from_secs(1)),
+                Some(Transition::Deferred),
+                Settlement::Deferred,
+            ),
+            (
+                Attempt::Deferred(Duration::from_secs(1)),
+                None,
+                Settlement::Deferred,
+            ),
+            (
+                failed(),
+                Some(Transition::Retried { crashed: false }),
+                Settlement::Settled,
+            ),
+            (
+                failed(),
+                Some(Transition::Failed { filed: true }),
+                Settlement::DeadLettered,
+            ),
+            (
+                failed(),
+                Some(Transition::Failed { filed: false }),
+                Settlement::Settled,
+            ),
+            (failed(), None, Settlement::Settled),
+        ] {
+            assert_eq!(settlement(&attempt, transition), settled, "{transition:?}");
+        }
+    }
+
+    #[test]
     fn every_transition_is_counted_under_its_own_labels() {
         let transitions = [
             Transition::Completed,
             Transition::Retried { crashed: true },
             Transition::Retried { crashed: false },
-            Transition::Failed,
+            Transition::Failed { filed: true },
             Transition::Released,
         ];
         assert_eq!(
