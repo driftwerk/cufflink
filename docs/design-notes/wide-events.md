@@ -319,9 +319,11 @@ A refused job identity is not a run of the guest: it stays the existing
 that execution stops (#149): `failed` with the execution's class (`trap`,
 `deadline_exceeded`, `internal` for a worker's failure, `503` for want of
 capacity), `cancelled` for a shutdown or a cancellation, and no record when
-it never started. One whose answer is not a reduction is `failed` with
-`reducer_failed`, and one that answered a state over its limit with
-`state_over_limit`.
+it never started. One whose request the memory budget has no room for is
+refused before the reducer runs, as a request is: `503` while the budget is
+spent, `out_of_memory` when the request alone passes its service's share.
+One whose answer is not a reduction is `failed` with `reducer_failed`, and
+one that answered a state over its limit with `state_over_limit`.
 
 ### 2.4 How it is emitted
 

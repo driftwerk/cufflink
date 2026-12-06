@@ -1,9 +1,9 @@
 use crate::errors::{PlatformError, PlatformResult};
 use crate::nats_manager::subjects::{resolve_subject, subject_covers};
 use crate::registry::{RegisteredService, ServiceIdentity};
-use crate::router::charged_guest_text;
 use crate::router::custom::{execute, Execution};
 use crate::router::sse::SseSlot;
+use crate::router::{charged_guest_text, request_refused};
 use crate::runs::{Ended, Running, Settlement};
 use crate::wasm_runtime::budget::{ChargedJson, Hold, STEP};
 use crate::wasm_runtime::{Class, CompiledModule, GuestOutput, InvocationKind};
@@ -323,13 +323,13 @@ impl Reducer {
                     InvocationKind::SseReducer,
                 )
             });
-        let request = charged_guest_text(
+        let request = request_text(
+            &self.state,
             &self
                 .context
                 .request(identity, &self.handler, state, message_json(message)),
             &mut held,
-        )
-        .map_err(|e| Unreduced::Failed(e.to_string()))?;
+        )?;
         let output = execute(
             &self.state,
             Execution {
@@ -364,6 +364,21 @@ impl Unreduced {
             reason: error.to_string(),
         }
     }
+}
+
+/// A reducer's request, charged to its hold: one the budget has no room for
+/// is refused as a guest's request is, before the reducer runs.
+fn request_text(
+    state: &AppState,
+    request: &GuestRequest,
+    held: &mut Hold,
+) -> Result<String, Unreduced> {
+    charged_guest_text(request, held).map_err(|error| {
+        Unreduced::stopped(
+            &request_refused(state, "WASM", error),
+            state.shutdown.hard_deadline_reached(),
+        )
+    })
 }
 
 impl std::fmt::Display for Unreduced {
@@ -1074,6 +1089,43 @@ mod tests {
                 Some(error_type)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_budget_has_no_room_for_is_refused_for_capacity() {
+        use crate::telemetry::support::log_attribute;
+        let state = AppState::minimal(crate::wasm_runtime::tests::budgeted("enforce", "64")).await;
+        let engine = state.wasm_engine.as_ref().expect("an engine");
+        let identity = crate::schedules::tests::identity("acme", "receipts");
+        let hold = || {
+            engine.hold(
+                &identity,
+                Class::Interactive,
+                "on_progress",
+                InvocationKind::SseReducer,
+            )
+        };
+        let mut filled = hold();
+        filled.grow(60 * MIB).expect("the budget");
+        let request = GuestRequest {
+            body: json!("x".repeat(8 * MIB)),
+            ..GuestRequest::default()
+        };
+        let refused = request_text(&state, &request, &mut hold());
+        assert!(matches!(refused, Err(Unreduced::Stopped { .. })));
+        let mut seen = json!({"seen": 0});
+        let exported = reduced_under_a_request(
+            &message("{}"),
+            &mut seen,
+            refused.map(|_| reduction(json!({}))),
+        );
+        let run = exported.run();
+        assert_eq!(
+            log_attribute(run, "cufflink.outcome").as_deref(),
+            Some("failed")
+        );
+        assert_eq!(log_attribute(run, "error.type").as_deref(), Some("503"));
+        drop(filled);
     }
 
     #[test]

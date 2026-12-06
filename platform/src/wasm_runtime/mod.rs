@@ -2104,7 +2104,7 @@ pub(crate) mod tests {
             .expect("a waiter takes the slot freed within the wait");
     }
 
-    fn budgeted(mode: &str, mib: &str) -> WasmEngine {
+    pub(crate) fn budgeted(mode: &str, mib: &str) -> WasmEngine {
         engine_with(budgeted_limits(mode, mib))
     }
 
