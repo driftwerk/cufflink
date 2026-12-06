@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn an_answer_the_platform_cannot_read_failed_its_run() {
         let output = GuestOutput {
-            text: "not json".into(),
+            text: r#"{"__v":2,"__status":99}"#.into(),
             hold: Hold::none(),
         };
         assert_eq!(
