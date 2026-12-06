@@ -1,6 +1,7 @@
 use super::CompiledModule;
 use crate::registry::ServiceIdentity;
 use axum::http::StatusCode;
+use cufflink_telemetry::run::ErrorClass;
 use cufflink_telemetry::{Kind, Scope};
 use cufflink_types::delivery::DeliveryControl;
 use std::sync::{Arc, OnceLock};
@@ -155,6 +156,25 @@ impl ExecutionError {
             | ExecutionError::Runtime(_) => "error",
         }
     }
+
+    pub fn class(&self) -> ErrorClass {
+        match self {
+            ExecutionError::DeadlineExceeded { .. } => ErrorClass::DeadlineExceeded,
+            ExecutionError::ShuttingDown | ExecutionError::NotStarted => ErrorClass::Interrupted,
+            ExecutionError::Cancelled => ErrorClass::Cancelled,
+            ExecutionError::MemoryLimit { .. } | ExecutionError::TooLarge { .. } => {
+                ErrorClass::OutOfMemory
+            }
+            ExecutionError::Response(_) => ErrorClass::InvalidAnswer,
+            ExecutionError::Trap(_) => ErrorClass::Trap,
+            ExecutionError::Overloaded { .. } => {
+                ErrorClass::Status(StatusCode::SERVICE_UNAVAILABLE.as_u16())
+            }
+            ExecutionError::Undelivered { .. }
+            | ExecutionError::HandlerNotFound(_)
+            | ExecutionError::Runtime(_) => ErrorClass::Runtime,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +207,56 @@ mod tests {
         assert!(!deadline.interrupted_by_shutdown(false));
         assert!(!ExecutionError::Runtime("join".into()).interrupted_by_shutdown(true));
         assert!(!ExecutionError::Cancelled.interrupted_by_shutdown(true));
+    }
+
+    #[test]
+    fn an_execution_error_names_its_class() {
+        for (error, class) in [
+            (
+                ExecutionError::DeadlineExceeded {
+                    budget: Duration::from_secs(30),
+                },
+                "deadline_exceeded",
+            ),
+            (ExecutionError::ShuttingDown, "interrupted"),
+            (ExecutionError::NotStarted, "interrupted"),
+            (ExecutionError::Cancelled, "cancelled"),
+            (
+                ExecutionError::MemoryLimit {
+                    requested: 2,
+                    limit: 1,
+                },
+                "out_of_memory",
+            ),
+            (
+                ExecutionError::TooLarge {
+                    requested: 2,
+                    share: 1,
+                },
+                "out_of_memory",
+            ),
+            (ExecutionError::Response("{".into()), "invalid_answer"),
+            (ExecutionError::Trap("unreachable".into()), "trap"),
+            (
+                ExecutionError::Overloaded {
+                    reason: crate::wasm_runtime::budget::Reason::Memory,
+                    retry_after: Duration::from_secs(1),
+                    ran: false,
+                },
+                "503",
+            ),
+            (
+                ExecutionError::Undelivered {
+                    reason: "gone".into(),
+                    answer: None,
+                },
+                "runtime",
+            ),
+            (ExecutionError::HandlerNotFound("h".into()), "runtime"),
+            (ExecutionError::Runtime("join".into()), "runtime"),
+        ] {
+            assert_eq!(error.class().to_string(), class, "{error:?}");
+        }
     }
 
     #[test]
