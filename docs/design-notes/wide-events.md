@@ -50,10 +50,12 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
   `log::info_with("…", &[("order.id", id.into())])`. Both need the platform
   feature `wide_events`. The string-only `log::*` keeps working, byte for
   byte.
-- **Less noise.** The `Executing WASM … handler` and `… completed: <response
-  preview>` lines are removed. A schedule run that did nothing says so with
-  `event::idle()` and emits no record. tower-http's `response failed` line
-  for a 5xx is kept (section 3).
+- **Less noise.** Five lines are removed: `Executing WASM … handler`,
+  `… completed: <response preview>`, `Schedule … failed`, `Subscription
+  handler error for …` and `A fire's job is enqueued` (6.2). A schedule run
+  that did nothing says so with `event::idle()` and emits no record.
+  tower-http's `response failed` line for a 5xx is kept outside `/svc/`
+  (section 3).
 - **One request id end to end.** An incoming `X-Request-Id` is kept only when
   it is well formed; otherwise the platform mints one. Every log record
   carries the id. It travels:
@@ -533,11 +535,16 @@ A record is about 1.2 KiB in OTLP with no guest fields, and up to about
   answer, so it could hold up to 200 characters of guest data too;
 - **removed**: one `Executing WASM handler` record per custom-route request;
 - **removed**: every record of an idle schedule run;
-- **unchanged**: tower-http's `response failed` line at error for every 5xx
-  answer (section 1). Under `/svc/` it now sits beside the run's `failed`
-  record, which carries the same status and duration. It stays, because for
-  a request that leaves no record (the management and runner APIs, the
-  probes) it is the only log line of a 5xx.
+- **unchanged until PR 6**: tower-http's `response failed` line at error for
+  every 5xx answer (section 1). Under `/svc/` it sits beside the run's
+  `failed` record, which carries the same status and duration. For a
+  request that leaves no record (the management and runner APIs, the
+  probes) it is the one line every 5xx gets: `PlatformError::Database`,
+  `DatabaseOp` at 5xx, `Pool` and `Eyre` log a line of their own, but other
+  5xx answers log nothing else. PR 6 therefore suppresses it only where a
+  run record captures the failure, under `/svc/`, keeps it for a 5xx outside
+  `/svc/` (the management and runner APIs, `/health`, `/ready`,
+  `/metrics`), and tests both.
 
 A service whose traffic is mostly idle schedules writes far fewer records.
 A service with many CRUD requests, which logged nothing before, writes one
@@ -842,10 +849,11 @@ shows up here without reading a single record.
   completed: <preview>` (`subscriptions.rs:806-810`, `873-880`), and
   `response_preview` with them;
 - `Schedule '<name>' failed: <reason>` (`work.rs:369-372`). The run's
-  `failed` event, at error, says the same thing with its fields.
-
-The `A fire's job is enqueued` line (`work.rs:302`) also goes: the job's
-event carries `cufflink.schedule.name` and `cufflink.job.id`.
+  `failed` event, at error, says the same thing with its fields;
+- `Subscription handler error for <subject>: <reason>`
+  (`subscriptions.rs:641-645`), for the same reason (2.3);
+- `A fire's job is enqueued` (`work.rs:302`): the job's event carries
+  `cufflink.schedule.name` and `cufflink.job.id`.
 
 **Idle.** A schedule run, inline or the job a fire enqueued, is idle when its handler found nothing to do: no
 candidate rows, the feature switched off, nothing due. It is not idle when
@@ -1050,7 +1058,7 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
 | Outbox rows written before the upgrade | They carry no stored id and are relayed as before. Their consumers mint an id. |
 | The tenant database | Unchanged: no tenant migration is added (7.3), so a rollback to an older release, or an older task beside a newer one during a roll, reads the same `_cufflink` schema history. |
 | A manifest without `observability` | Byte-identical: the field is skipped when empty, and the manifest's hash is unchanged. |
-| Queries or alerts on the removed `Executing…`, `completed:` or `Schedule … failed` lines | They stop matching. The release notes name each line and its replacement query (`cufflink_event="run"` and `cufflink_outcome="failed"`). |
+| Queries or alerts on the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` or `A fire's job is enqueued` lines | They stop matching. The release notes name each line and its replacement query (`cufflink_event="run"` and `cufflink_outcome="failed"`). |
 | `RUST_LOG` directives naming `cufflink_platform::wasm_runtime::host::log` | They no longer match guest lines. Name `cufflink::guest`. |
 | An incoming `X-Request-Id` longer than 64 bytes or outside the charset | Replaced, where it was kept before. The response echoes the new id. |
 
@@ -1086,6 +1094,9 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
 - **The platform's delivery mapping** (PR 5): every variant of `Outcome`
   and `HandlerFailure` maps to its `Settled`, under both ack modes.
 - **The HTTP guard** (PR 4): a dropped request future finishes `cancelled`.
+- **A panic** (PR 5): a Rust panic in a run, the HTTP guard's and a
+  message's, schedule's and job's alike, finishes it `failed` with
+  `error.type=internal`, never `cancelled`.
 - **`request_id::accept`**:
   - It keeps a well-formed id, and of several the first well-formed one.
   - It mints for each malformed shape: empty, 65 bytes, a space, a
@@ -1273,8 +1284,8 @@ its own tests and docs.
 | 2. `types: event rules` | `cufflink-types::event`: key syntax, reserved names, Loki-name collision, limits, value parsing, `Fields`, and `event::attribute` (`RUN`, `RESOURCE`, `LOKI_OWN`), the names every attribute is written under. Unit tests | — | merged, #142 |
 | 3. `platform: request id end to end` | `request_id::accept` and its service-call rule under `mint`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context` with `Carrier` and `GuestId`, the fetch exception, `PROPAGATED_HEADERS` and `x-request-id` in `RESERVED_HEADERS`, extraction in consumers, jobs and the worker. Integration tests 8 (without the guest-enqueued row, the worker and event parts) and 9 | 1 | merged, #147 |
 | 4. `platform: HTTP run events` | `middleware::run` (`http`, `serve`, `emits`, `Caller`) replacing `http_metrics`, `RUN` and `telemetry::running` replacing `RESOLVED`, `resolve(Resolved { scope, leaf, route, commit })` at every resolve site, the in-process path folded in, the caller and `observability.claims` with the `service!` macro's and the deploy validator's checks, `ExecutionError::class`, `PlatformError::Execution` and the `Failure` extension, the tenant session's statement tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span, and `http.response.status_code` left to `finish` or `record_response` (8). Integration tests 1–3 (without the guest fields), 10 and 11, in `platform/tests/run_events_http.rs` | 1, 3 | merged, #148 |
-| 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed reductions and `on_migrate`; the exhaustive mapping of `Outcome` and `HandlerFailure` to `Settled`, tested under both ack modes; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `job is enqueued` lines. Integration tests 4 and 12 (without the guest fields) | 1, 3 | |
-| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`. Integration tests 1–8 completed, and 13 | 2, 4, 5 | |
+| 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed reductions and `on_migrate`; the exhaustive mapping of `Outcome` and `HandlerFailure` to `Settled`, tested under both ack modes; the one classification of an execution error for every kind of run; a Rust panic finishing every run `failed` with `error.type=internal`, the HTTP guard's (`Finishing::drop`, which finishes `cancelled` today) included; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines. Integration tests 4 and 12 (without the guest fields) | 1, 3 | |
+| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | |
 | 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 | |
 
 Each of PRs 1–6 updates the pages of section 12 for what it ships, as the
