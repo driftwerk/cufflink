@@ -189,6 +189,18 @@ impl Structured {
             )),
         }
     }
+
+    fn add(&mut self, field: &Field, value: impl Into<AnyValue>) {
+        self.attributes
+            .push((Key::from_static_str(field.name()), value.into()));
+    }
+
+    fn add_integer<T: TryInto<i64> + std::fmt::Debug + Copy>(&mut self, field: &Field, value: T) {
+        match value.try_into() {
+            Ok(integer) => self.add(field, integer),
+            Err(_) => self.add(field, format!("{value:?}")),
+        }
+    }
 }
 
 fn any_value(value: serde_json::Value) -> Option<AnyValue> {
@@ -210,14 +222,43 @@ impl Visit for Structured {
         match field.name() {
             "message" => self.message = Some(value.to_owned()),
             run::ATTRIBUTES => self.typed(value),
-            name => self
-                .attributes
-                .push((Key::from_static_str(name), AnyValue::from(value.to_owned()))),
+            _ => self.add(field, value.to_owned()),
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         self.record_str(field, &format!("{value:?}"));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.add(field, value);
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.add(field, value);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.add(field, value);
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.add_integer(field, value);
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.add_integer(field, value);
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.add_integer(field, value);
+    }
+
+    fn record_error(&mut self, _: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.attributes.push((
+            Key::from_static_str("exception.message"),
+            AnyValue::from(value.to_string()),
+        ));
     }
 }
 

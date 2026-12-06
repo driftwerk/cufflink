@@ -1,6 +1,7 @@
 pub mod run;
 pub mod scope;
 
+pub use cufflink_types::event::attribute::COMPONENT;
 pub use scope::{Kind, Scope};
 #[doc(hidden)]
 pub use tracing as __tracing;
@@ -44,8 +45,6 @@ pub const BYTE_BUCKETS: &[f64] = &[
     256.0 * 1024.0 * 1024.0,
     1024.0 * 1024.0 * 1024.0,
 ];
-
-pub const COMPONENT: &str = "cufflink.component";
 
 pub const UNTRACED: &str = "cufflink::untraced";
 

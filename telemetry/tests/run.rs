@@ -5,15 +5,16 @@ use cufflink_telemetry::run::{
 };
 use cufflink_telemetry::scope::REQUEST_ID;
 use cufflink_telemetry::{scopable_span, scoped_span, Kind, Scope};
-use cufflink_types::event::{attribute, Allowance, Value as GuestValue};
+use cufflink_types::event::{attribute, Allowance, Value as GuestValue, MAX_VALUE_BYTES};
 use opentelemetry::logs::{AnyValue, Severity};
 use opentelemetry::trace::Status;
 use opentelemetry::Value;
 use opentelemetry_sdk::logs::SdkLogRecord;
 use opentelemetry_sdk::trace::SpanData;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use support::{exported_by, log_trace, span_trace, Exported};
-use tracing::{warn, Level};
+use tracing::{info, warn, Level};
 use uuid::Uuid;
 
 fn orders() -> Scope {
@@ -270,6 +271,55 @@ fn a_delivery_names_its_answer_and_a_guest_error_code_any_outcome() {
     });
 }
 
+#[test]
+fn what_finish_works_out_replaces_what_was_set_and_each_attribute_is_written_once() {
+    let exported = exported_by(|| {
+        let root = request();
+        let event = RunEvent::new(root.clone());
+        event.set(attribute::OUTCOME, "failed");
+        event.set(attribute::HTTP_RESPONSE_STATUS_CODE, 503_i64);
+        event.set(attribute::HTTP_ROUTE, "/orders/:id");
+        root.in_scope(|| {
+            event.finish(RunEnd::Http {
+                status: 200,
+                failure: None,
+            })
+        });
+    });
+
+    let record = the_run(&exported);
+    let span = exported.span("request");
+    [
+        (attribute::OUTCOME, Value::from("ok")),
+        (attribute::HTTP_RESPONSE_STATUS_CODE, Value::I64(200)),
+        (attribute::HTTP_ROUTE, Value::from("/orders/:id")),
+    ]
+    .into_iter()
+    .for_each(|(name, expected)| {
+        let written = |keys: Vec<&str>| keys.into_iter().filter(|key| *key == name).count();
+        assert_eq!(
+            written(
+                record
+                    .attributes_iter()
+                    .map(|(key, _)| key.as_str())
+                    .collect()
+            ),
+            1,
+            "{name}"
+        );
+        assert_eq!(
+            written(span.attributes.iter().map(|kv| kv.key.as_str()).collect()),
+            1,
+            "{name}"
+        );
+        assert_eq!(span_value(span, name), Some(&expected), "{name}");
+    });
+    assert_eq!(
+        attribute_of(record, attribute::OUTCOME),
+        text("ok").as_ref()
+    );
+}
+
 fn idle_schedule(end: RunEnd, mark: impl FnOnce(&RunEvent)) -> Exported {
     exported_by(|| {
         let root = schedule();
@@ -385,6 +435,14 @@ fn a_structured_guest_line_is_exported_with_typed_attributes() {
             "order rejected"
         );
         warn!(target: GUEST_TARGET, { cufflink.attributes = "not json" }, "kept as text");
+        info!(
+            target: GUEST_TARGET,
+            lines = 3_u64,
+            ratio = 0.5,
+            rush = true,
+            huge = u128::MAX,
+            "typed fields"
+        );
     });
 
     let line = exported.log("order rejected");
@@ -408,13 +466,28 @@ fn a_structured_guest_line_is_exported_with_typed_attributes() {
         attribute_of(exported.log("kept as text"), ATTRIBUTES),
         text("not json").as_ref()
     );
+    let typed = exported.log("typed fields");
+    [
+        ("lines", Some(AnyValue::Int(3))),
+        ("ratio", Some(AnyValue::Double(0.5))),
+        ("rush", Some(AnyValue::Boolean(true))),
+        ("huge", text(&u128::MAX.to_string())),
+    ]
+    .into_iter()
+    .for_each(|(name, expected)| {
+        assert_eq!(attribute_of(typed, name), expected.as_ref(), "{name}")
+    });
 }
 
 const LOKI_LIMIT: usize = 128;
 
-fn widest(kind: &str, root: tracing::Span, set: &[(String, Value)], end: RunEnd) -> usize {
+/// The platform's attributes on the widest record a root's run can leave,
+/// with every guest key used and one guest value cut. Its root span holds
+/// them too, each once, and drops none.
+fn widest(root: fn() -> tracing::Span, set: &[(String, Value)], end: RunEnd) -> usize {
     let exported = exported_by(|| {
-        let event = RunEvent::new(root);
+        let root = root();
+        let event = RunEvent::new(root.clone());
         set.iter()
             .for_each(|(name, value)| event.set(name.clone(), value.clone()));
         Call::ALL
@@ -425,8 +498,9 @@ fn widest(kind: &str, root: tracing::Span, set: &[(String, Value)], end: RunEnd)
         event.idle();
         event.guest(|fields| {
             (0..Allowance::Run.keys()).for_each(|at| {
+                let length = if at == 0 { 2 * MAX_VALUE_BYTES } else { 80 };
                 fields
-                    .set(&format!("guest.k{at}"), GuestValue::Str("x".repeat(80)))
+                    .set(&format!("guest.k{at}"), GuestValue::Str("x".repeat(length)))
                     .expect("within the allowance");
             });
             fields
@@ -439,16 +513,25 @@ fn widest(kind: &str, root: tracing::Span, set: &[(String, Value)], end: RunEnd)
                 )
                 .expect("an error code");
         });
-        event.finish(end);
+        root.in_scope(|| event.finish(end));
     });
     let record = the_run(&exported);
-    let entries =
-        record.attributes_iter().count() + attribute::RESOURCE.len() + attribute::LOKI_OWN.len();
-    assert!(
-        entries <= LOKI_LIMIT,
-        "the widest {kind} record holds {entries} entries"
+    let [span] = &exported.spans[..] else {
+        panic!("{} spans", exported.spans.len())
+    };
+    let keys = span
+        .attributes
+        .iter()
+        .map(|kv| kv.key.as_str())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(keys.len(), span.attributes.len(), "{}", span.name);
+    assert_eq!(span.dropped_attributes_count, 0, "{}", span.name);
+    assert_eq!(
+        attribute_of(record, attribute::EVENT_TRUNCATED),
+        Some(&AnyValue::Int(1))
     );
-    entries
+    assert_eq!(log_trace(record), Some(span_trace(span)));
+    record.attributes_iter().count() - Allowance::Run.keys()
 }
 
 #[test]
@@ -524,8 +607,7 @@ fn the_widest_record_of_each_kind_stays_within_lokis_entries() {
     .concat();
 
     let http = widest(
-        "HTTP",
-        request(),
+        request,
         &http,
         RunEnd::Http {
             status: 500,
@@ -533,8 +615,7 @@ fn the_widest_record_of_each_kind_stays_within_lokis_entries() {
         },
     );
     let message = widest(
-        "message",
-        subscription(),
+        subscription,
         &message,
         RunEnd::Delivery {
             settled: Settled::Failed(ErrorClass::InvalidAnswer),
@@ -542,6 +623,13 @@ fn the_widest_record_of_each_kind_stays_within_lokis_entries() {
             dead_lettered: true,
         },
     );
-    let job = widest("job", schedule(), &job, RunEnd::Failed(failure()));
-    assert!(http >= message && http >= job, "{http} {message} {job}");
+    let job = widest(schedule, &job, RunEnd::Failed(failure()));
+    assert_eq!(http, 43, "section 3's widest run");
+    assert!(message <= 32 && job <= 39, "{message} {job}");
+    let entries =
+        http + Allowance::Run.keys() + attribute::RESOURCE.len() + attribute::LOKI_OWN.len();
+    assert!(
+        entries <= LOKI_LIMIT,
+        "the widest record holds {entries} entries"
+    );
 }

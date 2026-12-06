@@ -36,6 +36,8 @@ Every span and log record a binary exports carries its process's resource:
 
 `OTEL_RESOURCE_ATTRIBUTES` adds to these (`deployment.environment.name=prod`, for one). It cannot replace the first three. A `service.instance.id` it names replaces the host's name.
 
+Loki's own defaults make `service.instance.id` a stream label. The canonical [`loki-config.yaml`](#the-canonical-monitoring-assets) keeps it structured metadata (`ignore_defaults: true`), and a Loki of your own should do the same: a container's host name is new with every container, so as a label it would open a new stream with each one.
+
 ### The scope
 
 A span can declare a **scope**: the tenant it works for and, within the tenant, the service, the deployed version, the handler and the kind of execution, and the request it serves. The scope is six span attributes:
@@ -243,7 +245,7 @@ With that in place, and the collector and the stores on internal addresses only,
 |------|--------------|
 | `otel-collector-config.yaml` | A span or log record that carries a service's [scope](#the-scope) leaves the binary's resource for one named as the tenant's service: `service.namespace` is the tenant, `service.name` the service, `service.version` the version ([above](#what-the-collector-makes-of-it)). A record scoped to a tenant alone stays the binary's, with `cufflink.tenant` beside it. Traces go to Tempo and logs to Loki, both over OTLP. There is no metrics pipeline |
 | `otel-collector-tenant.yaml` | [A runner's collector](deployment.md#a-runners-collector), for where more than one tenant's code runs: everything it receives is forwarded to the collector above as the telemetry of the one tenant its `CUFFLINK_TENANT` names. The compose stack declares it under the profile `tenant-collector` and does not start it |
-| `loki-config.yaml` | OTLP ingestion with the stream labels `service_name`, `service_namespace`, `cufflink_component` and `deployment_environment_name`; everything else a line carries (`detected_level`, `service_version`, `cufflink_handler`, `cufflink_kind`, `trace_id`, `span_id`) is structured metadata. Volume, level detection and patterns are on, which Logs Drilldown needs; lines are kept 30 days |
+| `loki-config.yaml` | OTLP ingestion with the stream labels `service_name`, `service_namespace`, `cufflink_component` and `deployment_environment_name`; everything else a line carries (`detected_level`, `service_version`, `service_instance_id`, `cufflink_handler`, `cufflink_kind`, `request_id`, `trace_id`, `span_id`) is structured metadata. Volume, level detection and patterns are on, which Logs Drilldown needs; lines are kept 30 days |
 | `tempo.yaml` | Span metrics and service graphs written to Prometheus with exemplars, and local blocks for TraceQL metrics, which Traces Drilldown needs; traces are kept 7 days |
 | `prometheus.yml` | Scrapes of the platform (`platform:8080`) and the worker (`wasm-worker:8081`), under the external label `cluster: cufflink`: set the labels that name your own environment. Prometheus is started with `--web.enable-remote-write-receiver` and `--enable-feature=exemplar-storage`, for what Tempo writes. It loads `alerts.yml` |
 | `alerts.yml` | The [alerts](#alerts) on guest memory, checked with `promtool check rules` in CI |

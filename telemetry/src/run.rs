@@ -347,7 +347,8 @@ impl RunEvent {
     }
 
     /// Sets one of the platform's attributes (`event::attribute::RUN`, or a
-    /// claim).
+    /// claim). [`RunEvent::finish`]'s own value of an attribute it works out
+    /// replaces one set here.
     pub fn set(&self, key: impl Into<Key>, value: impl Into<Value>) {
         let key = key.into();
         debug_assert!(is_platforms(&key), "{key} is not a run attribute");
@@ -478,18 +479,13 @@ impl RunFacts {
                     Some(KeyValue::new(elapsed, millis(tally.elapsed))),
                 ]
             });
-        [
+        let finished = [
             Some(KeyValue::new(attribute::EVENT, "run")),
             Some(KeyValue::new(attribute::OUTCOME, verdict.outcome.as_str())),
             Some(KeyValue::new(attribute::DURATION_MS, millis(elapsed))),
             Some(KeyValue::new(attribute::PLATFORM_VERSION, crate::release())),
         ]
         .into_iter()
-        .chain(
-            self.attributes
-                .iter()
-                .map(|(key, value)| Some(KeyValue::new(key.clone(), value.clone()))),
-        )
         .chain(end.attributes().into_iter().map(Some))
         .chain(tallies)
         .chain([
@@ -511,12 +507,20 @@ impl RunFacts {
                 .map(|code| KeyValue::new(attribute::ERROR_CODE, code.to_owned())),
         ])
         .flatten()
-        .chain(
-            self.guest
-                .iter()
-                .map(|(key, value)| KeyValue::new(key.to_owned(), guest_value(value))),
-        )
-        .collect()
+        .map(|kv| (kv.key, kv.value));
+        self.attributes
+            .clone()
+            .into_iter()
+            .chain(finished)
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .map(|(key, value)| KeyValue::new(key, value))
+            .chain(
+                self.guest
+                    .iter()
+                    .map(|(key, value)| KeyValue::new(key.to_owned(), guest_value(value))),
+            )
+            .collect()
     }
 }
 

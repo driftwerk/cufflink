@@ -108,7 +108,7 @@ pub fn request_span(
         url.path = %path,
     );
     if let Some(id) = crate::middleware::request_id::request_id(headers) {
-        span.record("request.id", id);
+        span.record(cufflink_telemetry::scope::REQUEST_ID, id);
     }
     let parent =
         opentelemetry::global::get_text_map_propagator(|p| p.extract(&HeaderExtractor(headers)));
