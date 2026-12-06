@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use cufflink_telemetry::run::TARGET;
 use cufflink_telemetry::{layers, Component, Exporters, Providers};
 use opentelemetry::logs::AnyValue;
 use opentelemetry::trace::{SpanId, TraceId};
@@ -192,6 +193,20 @@ impl Exported {
         match self.logs(message)[..] {
             [record] => record,
             ref found => panic!("{} log records saying {message}", found.len()),
+        }
+    }
+
+    pub fn runs(&self) -> Vec<&SdkLogRecord> {
+        self.logs
+            .iter()
+            .filter(|record| record.target().is_some_and(|target| target == TARGET))
+            .collect()
+    }
+
+    pub fn run(&self) -> &SdkLogRecord {
+        match self.runs()[..] {
+            [record] => record,
+            ref found => panic!("{} run records", found.len()),
         }
     }
 

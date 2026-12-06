@@ -43,21 +43,6 @@ fn schedule() -> tracing::Span {
     scoped_span!("schedule", orders().running(Kind::Schedule, "sweep"))
 }
 
-fn runs(exported: &Exported) -> Vec<&SdkLogRecord> {
-    exported
-        .logs
-        .iter()
-        .filter(|record| record.target().is_some_and(|target| target == TARGET))
-        .collect()
-}
-
-fn the_run(exported: &Exported) -> &SdkLogRecord {
-    match runs(exported)[..] {
-        [record] => record,
-        ref found => panic!("{} run records", found.len()),
-    }
-}
-
 fn attribute_of<'a>(record: &'a SdkLogRecord, name: &str) -> Option<&'a AnyValue> {
     record
         .attributes_iter()
@@ -108,7 +93,7 @@ fn a_run_leaves_one_typed_record_in_its_root_span_and_the_same_attributes_on_it(
         });
     });
 
-    let record = the_run(&exported);
+    let record = exported.run();
     let root = exported.span("request");
     assert_eq!(record.severity_number(), Some(Severity::Info));
     assert_eq!(log_trace(record), Some(span_trace(root)));
@@ -206,7 +191,7 @@ fn a_failed_run_is_an_error_naming_its_class_and_the_platforms_message() {
         }));
     });
 
-    let record = the_run(&exported);
+    let record = exported.run();
     assert_eq!(record.severity_number(), Some(Severity::Error));
     let said = body(record);
     assert!(
@@ -253,7 +238,7 @@ fn a_delivery_names_its_answer_and_a_guest_error_code_any_outcome() {
         });
     });
 
-    let record = the_run(&exported);
+    let record = exported.run();
     assert_eq!(record.severity_number(), Some(Severity::Info));
     [
         (attribute::OUTCOME, text("refused")),
@@ -287,7 +272,7 @@ fn what_finish_works_out_replaces_what_was_set_and_each_attribute_is_written_onc
         });
     });
 
-    let record = the_run(&exported);
+    let record = exported.run();
     let span = exported.span("request");
     [
         (attribute::OUTCOME, Value::from("ok")),
@@ -341,7 +326,7 @@ fn handled() -> RunEnd {
 #[test]
 fn an_idle_scheduled_run_that_ends_ok_leaves_no_record_but_its_span() {
     let exported = idle_schedule(handled(), |_| {});
-    assert!(runs(&exported).is_empty());
+    assert!(exported.runs().is_empty());
     assert_eq!(
         span_value(exported.span("schedule"), attribute::IDLE),
         Some(&Value::Bool(true))
@@ -365,11 +350,13 @@ fn idle_never_hides_a_fault() {
     ];
     recorded.iter().for_each(|exported| {
         assert_eq!(
-            attribute_of(the_run(exported), attribute::IDLE),
+            attribute_of(exported.run(), attribute::IDLE),
             Some(&AnyValue::Boolean(true))
         )
     });
-    assert!(runs(&idle_schedule(handled(), |event| event.logged(Level::INFO))).is_empty());
+    assert!(idle_schedule(handled(), |event| event.logged(Level::INFO))
+        .runs()
+        .is_empty());
 }
 
 #[test]
@@ -380,7 +367,7 @@ fn idle_only_marks_a_run_that_is_not_scheduled() {
         event.finish(handled());
     });
     assert_eq!(
-        attribute_of(the_run(&exported), attribute::IDLE),
+        attribute_of(exported.run(), attribute::IDLE),
         Some(&AnyValue::Boolean(true))
     );
 }
@@ -393,7 +380,7 @@ fn an_enqueued_fire_and_a_run_never_started_leave_no_record() {
         RunEvent::scheduled(enqueued.clone()).finish(RunEnd::Enqueued { job_id });
         RunEvent::new(subscription()).finish(RunEnd::NotStarted);
     });
-    assert!(runs(&exported).is_empty());
+    assert!(exported.runs().is_empty());
     assert_eq!(
         span_value(exported.span("schedule"), attribute::JOB_ID),
         Some(&Value::from(job_id.to_string()))
@@ -413,7 +400,7 @@ fn a_run_is_finished_once_whichever_clone_finishes_it() {
         held.finish(RunEnd::Cancelled);
     });
     assert_eq!(
-        attribute_of(the_run(&exported), attribute::OUTCOME),
+        attribute_of(exported.run(), attribute::OUTCOME),
         text("ok").as_ref()
     );
 }
@@ -515,7 +502,7 @@ fn widest(root: fn() -> tracing::Span, set: &[(String, Value)], end: RunEnd) -> 
         });
         root.in_scope(|| event.finish(end));
     });
-    let record = the_run(&exported);
+    let record = exported.run();
     let [span] = &exported.spans[..] else {
         panic!("{} spans", exported.spans.len())
     };
@@ -618,7 +605,10 @@ fn the_widest_record_of_each_kind_stays_within_lokis_entries() {
         subscription,
         &message,
         RunEnd::Delivery {
-            settled: Settled::Failed(ErrorClass::InvalidAnswer),
+            settled: Settled::Failed {
+                class: ErrorClass::DeadlineExceeded,
+                message: Some("WASM execution timed out after 30s".into()),
+            },
             answered: Some(500),
             dead_lettered: true,
         },

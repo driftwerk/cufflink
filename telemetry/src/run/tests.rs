@@ -100,14 +100,36 @@ fn a_delivery_is_judged_by_what_the_handler_did_and_answered() {
         });
     assert_eq!(
         verdict(delivery(
-            Settled::Failed(ErrorClass::Status(503)),
+            Settled::Failed {
+                class: ErrorClass::Status(503),
+                message: None,
+            },
             Some(503)
         )),
         failed("503", None)
     );
     assert_eq!(
-        verdict(delivery(Settled::Failed(ErrorClass::InvalidAnswer), None)),
+        verdict(delivery(
+            Settled::Failed {
+                class: ErrorClass::InvalidAnswer,
+                message: None,
+            },
+            None
+        )),
         failed("invalid_answer", None)
+    );
+    assert_eq!(
+        verdict(delivery(
+            Settled::Failed {
+                class: ErrorClass::DeadlineExceeded,
+                message: Some("WASM execution timed out after 30s".into()),
+            },
+            None
+        )),
+        failed(
+            "deadline_exceeded",
+            Some("WASM execution timed out after 30s")
+        )
     );
     assert_eq!(
         verdict(delivery(Settled::Interrupted, None)),
@@ -130,7 +152,8 @@ fn a_failure_carries_its_class_and_the_platforms_message() {
 }
 
 #[test]
-fn an_enqueued_fire_is_ok_and_leaves_no_record_and_a_run_never_started_leaves_nothing() {
+fn an_enqueued_fire_and_a_reduction_that_succeeded_leave_no_record_and_a_run_never_started_leaves_nothing(
+) {
     let enqueued = RunEnd::Enqueued {
         job_id: Uuid::nil(),
     };
@@ -138,6 +161,9 @@ fn an_enqueued_fire_is_ok_and_leaves_no_record_and_a_run_never_started_leaves_no
     assert!(!enqueued.records());
     assert_eq!(RunEnd::NotStarted.verdict(), None);
     assert!(!RunEnd::NotStarted.records());
+    assert_eq!(verdict(RunEnd::Reduced), ok());
+    assert!(!RunEnd::Reduced.records());
+    assert_eq!(pairs(RunEnd::Reduced.attributes()), []);
     assert!(http(200, None).records());
     assert!(RunEnd::Cancelled.records());
 }
