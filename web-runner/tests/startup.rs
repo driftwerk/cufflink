@@ -61,3 +61,62 @@ fn a_key_ring_that_does_not_parse_stops_the_runner_before_it_connects() {
         "it stops before it connects: {said}"
     );
 }
+
+#[test]
+fn a_runner_with_deploy_events_off_never_starts_without_a_reconcile_period() {
+    let runner = |scope: &[(&str, &str)]| {
+        Command::new(env!("CARGO_BIN_EXE_cufflink-web-runner"))
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("CUFFLINK_BASE_DOMAIN", "example.com")
+            .env("WEB_EVENTS", "off")
+            .envs(scope.iter().copied())
+            .output()
+            .expect("the runner runs")
+    };
+    for (scope, refusal) in [
+        (
+            &[
+                ("DATABASE_URL", "postgres://nobody@127.0.0.1:1/nowhere"),
+                ("WEB_RECONCILE_SECS", "0"),
+            ][..],
+            "WEB_RECONCILE_SECS must be greater than 0",
+        ),
+        (
+            &[
+                ("WEB_TENANT", "acme"),
+                ("PLATFORM_URL", "http://127.0.0.1:1"),
+                ("CUFFLINK_RUNNER_KEY", "cfr_AAAAAAAAAAAA_s3cret"),
+                ("WEB_POLL_SECS", "0"),
+            ][..],
+            "WEB_POLL_SECS must be greater than 0",
+        ),
+    ] {
+        let output = runner(scope);
+        assert!(!output.status.success());
+        let said = said(&output);
+        assert!(said.contains(refusal), "{said}");
+        assert!(
+            !said.contains("Starting Cufflink Web Runner"),
+            "it stops before it starts: {said}"
+        );
+    }
+}
+
+#[test]
+fn a_deploy_events_switch_that_is_neither_on_nor_off_stops_the_runner() {
+    let output = Command::new(env!("CARGO_BIN_EXE_cufflink-web-runner"))
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/nowhere")
+        .env("CUFFLINK_BASE_DOMAIN", "example.com")
+        .env("WEB_EVENTS", "disabled")
+        .output()
+        .expect("the runner runs");
+    assert!(!output.status.success());
+    let said = said(&output);
+    assert!(
+        said.contains("WEB_EVENTS has an invalid value \"disabled\": expected on or off"),
+        "{said}"
+    );
+}

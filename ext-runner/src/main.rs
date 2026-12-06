@@ -156,7 +156,7 @@ async fn main() -> eyre::Result<()> {
             ("children", children.is_some()),
             ("tasks", shutdown::drained(tasks)),
         ],
-        nats.drain(),
+        Some(nats.drain()),
     )
     .await
 }
