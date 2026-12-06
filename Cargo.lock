@@ -1563,6 +1563,7 @@ dependencies = [
 name = "cufflink-telemetry"
 version = "0.1.0"
 dependencies = [
+ "cufflink-types",
  "eyre",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1576,6 +1577,7 @@ dependencies = [
  "tracing-log",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

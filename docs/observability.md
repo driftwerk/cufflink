@@ -12,8 +12,10 @@ Every binary logs JSON on stdout and serves Prometheus metrics; with `OTEL_EXPOR
 | Handler | `cufflink.handler`, and the [span name](#span-and-route-names) | unchanged | metadata `cufflink_handler` | `span.cufflink.handler`, `name` | `span_name` | `handler`, `route` |
 | Kind of execution | `cufflink.kind` | unchanged | metadata `cufflink_kind` | `span.cufflink.kind` | `cufflink_kind` | `kind` |
 | Binary | resource `cufflink.component` | unchanged | label `cufflink_component` | `resource.cufflink.component` | — | the scrape's `job` |
+| Instance | resource `service.instance.id` | unchanged | metadata `service_instance_id` | `resource.service.instance.id` | — | the scrape's `instance` |
 | Environment | resource `deployment.environment.name`, from `OTEL_RESOURCE_ATTRIBUTES` | unchanged | label `deployment_environment_name` | resource | — | what the scrape configuration adds |
 | Trace | trace id and span id on spans and on log records | unchanged | metadata `trace_id`, `span_id` | the trace | exemplar `traceID` | — |
+| Request | `request.id` | unchanged | metadata `request_id` | `span.request.id` | — | — |
 
 "After the collector", Loki, Tempo and the span metrics are what the [canonical monitoring assets](#the-canonical-monitoring-assets) make of the export. The first two columns and the last hold for any install.
 
@@ -30,12 +32,13 @@ Every span and log record a binary exports carries its process's resource:
 | `service.name` | `cufflink-platform`, `cufflink-worker`, `cufflink-web-runner` or `cufflink-ext-runner` |
 | `cufflink.component` | `platform`, `worker`, `web-runner` or `ext-runner` |
 | `cufflink.tenant` | the tenant of a runner that serves one (`WEB_TENANT`, `EXT_TENANT`); absent otherwise |
+| `service.instance.id` | the host's name (`HOSTNAME`), so that a fault confined to one replica can be found; absent when `HOSTNAME` is unset or empty |
 
-`OTEL_RESOURCE_ATTRIBUTES` adds to these (`deployment.environment.name=prod`, for one). It cannot replace the three above.
+`OTEL_RESOURCE_ATTRIBUTES` adds to these (`deployment.environment.name=prod`, for one). It cannot replace the first three. A `service.instance.id` it names replaces the host's name.
 
 ### The scope
 
-A span can declare a **scope**: the tenant it works for and, within the tenant, the service, the deployed version, the handler and the kind of execution. The scope is five span attributes:
+A span can declare a **scope**: the tenant it works for and, within the tenant, the service, the deployed version, the handler and the kind of execution, and the request it serves. The scope is six span attributes:
 
 | Attribute | Value |
 |-----------|-------|
@@ -44,11 +47,12 @@ A span can declare a **scope**: the tenant it works for and, within the tenant, 
 | `cufflink.version` | the deployment's version, as `v<n>` |
 | `cufflink.handler` | the handler's name |
 | `cufflink.kind` | `route`, `crud`, `hook`, `subscription`, `schedule`, `job`, `worker_route`, `sse_reducer`, `on_migrate` or `child` |
+| `request.id` | the id of the request the work serves: a request's `X-Request-Id`, recorded on its `request` span |
 
-A scope may name less than all five: one that names a tenant alone carries `cufflink.tenant` only.
+A scope may name less than all six: one that names a tenant alone carries `cufflink.tenant` only. `request.id` is inherited and stamped like the other five, but it is not a scope of its own: a span or record that carries it and no tenant is still the binary's own, so a request that resolves no service still carries its id.
 
 - **Spans inherit.** Every span opened under a span with a scope is exported with that scope, field by field: a field the span declares itself wins, the rest come from its parent. A span reads its parent's scope once, when it is opened, so a scope recorded on a span later reaches only the spans opened after that.
-- **Log records carry it.** A log record emitted under any of those spans is exported with the same five attributes. An attribute of that name the event sets itself is kept.
+- **Log records carry it.** A log record emitted under any of those spans is exported with the same attributes. An attribute of that name the event sets itself is kept. A query for one request's lines and spans is therefore `request_id="…"` in Loki and `span.request.id = "…"` in TraceQL.
 - **Outside a scope nothing is added.** Startup, deploys and the management API export as before, under the binary's `service.name`.
 
 ### Where a scope opens

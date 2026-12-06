@@ -106,7 +106,6 @@ pub fn request_span(
         http.method = %method,
         http.response.status_code = tracing::field::Empty,
         url.path = %path,
-        request.id = tracing::field::Empty,
     );
     if let Some(id) = crate::middleware::request_id::request_id(headers) {
         span.record("request.id", id);

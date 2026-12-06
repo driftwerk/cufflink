@@ -251,6 +251,13 @@ pub fn span_scope(span: &SpanData) -> Vec<(String, String)> {
     )
 }
 
+pub fn span_attribute(span: &SpanData, name: &str) -> Option<String> {
+    span.attributes
+        .iter()
+        .find(|attribute| attribute.key.as_str() == name)
+        .map(|attribute| attribute.value.as_str().into_owned())
+}
+
 pub fn log_trace(record: &SdkLogRecord) -> Option<(TraceId, SpanId)> {
     record
         .trace_context()
