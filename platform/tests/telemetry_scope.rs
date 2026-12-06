@@ -145,6 +145,12 @@ async fn cf3_each_execution_exports_its_scope() {
     assert_eq!(log.scope(), w.scope(notes, "say", "on_migrate"));
     assert_eq!(handler.scope(), log.scope());
     assert_eq!(handler.text, "wasm_handler");
+    assert!(
+        log.attribute("request.id")
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_some(),
+        "on_migrate runs under the id the deploy request was given: {log:?}"
+    );
 
     assert_eq!(
         w.send(Method::POST, "/notes/_fn/say", Some(json!({})))
