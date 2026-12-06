@@ -52,7 +52,8 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
   it is well formed; otherwise the platform mints one. Every log record
   carries the id. It travels:
   - on NATS publishes, as an `X-Request-Id` header;
-  - with outbox events, stored with the row;
+  - with the outbox rows the platform writes, stored with the row, and with
+    a guest's own rows when it passes `event::run_headers()`;
   - on worker jobs, service calls and extension calls;
   - on outbound fetches, unless the guest set its own.
 
@@ -868,7 +869,10 @@ sees those rows. Today they carry whatever `headers` the guest passed,
 usually none, so their consumers start traces of their own and mint ids.
 The function already takes each row's headers, so the fix is the guest's
 own: it passes `event::run_headers()` (5.2), the headers the platform would
-have written, as those rows' `headers`. A guest keeps its enqueue in one
+have written, as those rows' `headers`. The relay publishes a row's stored
+headers as they are, holding back only `Nats-*` and `Cufflink-*` names
+(`outbox/publish.rs:62-80`, `cufflink_types::host::nats::is_reserved_header`),
+so the consumer reads exactly what the run stored. A guest keeps its enqueue in one
 helper of its own, so that is one call site.
 
 No tenant migration is needed, and none is made. Two alternatives were
@@ -1043,7 +1047,9 @@ root span's attributes. The first five tests are #140's acceptance list:
 5. **Scheduled no-op.** `sweep` fires twice and leaves no `cufflink::run`
    record. The schedule's span is exported, and
    `cufflink_schedule_runs_total{result="ok"}` counts 2. `sweep_job` fires
-   twice and leaves no record either, on the platform or on the worker.
+   twice and leaves no record either, on the platform or on the worker; its
+   worker half runs in `worker/tests/worker.rs`, which already drives a
+   worker under `cufflink_testkit::otlp::Capture`.
 6. **Idle never hides a fault.** `sweep_failing` leaves a `failed` record at
    error despite `idle()`.
 7. **Limits.** `flood`'s record holds:
@@ -1061,7 +1067,7 @@ root span's attributes. The first five tests are #140's acceptance list:
    - It reaches the callee of an in-process service call, whose own record
      carries it. The guest-set `X-Request-Id` on that call is replaced.
    - It reaches a fetch target as a header. A guest-set one is kept.
-   - It reaches a worker job's record.
+   - It reaches a worker job's record (`worker/tests/worker.rs`).
 9. **Inbound trust.**
    - A 65-byte id is replaced, and the response echoes the replacement.
    - Under `CUFFLINK_REQUEST_ID_INBOUND=mint`, a well-formed id is replaced
