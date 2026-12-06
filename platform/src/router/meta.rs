@@ -1,5 +1,6 @@
 use crate::auth::AuthUser;
 use crate::errors::{PlatformError, PlatformResult};
+use crate::middleware::run::Caller;
 use crate::registry::RegisteredService;
 use crate::AppState;
 use axum::{
@@ -12,8 +13,18 @@ use cufflink_types::openapi::service_spec;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn resolve(service: &RegisteredService, leaf: &str) {
-    crate::telemetry::resolve(&service.scope(), &format!("_meta/{leaf}"));
+fn resolve(service: &RegisteredService, leaf: &str, user: Option<&AuthUser>) {
+    service.resolve(
+        &service.scope(),
+        &format!("_meta/{leaf}"),
+        &format!("/_meta/{leaf}"),
+    );
+    Caller {
+        user,
+        partner: None,
+        call: None,
+    }
+    .record(&service.manifest.observability.claims);
 }
 
 pub async fn health_handler(
@@ -25,7 +36,7 @@ pub async fn health_handler(
         .get_by_slug(&tenant_slug, &service_name)
         .await
         .ok_or_else(|| PlatformError::NotFound("Service not found".into()))?;
-    resolve(&service, "health");
+    resolve(&service, "health", None);
 
     let current = crate::repo::deployments::current(&state.platform_db, service.service_id).await?;
 
@@ -60,7 +71,7 @@ pub async fn openapi_handler(
         .get_by_slug(&tenant_slug, &service_name)
         .await
         .ok_or_else(|| PlatformError::NotFound("Service not found".into()))?;
-    resolve(&service, "openapi.json");
+    resolve(&service, "openapi.json", Some(&user));
 
     service_spec(&service.manifest, &service.tenant_slug)
         .map(Json)
@@ -78,7 +89,7 @@ pub async fn docs_handler(
         .get_by_slug(&tenant_slug, &service_name)
         .await
         .ok_or_else(|| PlatformError::NotFound("Service not found".into()))?;
-    resolve(&service, "docs");
+    resolve(&service, "docs", Some(&user));
 
     let spec_url = format!("/svc/{}/{}/_meta/openapi.json", tenant_slug, service_name);
     let title = format!("{} — API docs", service_name);

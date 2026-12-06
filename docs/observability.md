@@ -90,6 +90,8 @@ A resolved request is named `{tenant}/{service}/{leaf}`: the handler under `_fn`
 
 A request for a table the service does not serve is `{tenant}/{service}/:id`. So neither span names nor the `route` label grow with what a scanner sends: their values are bounded by the services deployed and what those declare.
 
+A request span carries `http.request.method`, `http.response.status_code` and, once a handler resolves it, `http.route` (see [HTTP requests](#http-requests)). Its `http.method`, the method as sent, is kept for the queries that name it, and is deprecated.
+
 ### Traces on log records
 
 A log record exported over OTLP carries the trace id and the span id of the span it was emitted in, so a log line links to its trace. Under a parent propagated from another process (a `traceparent` header, a NATS message's headers) that is the caller's trace id. A record emitted outside any span carries neither.
@@ -154,6 +156,8 @@ The JSON lines keep their shape: `timestamp`, `level`, `fields`, `target`, `span
 - the `span` and `spans` entries of a span that declares a scope include its `cufflink.*` fields;
 - the lines of a subscription message, a schedule fire or a worker job no longer list the pump's `{"name":"task",…}` entry first in `spans`: the message's span is the first entry.
 
+A [run event](#run-events) is one line of target `cufflink::run` whose fields hold `cufflink.attributes`, the record's attributes as one JSON object.
+
 stdout carries everything, whatever is exported. The OTLP log export leaves out the diagnostics of the export path itself (events of `opentelemetry*`, `h2`, `hyper`, `hyper_util`, `reqwest`, `rustls` and `tonic`), which would otherwise be exported by the code they describe.
 
 ### What the collector makes of it
@@ -180,6 +184,85 @@ What each store keeps of a record that went through the canonical collector:
 | Prometheus, [Cufflink's metrics](#metrics) | each metric's own labels (`tenant`, `service`, `handler`, `kind`, …), the scrape's `job` (`cufflink-platform`, `cufflink-worker`) and `instance`. The external label `cluster` is added only to what this Prometheus sends on (remote write, federation, alerts), not to what is queried in it | — |
 
 A Loki stream is therefore one service of one tenant as one kind of binary ran it in one environment, not each process that ran it: the pod and the instance are not labels.
+
+## Run events
+
+A **run** is one unit of work a binary does for a service: a request, a message, a schedule fire, a job. A run that leaves a record ends in exactly one, emitted by the binary that did the work when the work ends, and the run's root span gets the same attributes. The record is the place to read what a run did: its scope, its outcome, its duration, its request id and trace, and what it was asked. Which runs leave one is set out by kind below.
+
+The record is a log record of target `cufflink::run`, `cufflink_event="run"` in Loki. Its body is a short sentence for people (`POST /orders/:id 422 refused 12.4ms`); every fact in it is also a field, and nothing parses it. On stdout its fields are one JSON object, the event field `cufflink.attributes`; over OTLP they are typed attributes of the record and the string is not sent. `RUST_LOG` filters `cufflink::run` like any target: `cufflink::run=off` turns the records off and keeps the span attributes.
+
+### What every record carries
+
+| Attribute | Loki | Value |
+|-----------|------|-------|
+| `cufflink.event` | `cufflink_event` | `run` |
+| the [scope](#the-scope) | `service_namespace`, `service_name`, `service_version`, `cufflink_handler`, `cufflink_kind` | as every scoped record carries it. A run that resolved no service carries none |
+| `cufflink.outcome` | `cufflink_outcome` | `ok`, `refused`, `failed` or `cancelled` |
+| `cufflink.duration_ms` | `cufflink_duration_ms` | from the run's start to its end, to the microsecond |
+| `request.id` | `request_id` | [the request id](#the-request-id) |
+| trace id, span id | `trace_id`, `span_id` | the root span's, so the record opens its trace |
+| `cufflink.commit` | `cufflink_commit` | the commit the deployment named; absent when it named none |
+| `cufflink.platform.version` | `cufflink_platform_version` | the binary's release |
+
+A count or a time a run tallies is present only when it is not zero. Loki turns every `.` of an attribute's name into `_`, so a query names `cufflink.outcome` as `cufflink_outcome`.
+
+### HTTP requests
+
+Every request under `/svc` leaves a record, `_meta/health` excepted. The platform's own API, `/health`, `/ready` and `/metrics` leave none. A request no handler resolves (an unknown tenant, service or route, or one answered before its handler runs, such as a 429 or a 413) leaves a record with no scope and no `http.route`, so what a scanner sends is counted without naming anything. A service called in process leaves a record of its own, under its caller's request id.
+
+| Attribute | Value |
+|-----------|-------|
+| `http.request.method` | the method; one outside the known methods is `_OTHER` |
+| `http.route` | the declared route, its parameters as `:name` (`/orders/:id/confirm`); `/_fn/{handler}` under `_fn`; `/{table}`, `/{table}/:id`, `/{table}/batch`, `/{table}/stream`, `/graphql/schema` for CRUD; `/_meta/{leaf}`; `/_jobs/:id` |
+| `http.response.status_code` | the status answered; absent when the client went away first |
+| `user_agent.original` | the client's `User-Agent`, cut to 256 bytes |
+| `cufflink.auth.method` | `jwt`, `api_key` or `service` |
+| `cufflink.auth.api_key_id` | the key's id, never the key |
+| `user.id` | the subject the request was authenticated as |
+| `cufflink.auth.service_account` | `true` for a service account |
+| `cufflink.caller.service`, `cufflink.caller.delegated` | the calling service of a service call, and `true` when it carries a user's identity |
+| `cufflink.claim.<name>` | each claim the manifest names in `observability.claims`, when the token holds it as a string, a number or a boolean |
+| `cufflink.db.calls`, `cufflink.db.duration_ms` | the statements the platform ran for the request, and their time |
+
+The request span carries the same attributes. A 4xx is `refused` and a 5xx `failed`. A 5xx the platform answered for a fault of its own names that fault's class in `error.type` (`trap`, `deadline_exceeded`, `database`, …), and any other names its status. A client that goes away before the answer leaves a `cancelled` record without a status.
+
+A token's email, name and other identifying claims are never recorded: a manifest that names one in `observability.claims` is refused at deploy ([Building on Cufflink](building-on-cufflink.md#what-a-run-records-of-its-caller)).
+
+### Outcome and level
+
+| Outcome | Level | Means |
+|---------|-------|-------|
+| `ok` | info | the work was done |
+| `refused` | info | the run declined the work: a 4xx, a message given up or put off by its handler, a payload the handler does not take |
+| `failed` | error | the run could not do the work: a 5xx, a trap, a timeout, a database fault |
+| `cancelled` | info | the run was stopped before it ended: its client went away, or the binary shut down |
+
+The level is the record's severity, so Loki's `detected_level` and `cufflink logs --level` follow it. A `failed` run's root span has the status `ERROR`.
+
+### Errors
+
+A `failed` or `cancelled` record names its class in `error.type`, one of a closed set, so it can be grouped:
+
+| `error.type` | From |
+|--------------|------|
+| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
+| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | the guest's execution |
+| `invalid_answer` | a guest answer the platform cannot read |
+| `database`, `pool` | the database, or its connection pool |
+| `internal` | any other fault of the platform's |
+| `interrupted`, `cancelled` | a shutdown, a client that went away |
+
+`cufflink.error.message` is the platform's own text for the failure, cut to 512 bytes: the message the client received (`Internal database error`) or the execution's (`WASM execution timed out after 30s`). It is never a driver's error and never a guest's body. The detailed `Database error: …` lines stay error-level lines of their own, in the run's span and under its request id, because their text can hold row values.
+
+### Querying
+
+```logql
+{service_namespace="acme"} | cufflink_event="run" | cufflink_outcome="failed"
+{service_name="orders"} | cufflink_event="run" | cufflink_duration_ms > 500
+{service_namespace="acme"} | request_id="4bf92f35-77b3-4da6-a3ce-929d0e0e4736"
+```
+
+The first finds a tenant's failed runs, the second a service's slow ones, the third every record of one request, its run events and its lines alike.
 
 ## Settings
 

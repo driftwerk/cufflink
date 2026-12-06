@@ -15,6 +15,7 @@ use crate::tenant_db::{DropOutcome, TenantDbProvision, TenantPoolManager};
 use async_trait::async_trait;
 use cufflink_db::TlsMode;
 use cufflink_pgcodec::session;
+use cufflink_telemetry::run::Call;
 use cufflink_types::manifest::validate::folded_ident;
 use deadpool_postgres::{GenericClient, Object, Pool, PoolError, Timeouts};
 use std::convert::Infallible;
@@ -747,8 +748,11 @@ macro_rules! statements_through {
             where
                 T: ?Sized + ToStatement + Sync + Send,
             {
-                self.as_role(|| GenericClient::execute(&self.$field, statement, params))
-                    .await
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.as_role(|| GenericClient::execute(&self.$field, statement, params)),
+                )
+                .await
             }
 
             async fn query<T>(
@@ -759,8 +763,11 @@ macro_rules! statements_through {
             where
                 T: ?Sized + ToStatement + Sync + Send,
             {
-                self.as_role(|| GenericClient::query(&self.$field, statement, params))
-                    .await
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.as_role(|| GenericClient::query(&self.$field, statement, params)),
+                )
+                .await
             }
 
             async fn query_one<T>(
@@ -771,8 +778,11 @@ macro_rules! statements_through {
             where
                 T: ?Sized + ToStatement + Sync + Send,
             {
-                self.as_role(|| GenericClient::query_one(&self.$field, statement, params))
-                    .await
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.as_role(|| GenericClient::query_one(&self.$field, statement, params)),
+                )
+                .await
             }
 
             async fn query_opt<T>(
@@ -783,19 +793,25 @@ macro_rules! statements_through {
             where
                 T: ?Sized + ToStatement + Sync + Send,
             {
-                self.as_role(|| GenericClient::query_opt(&self.$field, statement, params))
-                    .await
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.as_role(|| GenericClient::query_opt(&self.$field, statement, params)),
+                )
+                .await
             }
 
             async fn query_raw<T>(&self, statement: &T) -> Result<RowStream, Error>
             where
                 T: ?Sized + ToStatement + Sync + Send,
             {
-                self.in_turn(GenericClient::query_raw(
-                    &self.$field,
-                    statement,
-                    std::iter::empty::<&(dyn ToSql + Sync)>(),
-                ))
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.in_turn(GenericClient::query_raw(
+                        &self.$field,
+                        statement,
+                        std::iter::empty::<&(dyn ToSql + Sync)>(),
+                    )),
+                )
                 .await
             }
 
@@ -810,13 +826,19 @@ macro_rules! statements_through {
                 params: &[&(dyn ToSql + Sync)],
                 sink: &dyn RowSink,
             ) -> Result<(), Error> {
-                self.as_role(|| self.stream_rows(statement, params, sink))
-                    .await
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.as_role(|| self.stream_rows(statement, params, sink)),
+                )
+                .await
             }
 
             async fn batch_execute(&self, sql: &str) -> Result<(), Error> {
-                self.in_turn(GenericClient::batch_execute(&self.$field, sql))
-                    .await
+                crate::telemetry::tallied(
+                    Call::Db,
+                    self.in_turn(GenericClient::batch_execute(&self.$field, sql)),
+                )
+                .await
             }
 
             fn role_mode(&self) -> &RoleMode {

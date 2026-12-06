@@ -15,7 +15,7 @@ use cufflink_migrate::MigrationFile;
 use cufflink_types::manifest::validate::refused_extension;
 use cufflink_types::route_path::RoutePattern;
 use cufflink_types::{
-    ConsumerNaming, ErrorProfile, MigrationHistory, RoutingMode, SchemaOwnership,
+    ConsumerNaming, ErrorProfile, MigrationHistory, Observability, RoutingMode, SchemaOwnership,
 };
 use proc_macro2::TokenStream;
 use routes::{Posture, RouteEntry};
@@ -48,6 +48,7 @@ struct ServiceDef {
     schema_name: Option<LitStr>,
     migrations: Vec<MigrationFile>,
     migration_history: Option<MigrationHistory>,
+    claims: Vec<LitStr>,
 }
 
 impl Parse for ServiceDef {
@@ -73,6 +74,7 @@ impl Parse for ServiceDef {
         let mut schema_name: Option<LitStr> = None;
         let mut migrations: Option<Vec<MigrationFile>> = None;
         let mut migration_history: Option<MigrationHistory> = None;
+        let mut claims: Option<Vec<LitStr>> = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -149,13 +151,16 @@ impl Parse for ServiceDef {
                     &key,
                     schema::parse_migration_history(input)?,
                 )?,
+                "observability" => {
+                    crate::keywords::once(&mut claims, &key, parse_observability(input)?)?
+                }
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
                             "Unknown service field: '{}'; expected one of name, tables, private_tables, mode, \
                              custom_routes, subscriptions, authorization, on_migrate, publishes, extensions, graphql, routing, errors, openapi, \
-                             consumers, streams, schedules, schema, schema_name, migrations, migration_history",
+                             consumers, streams, schedules, schema, schema_name, migrations, migration_history, observability",
                             other
                         ),
                     ));
@@ -201,6 +206,7 @@ impl Parse for ServiceDef {
             schema_name,
             migrations: migrations.unwrap_or_default(),
             migration_history,
+            claims: claims.unwrap_or_default(),
         })
     }
 }
@@ -242,6 +248,34 @@ fn parse_errors(input: ParseStream) -> syn::Result<LitStr> {
         ));
     }
     Ok(key)
+}
+
+/// `observability: { claims: ["org_id"] }`: the token claims each run event
+/// records.
+fn parse_observability(input: ParseStream) -> syn::Result<Vec<LitStr>> {
+    let content;
+    syn::braced!(content in input);
+    let field: Ident = content.parse()?;
+    if field != "claims" {
+        return Err(syn::Error::new(
+            field.span(),
+            format!("unknown observability field '{field}'; expected claims"),
+        ));
+    }
+    content.parse::<Token![:]>()?;
+    let claims = crate::keywords::strings(&content)?;
+    if content.peek(Token![,]) {
+        content.parse::<Token![,]>()?;
+    }
+    if !content.is_empty() {
+        return Err(content.error("observability takes only claims"));
+    }
+    Observability {
+        claims: claims.iter().map(LitStr::value).collect(),
+    }
+    .check()
+    .map_err(|e| syn::Error::new(field.span(), e))?;
+    Ok(claims)
 }
 
 /// `mode: <mode>`. A native service is a binary of its own, declared with
@@ -542,6 +576,49 @@ mod tests {
             (quote! { { key: "e", extra: 1 } }, "errors takes only key"),
         ] {
             let err = expand(quote! { name: "svc", tables: [], errors: #errors }).unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn observability_claims_are_emitted_and_checked() {
+        let none = expand(quote! { name: "svc", tables: [] }).expect("expands");
+        assert!(
+            none.contains("Observability { claims : vec ! [] }"),
+            "{none}"
+        );
+        let observed = expand(quote! {
+            name: "svc",
+            tables: [],
+            observability: { claims: ["org_id", "account_id"] },
+        })
+        .expect("expands");
+        assert!(
+            observed.contains(
+                "claims : vec ! [\"org_id\" . to_string () , \"account_id\" . to_string ()]"
+            ),
+            "{observed}"
+        );
+        for (observability, message) in [
+            (
+                quote! { { claims: ["email"] } },
+                "observability.claims: 'email' identifies a person and is never recorded",
+            ),
+            (
+                quote! { { claims: ["Org"] } },
+                "observability.claims: 'Org' must match [a-z][a-z0-9_]{0,63}",
+            ),
+            (
+                quote! { { fields: [] } },
+                "unknown observability field 'fields'; expected claims",
+            ),
+            (
+                quote! { { claims: [], extra: 1 } },
+                "observability takes only claims",
+            ),
+        ] {
+            let err = expand(quote! { name: "svc", tables: [], observability: #observability })
+                .unwrap_err();
             assert_eq!(err.to_string(), message);
         }
     }

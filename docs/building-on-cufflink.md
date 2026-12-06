@@ -163,6 +163,20 @@ cufflink::service! {
 
 `cargo run -- --emit-manifest` prints the service manifest; the CLI uses this during deploy.
 
+### What a run records of its caller
+
+Each request leaves a run event (`docs/observability.md#run-events`) naming how its caller authenticated and, for a token, its subject as `user.id`. Of the token's other claims, it records only those the manifest names:
+
+```rust
+cufflink::service! {
+    name: "orders",
+    tables: [Order],
+    observability: { claims: ["org_id", "plan"] },
+}
+```
+
+Each is recorded as `cufflink.claim.<name>` when the token holds it as a string, a number or a boolean. A manifest names at most 8, each matching `[a-z][a-z0-9_]{0,63}`. Claims that identify a person (`email`, `name`, `given_name`, `family_name`, `preferred_username`, `phone_number`, `address`, `birthdate` and the rest of OpenID Connect's identity claims, and `sub`, already recorded as `user.id`) are refused at build and at deploy: telemetry is kept and shared longer and more widely than a database row, so it carries identifiers, never personal data.
+
 ### Table attributes (`#[derive(Table)]`)
 
 | Attribute | Effect |

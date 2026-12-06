@@ -90,21 +90,24 @@ pub(crate) fn retry_uncommitted(after: std::time::Duration) -> PlatformError {
 }
 
 pub(crate) fn map_execution_error(subject: &str, err: ExecutionError) -> PlatformError {
-    match err {
-        ExecutionError::DeadlineExceeded { budget } => PlatformError::Internal(format!(
-            "{subject} execution timed out after {}s",
-            budget.as_secs()
-        )),
-        ExecutionError::ShuttingDown => PlatformError::Internal(format!(
-            "{subject} execution aborted: platform is shutting down"
-        )),
-        ExecutionError::NotStarted => PlatformError::Internal(format!(
-            "{subject} execution not started: platform is shutting down"
-        )),
+    let message = match &err {
+        ExecutionError::DeadlineExceeded { budget } => {
+            format!("{subject} execution timed out after {}s", budget.as_secs())
+        }
+        ExecutionError::ShuttingDown => {
+            format!("{subject} execution aborted: platform is shutting down")
+        }
+        ExecutionError::NotStarted => {
+            format!("{subject} execution not started: platform is shutting down")
+        }
         ExecutionError::Overloaded {
             retry_after, ran, ..
-        } => retry_later(retry_after, ran),
-        other => PlatformError::Internal(format!("{subject} execution error: {other}")),
+        } => return retry_later(*retry_after, *ran),
+        other => format!("{subject} execution error: {other}"),
+    };
+    PlatformError::Execution {
+        class: err.class(),
+        message,
     }
 }
 
@@ -140,6 +143,13 @@ mod tests {
             trap.to_string(),
             "Internal error: WASM execution error: WASM trap: unreachable"
         );
+        assert!(matches!(
+            trap,
+            PlatformError::Execution {
+                class: cufflink_telemetry::run::ErrorClass::Trap,
+                ..
+            }
+        ));
         assert!(map_execution_error("WASM", ExecutionError::ShuttingDown)
             .to_string()
             .contains("shutting down"));

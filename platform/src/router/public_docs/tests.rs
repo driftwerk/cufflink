@@ -88,6 +88,20 @@ fn a_path_is_under_a_mount_only_segment_by_segment() {
 }
 
 #[test]
+fn a_documents_files_are_one_route_under_its_mount() {
+    let docs = docs();
+    let routes: Vec<String> = [
+        "/docs/public-api/openapi.json",
+        "/docs/public-api/swagger-ui/index.css",
+        "/docs/public-api/elsewhere",
+    ]
+    .into_iter()
+    .map(|rest| docs.route(&docs.target(rest).expect("under the mount")))
+    .collect();
+    assert_eq!(routes, ["/docs/public-api/*file"; 3]);
+}
+
+#[test]
 fn documents_are_built_for_one_version_and_tenant() {
     let service = catalog(json!([public_api("restricted")]));
     let docs = PublicDocs::build(&service);

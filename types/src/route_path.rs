@@ -110,15 +110,21 @@ impl RoutePattern {
 
     /// The pattern in `matchit` syntax: `/books/{book_id}/close`.
     pub fn to_matchit(&self) -> String {
-        self.render(|name| format!("{{*{name}}}"))
+        self.render(|name| format!("{{{name}}}"), |name| format!("{{*{name}}}"))
     }
 
     /// The pattern as an OpenAPI path template, the catch-all as `{rest}`.
     pub fn to_openapi(&self) -> String {
-        self.render(|name| format!("{{{name}}}"))
+        self.render(|name| format!("{{{name}}}"), |name| format!("{{{name}}}"))
     }
 
-    fn render(&self, catch_all: impl Fn(&str) -> String) -> String {
+    /// The pattern as a route template: `/books/:book_id`, the catch-all as
+    /// `*rest`.
+    pub fn to_route(&self) -> String {
+        self.render(|name| format!(":{name}"), |name| format!("*{name}"))
+    }
+
+    fn render(&self, param: impl Fn(&str) -> String, catch_all: impl Fn(&str) -> String) -> String {
         if self.segments.is_empty() {
             return "/".to_string();
         }
@@ -126,7 +132,7 @@ impl RoutePattern {
             .iter()
             .map(|segment| match segment {
                 Segment::Literal(literal) => format!("/{literal}"),
-                Segment::Param(name) => format!("/{{{name}}}"),
+                Segment::Param(name) => format!("/{}", param(name)),
                 Segment::CatchAll(name) => format!("/{}", catch_all(name)),
             })
             .collect()
@@ -261,16 +267,17 @@ mod tests {
     }
 
     #[test]
-    fn renders_matchit_and_openapi_templates() {
+    fn renders_matchit_openapi_and_route_templates() {
         let pattern = RoutePattern::parse("/files/:bucket/{*rest}").expect("parses");
         assert_eq!(pattern.to_matchit(), "/files/{bucket}/{*rest}");
         assert_eq!(pattern.to_openapi(), "/files/{bucket}/{rest}");
+        assert_eq!(pattern.to_route(), "/files/:bucket/*rest");
         assert_eq!(pattern.params().collect::<Vec<_>>(), ["bucket", "rest"]);
         assert_eq!(pattern.first_literal(), Some("files"));
         let root = RoutePattern::parse("/").expect("root");
         assert_eq!(
-            (root.to_matchit(), root.to_openapi()),
-            ("/".into(), "/".into())
+            (root.to_matchit(), root.to_openapi(), root.to_route()),
+            ("/".into(), "/".into(), "/".into())
         );
         assert_eq!(
             RoutePattern::parse("/{id}").expect("param").first_literal(),

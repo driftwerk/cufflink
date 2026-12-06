@@ -738,7 +738,8 @@ mod tests {
 
     #[test]
     fn a_long_job_runs_under_the_request_id_it_was_enqueued_under_or_a_minted_one() {
-        use crate::jobs::tests::{is_minted, request_ids};
+        use crate::jobs::tests::request_ids;
+        use cufflink_testkit::request_id::is_minted;
         let stored = |trace_context| WasmJob {
             trace_context,
             ..job_fixture(Uuid::new_v4(), 1, 3)
