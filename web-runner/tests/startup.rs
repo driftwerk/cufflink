@@ -63,7 +63,7 @@ fn a_key_ring_that_does_not_parse_stops_the_runner_before_it_connects() {
 }
 
 #[test]
-fn deploy_events_off_with_no_reconcile_period_stops_the_runner_before_it_connects() {
+fn a_runner_with_deploy_events_off_never_starts_without_a_reconcile_period() {
     let runner = |scope: &[(&str, &str)]| {
         Command::new(env!("CARGO_BIN_EXE_cufflink-web-runner"))
             .env_clear()

@@ -364,26 +364,28 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn phase_bounds_a_never_ending_future_and_records_a_metric() {
+    fn recording<T>(work: impl Future<Output = T>) -> (T, String) {
         let recorder = cufflink_telemetry::metrics_builder()
             .expect("builder")
             .build_recorder();
         let handle = recorder.handle();
-        let shutdown = Shutdown::new(Duration::from_millis(100));
-        shutdown.trigger();
         let runtime = tokio::runtime::Handle::current();
         let outcome = metrics::with_local_recorder(&recorder, || {
-            tokio::task::block_in_place(|| {
-                runtime.block_on(async {
-                    let never = phase(&shutdown, "never", std::future::pending::<()>()).await;
-                    let done = phase(&shutdown, "done", async { 7 }).await;
-                    (never, done)
-                })
-            })
+            tokio::task::block_in_place(|| runtime.block_on(work))
+        });
+        (outcome, handle.render())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phase_bounds_a_never_ending_future_and_records_a_metric() {
+        let shutdown = Shutdown::new(Duration::from_millis(100));
+        shutdown.trigger();
+        let (outcome, rendered) = recording(async {
+            let never = phase(&shutdown, "never", std::future::pending::<()>()).await;
+            let done = phase(&shutdown, "done", async { 7 }).await;
+            (never, done)
         });
         assert_eq!(outcome, (None, Some(7)));
-        let rendered = handle.render();
         assert!(
             rendered.contains("cufflink_shutdown_phase_seconds")
                 && rendered.contains("phase=\"never\""),
@@ -427,29 +429,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn finish_without_a_nats_client_runs_no_nats_phase() {
-        let recorder = cufflink_telemetry::metrics_builder()
-            .expect("builder")
-            .build_recorder();
-        let handle = recorder.handle();
+    async fn finish_runs_a_nats_phase_only_with_a_nats_client() {
         let shutdown = Shutdown::new(Duration::from_millis(200));
         shutdown.trigger();
-        let runtime = tokio::runtime::Handle::current();
-        let finished = metrics::with_local_recorder(&recorder, || {
-            tokio::task::block_in_place(|| {
-                runtime.block_on(finish(
-                    &shutdown,
-                    &[("tasks", true)],
-                    None::<std::future::Ready<Result<(), &str>>>,
-                ))
-            })
-        });
-        assert!(finished.is_ok());
-        let rendered = handle.render();
-        assert!(
-            rendered.contains("phase=\"telemetry\"") && !rendered.contains("phase=\"nats\""),
-            "{rendered}"
-        );
+        let flushed = || Some(std::future::ready(Ok::<(), &str>(())));
+        for (nats, phased) in [(flushed(), true), (None, false)] {
+            let (finished, rendered) = recording(finish(&shutdown, &[("tasks", true)], nats));
+            assert!(finished.is_ok());
+            assert!(rendered.contains("phase=\"telemetry\""), "{rendered}");
+            assert_eq!(rendered.contains("phase=\"nats\""), phased, "{rendered}");
+        }
     }
 
     #[tokio::test]

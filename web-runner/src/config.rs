@@ -84,11 +84,18 @@ impl Reconcile {
 
 const EVENTS_VAR: &str = "WEB_EVENTS";
 const NATS_URL_VAR: &str = "NATS_URL";
+const NATS_VARS: [&str; 5] = [
+    NATS_URL_VAR,
+    "NATS_CREDS_FILE",
+    "NATS_NKEY_SEED",
+    "NATS_USER",
+    "NATS_PASSWORD",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Events {
     Nats { url: String, auth: NatsAuth },
-    Off { nats_url_ignored: bool },
+    Off { ignored: Vec<&'static str> },
 }
 
 impl Events {
@@ -108,7 +115,10 @@ impl Events {
                 auth: NatsAuth::from_vars(|name| vars.get(name))?,
             }),
             Switch::Off => Ok(Self::Off {
-                nats_url_ignored: vars.get(NATS_URL_VAR).is_some(),
+                ignored: NATS_VARS
+                    .into_iter()
+                    .filter(|name| vars.get(name).is_some_and(|value| !value.trim().is_empty()))
+                    .collect(),
             }),
         }
     }
@@ -300,23 +310,20 @@ mod tests {
         );
         assert_eq!(events(&[(EVENTS_VAR, "on")]).expect("on").as_str(), "on");
         assert_eq!(
-            events(&[(EVENTS_VAR, " off ")]).expect("off"),
-            Events::Off {
-                nats_url_ignored: false
-            }
+            events(&[(EVENTS_VAR, " off "), (NATS_URL_VAR, " ")]).expect("off"),
+            Events::Off { ignored: vec![] }
         );
         assert_eq!(
-            events(&[(EVENTS_VAR, "off"), (NATS_URL_VAR, "nats://nats:4222")])
-                .expect("off with a NATS_URL"),
+            events(&[
+                (EVENTS_VAR, "off"),
+                (NATS_URL_VAR, "nats://nats:4222"),
+                ("NATS_USER", "runner"),
+                ("NATS_CREDS_FILE", "/run/secrets/nats.creds"),
+            ])
+            .expect("a NATS setting is ignored, even one that would be refused with events on"),
             Events::Off {
-                nats_url_ignored: true
+                ignored: vec![NATS_URL_VAR, "NATS_CREDS_FILE", "NATS_USER"]
             }
-        );
-        assert_eq!(
-            events(&[(EVENTS_VAR, "off"), ("NATS_USER", "runner")])
-                .expect("no NATS setting is read")
-                .as_str(),
-            "off"
         );
         assert_eq!(
             events(&[(EVENTS_VAR, "false")])

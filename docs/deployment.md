@@ -945,8 +945,10 @@ read the file once, as they start.
   unknown host, so its next request reads the current version again.
 - **Without NATS.** `WEB_EVENTS=off` (default `on`) runs the runner with no
   NATS connection, for a network with no route to NATS: it subscribes to
-  nothing, uses no `NATS_*` setting (a `NATS_URL` set beside it is logged
-  as ignored) and converges by its reconcile alone. It logs its mode as it
+  nothing, uses no `NATS_*` setting (each one set beside it is logged as
+  ignored; a `NATS_PASSWORD_FILE` or `NATS_NKEY_SEED_FILE` is still read
+  as it starts, as [every secret file](#secrets-as-files) is) and converges
+  by its reconcile alone. It logs its mode as it
   starts (`events="on"` or `events="off"`), and `WEB_RECONCILE_SECS` (or
   `WEB_POLL_SECS`) of `0` is refused at startup, so a runner with events off
   always reconciles. The trade-off is what only an event does:
@@ -1156,8 +1158,8 @@ again as it arrives) and each app's configs from the runner API
 (`/api/runner/web`); a bundle uploaded before bundles were hashed cannot be
 served that way and must be uploaded again. It answers 404 for a host of
 another tenant, subscribes only `deploy.web.<tenant>.>` and
-`undeploy.web.<tenant>.>` (nothing with `WEB_EVENTS=off`), refuses an event that names another tenant, and
-takes a deploy event only as a sign to read that app's deployment from the
+`undeploy.web.<tenant>.>` (nothing with `WEB_EVENTS=off`), refuses an
+event that names another tenant, and takes a deploy event only as a sign to read that app's deployment from the
 runner API, never its bundle, hash or service from the event. One call
 to the runner API every `WEB_RECONCILE_SECS` both checks its key and
 converges its apps ([converging](#web-runner)).

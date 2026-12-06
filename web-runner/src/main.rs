@@ -68,9 +68,12 @@ async fn main() -> eyre::Result<()> {
             );
             Some(nats)
         }
-        Events::Off { nats_url_ignored } => {
-            if *nats_url_ignored {
-                warn!("NATS_URL is ignored: WEB_EVENTS is off");
+        Events::Off { ignored } => {
+            if !ignored.is_empty() {
+                warn!(
+                    settings = ignored.join(", "),
+                    "NATS settings are ignored: WEB_EVENTS is off"
+                );
             }
             info!(
                 every = config.reconcile.every.as_secs(),
