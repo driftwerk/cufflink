@@ -90,6 +90,8 @@ A resolved request is named `{tenant}/{service}/{leaf}`: the handler under `_fn`
 
 A request for a table the service does not serve is `{tenant}/{service}/:id`. So neither span names nor the `route` label grow with what a scanner sends: their values are bounded by the services deployed and what those declare.
 
+A request span carries `http.request.method`, `http.response.status_code` and, once a handler resolves it, `http.route` (see [HTTP requests](#http-requests)). Its `http.method`, the method as sent, is kept for the queries that name it, and is deprecated.
+
 ### Traces on log records
 
 A log record exported over OTLP carries the trace id and the span id of the span it was emitted in, so a log line links to its trace. Under a parent propagated from another process (a `traceparent` header, a NATS message's headers) that is the caller's trace id. A record emitted outside any span carries neither.
@@ -154,6 +156,8 @@ The JSON lines keep their shape: `timestamp`, `level`, `fields`, `target`, `span
 - the `span` and `spans` entries of a span that declares a scope include its `cufflink.*` fields;
 - the lines of a subscription message, a schedule fire or a worker job no longer list the pump's `{"name":"task",…}` entry first in `spans`: the message's span is the first entry.
 
+A [run event](#run-events) is one line of target `cufflink::run` whose fields hold `cufflink.attributes`, the record's attributes as one JSON object.
+
 stdout carries everything, whatever is exported. The OTLP log export leaves out the diagnostics of the export path itself (events of `opentelemetry*`, `h2`, `hyper`, `hyper_util`, `reqwest`, `rustls` and `tonic`), which would otherwise be exported by the code they describe.
 
 ### What the collector makes of it
@@ -201,6 +205,28 @@ The record is a log record of target `cufflink::run`, `cufflink_event="run"` in 
 | `cufflink.platform.version` | `cufflink_platform_version` | the binary's release |
 
 A count or a time a run tallies is present only when it is not zero. Loki turns every `.` of an attribute's name into `_`, so a query names `cufflink.outcome` as `cufflink_outcome`.
+
+### HTTP requests
+
+Every request under `/svc` leaves a record, `_meta/health` excepted. The platform's own API, `/health`, `/ready` and `/metrics` leave none. A request no handler resolves (an unknown tenant, service or route, or one answered before its handler runs, such as a 429 or a 413) leaves a record with no scope and no `http.route`, so what a scanner sends is counted without naming anything. A service called in process leaves a record of its own, under its caller's request id.
+
+| Attribute | Value |
+|-----------|-------|
+| `http.request.method` | the method; one outside the known methods is `_OTHER` |
+| `http.route` | the declared route, its parameters as `:name` (`/orders/:id/confirm`); `/_fn/{handler}` under `_fn`; `/{table}`, `/{table}/:id`, `/{table}/batch`, `/{table}/stream`, `/graphql/schema` for CRUD; `/_meta/{leaf}`; `/_jobs/:id` |
+| `http.response.status_code` | the status answered; absent when the client went away first |
+| `user_agent.original` | the client's `User-Agent`, cut to 256 bytes |
+| `cufflink.auth.method` | `jwt`, `api_key` or `service` |
+| `cufflink.auth.api_key_id` | the key's id, never the key |
+| `user.id` | the subject the request was authenticated as |
+| `cufflink.auth.service_account` | `true` for a service account |
+| `cufflink.caller.service`, `cufflink.caller.delegated` | the calling service of a service call, and `true` when it carries a user's identity |
+| `cufflink.claim.<name>` | each claim the manifest names in `observability.claims`, when the token holds it as a string, a number or a boolean |
+| `cufflink.db.calls`, `cufflink.db.duration_ms` | the statements the platform ran for the request, and their time |
+
+The request span carries the same attributes. A 4xx is `refused` and a 5xx `failed`. A 5xx the platform answered for a fault of its own names that fault's class in `error.type` (`trap`, `deadline_exceeded`, `database`, …), and any other names its status. A client that goes away before the answer leaves a `cancelled` record without a status.
+
+A token's email, name and other identifying claims are never recorded: a manifest that names one in `observability.claims` is refused at deploy ([Building on Cufflink](building-on-cufflink.md#what-a-run-records-of-its-caller)).
 
 ### Outcome and level
 

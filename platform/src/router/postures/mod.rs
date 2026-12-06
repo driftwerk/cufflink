@@ -40,6 +40,23 @@ pub(crate) enum NamedPrincipal {
 }
 
 impl Principal {
+    pub(crate) fn caller<'a>(
+        &'a self,
+        call: Option<&'a ServiceCaller>,
+    ) -> crate::middleware::run::Caller<'a> {
+        let (user, partner) = match self {
+            Principal::User(user) => (user.as_deref(), None),
+            Principal::Service => (None, None),
+            Principal::Partner(partner) => (None, Some(partner.id)),
+            Principal::Scoped(user, _) => (Some(user.as_ref()), None),
+        };
+        crate::middleware::run::Caller {
+            user,
+            partner,
+            call,
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (Option<AuthUser>, Option<NamedPrincipal>) {
         match self {
             Principal::User(user) => (user.map(|user| *user), None),

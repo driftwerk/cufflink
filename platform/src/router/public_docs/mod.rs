@@ -125,6 +125,17 @@ impl PublicDocs {
     pub(crate) fn name(&self, target: &DocTarget) -> &str {
         &self.documents[target.document].name
     }
+
+    /// The route template a document's files are served under: its mount,
+    /// then the file.
+    pub(crate) fn route(&self, target: &DocTarget) -> String {
+        self.documents[target.document]
+            .mount
+            .iter()
+            .map(|segment| format!("/{segment}"))
+            .chain(["/*file".to_string()])
+            .collect()
+    }
 }
 
 fn below_mount<'a>(segments: &'a [&'a str], mount: &[String]) -> Option<&'a [&'a str]> {
