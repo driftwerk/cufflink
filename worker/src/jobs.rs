@@ -84,7 +84,7 @@ pub fn ended(consumer: &str, exit: PumpExit) -> eyre::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tracing_subscriber::registry::LookupSpan;
 
@@ -104,6 +104,46 @@ mod tests {
             })
         });
         assert_eq!(roots, [true; 3]);
+    }
+
+    pub(crate) fn request_ids(open: impl IntoIterator<Item = tracing::Span>) -> Vec<String> {
+        crate::support::exported_by(|| {
+            open.into_iter().for_each(|job| {
+                let _job = job.entered();
+                cufflink_telemetry::Scope::service("acme", "reports", 1)
+                    .running(cufflink_telemetry::Kind::Job, "run")
+                    .record_on(&tracing::Span::current());
+            })
+        })
+        .spans
+        .iter()
+        .filter_map(|span| {
+            crate::support::span_attribute(span, cufflink_telemetry::scope::REQUEST_ID)
+        })
+        .collect()
+    }
+
+    pub(crate) fn is_minted(id: &str) -> bool {
+        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
+    }
+
+    #[test]
+    fn a_job_runs_under_the_well_formed_request_id_its_message_carries_or_a_minted_one() {
+        let carrying = |id: &str| {
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert("x-REQUEST-id", id);
+            headers
+        };
+        let (kept, malformed) = (carrying("req-1"), carrying("req 1"));
+        let ids = request_ids(
+            [Some(&kept), Some(&malformed), None]
+                .into_iter()
+                .map(|headers| span("sync", headers)),
+        );
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert_eq!(ids[0], "req-1");
+        assert!(ids[1..].iter().all(|id| is_minted(id)), "{ids:?}");
+        assert_ne!(ids[1], ids[2]);
     }
 
     #[test]

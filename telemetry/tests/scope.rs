@@ -1,6 +1,8 @@
 mod support;
 
-use cufflink_telemetry::scope::{HANDLER, KIND, REQUEST_ID, SERVICE, TENANT, VERSION};
+use cufflink_telemetry::scope::{
+    current_request_id, HANDLER, KIND, REQUEST_ID, SERVICE, TENANT, VERSION,
+};
 use cufflink_telemetry::{scopable_span, scoped_span, Kind, Scope, UNTRACED};
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use opentelemetry::Context;
@@ -81,9 +83,12 @@ fn a_span_outside_any_scope_carries_none() {
 #[test]
 fn the_request_id_is_inherited_like_the_scope_and_answered_by_it() {
     let exported = exported_by(|| {
+        assert_eq!(current_request_id(), None);
         let request = scopable_span!("request").entered();
+        assert_eq!(current_request_id(), None);
         request.record(REQUEST_ID, "req-1");
         assert_eq!(Scope::current(), None);
+        assert_eq!(current_request_id().as_deref(), Some("req-1"));
         list_notes().record_on(&request);
         assert_eq!(
             Scope::current(),
@@ -91,7 +96,9 @@ fn the_request_id_is_inherited_like_the_scope_and_answered_by_it() {
         );
         let _handler = scoped_span!("wasm_handler", list_notes()).entered();
         info_span!("db.query").in_scope(|| info!("queried"));
+        assert_eq!(current_request_id().as_deref(), Some("req-1"));
         let _replayed = scoped_span!("replayed", list_notes().with_request_id("req-2")).entered();
+        assert_eq!(current_request_id().as_deref(), Some("req-2"));
         info!("replayed");
     });
 

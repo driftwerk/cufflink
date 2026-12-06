@@ -22,12 +22,6 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{Caller, Linker};
 
-const TRACE_HEADERS: [&str; 3] = [
-    "traceparent",
-    "tracestate",
-    crate::middleware::request_id::HEADER,
-];
-
 #[derive(Clone)]
 pub enum NatsPublishPolicy {
     Legacy,
@@ -205,7 +199,7 @@ fn publish_headers(
         .headers
         .iter()
         .filter(|(name, _)| {
-            !TRACE_HEADERS
+            !crate::telemetry::PROPAGATED_HEADERS
                 .iter()
                 .any(|trace| name.eq_ignore_ascii_case(trace))
         })
@@ -692,6 +686,7 @@ mod publish_v2_tests {
     fn traced() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert("traceparent", "00-host-span-01");
+        headers.insert("X-Request-Id", "req-1");
         headers
     }
 
@@ -711,6 +706,7 @@ mod publish_v2_tests {
                     ("x-source", "b"),
                     ("traceparent", "00-guest-forged-01"),
                     ("TraceState", "vendor=x"),
+                    ("X-REQUEST-ID", "forged"),
                 ],
                 Some("book-7"),
             ),
@@ -720,6 +716,8 @@ mod publish_v2_tests {
         assert_eq!(values(&headers, "x-source"), ["a", "b"]);
         assert_eq!(values(&headers, "traceparent"), ["00-host-span-01"]);
         assert!(values(&headers, "tracestate").is_empty());
+        assert_eq!(values(&headers, "X-Request-Id"), ["req-1"]);
+        assert!(values(&headers, "X-REQUEST-ID").is_empty());
         assert_eq!(values(&headers, MSG_ID_HEADER), ["book-7"]);
         assert!(crate::nats_manager::headers::msg_id_unhidden(&headers));
         let none = publish_headers(&request(&[], Some("")), HeaderMap::new()).expect("headers");

@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use std::str::FromStr;
+use std::sync::Arc;
 use tower_http::request_id::PropagateRequestIdLayer;
 
 pub const HEADER: &str = "x-request-id";
@@ -64,19 +65,41 @@ pub fn of_message_or_minted(headers: Option<&async_nats::HeaderMap>) -> String {
     of_message(headers).map_or_else(minted, str::to_owned)
 }
 
-fn chosen(inbound: Inbound, headers: &HeaderMap) -> Option<HeaderValue> {
-    let trusted = inbound == Inbound::Keep || headers.contains_key(service_identity::HEADER);
-    headers
-        .get_all(HEADER)
-        .iter()
-        .find(|value| well_formed(value.as_bytes()))
-        .filter(|_| trusted)
-        .cloned()
-        .or_else(|| HeaderValue::try_from(minted()).ok())
+#[derive(Clone)]
+pub struct Accepting {
+    pub inbound: Inbound,
+    pub keys: Arc<service_identity::ServiceIdentityKeys>,
 }
 
-pub async fn accept(State(inbound): State<Inbound>, mut request: Request, next: Next) -> Response {
-    match chosen(inbound, request.headers()) {
+impl Accepting {
+    fn keeps(&self, headers: &HeaderMap) -> bool {
+        self.inbound == Inbound::Keep
+            || headers
+                .get(service_identity::HEADER)
+                .and_then(|token| token.to_str().ok())
+                .is_some_and(|token| {
+                    service_identity::authentic(&self.keys, token, chrono::Utc::now().timestamp())
+                        .is_ok()
+                })
+    }
+
+    fn chosen(&self, headers: &HeaderMap) -> Option<HeaderValue> {
+        headers
+            .get_all(HEADER)
+            .iter()
+            .find(|value| well_formed(value.as_bytes()))
+            .filter(|_| self.keeps(headers))
+            .cloned()
+            .or_else(|| HeaderValue::try_from(minted()).ok())
+    }
+}
+
+pub async fn accept(
+    State(accepting): State<Accepting>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    match accepting.chosen(request.headers()) {
         Some(id) => request.headers_mut().insert(HEADER, id),
         None => request.headers_mut().remove(HEADER),
     };
@@ -103,7 +126,40 @@ mod tests {
         uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
     }
 
+    const KEYS: &str = "k1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+
+    fn keys(setting: &str) -> service_identity::ServiceIdentityKeys {
+        service_identity::ServiceIdentityKeys::from_setting(Some(setting)).expect("keys")
+    }
+
+    fn token(setting: &str, issued: i64) -> String {
+        let issued_at = chrono::Utc::now().timestamp() + issued;
+        service_identity::mint(
+            &keys(setting),
+            &service_identity::Claims {
+                tenant_id: uuid::Uuid::new_v4(),
+                caller_service: "front".into(),
+                caller_service_id: uuid::Uuid::new_v4(),
+                caller_version: 1,
+                target_service: "back".into(),
+                method: "GET".into(),
+                path: "/".into(),
+                issued_at,
+                expires_at: issued_at + 30,
+                jti: uuid::Uuid::new_v4(),
+                depth: 1,
+                on_behalf_of: None,
+                acting_for: None,
+            },
+        )
+        .expect("a token")
+    }
+
     async fn answered(inbound: Inbound, sent: &[(&str, &[u8])]) -> (String, Vec<String>) {
+        let accepting = Accepting {
+            inbound,
+            keys: Arc::new(keys(KEYS)),
+        };
         let app = Router::new()
             .route(
                 "/",
@@ -117,7 +173,7 @@ mod tests {
                 }),
             )
             .layer(propagate_layer())
-            .layer(axum::middleware::from_fn_with_state(inbound, accept));
+            .layer(axum::middleware::from_fn_with_state(accepting, accept));
         let request = sent
             .iter()
             .fold(Request::get("/"), |request, (name, value)| {
@@ -189,24 +245,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mint_keeps_an_id_only_on_a_service_call() {
+    async fn mint_keeps_an_id_only_on_a_service_call_whose_identity_is_authentic() {
         let (seen, echoed) = answered(Inbound::Mint, &[(HEADER, b"req-1")]).await;
         assert!(is_minted(&seen), "{seen}");
         assert_eq!(echoed, [seen]);
+        let genuine = token(KEYS, 0);
         assert_eq!(
             answered(
                 Inbound::Mint,
-                &[(HEADER, b"req-1"), (service_identity::HEADER, b"token")]
+                &[
+                    (HEADER, b"req-1"),
+                    (service_identity::HEADER, genuine.as_bytes())
+                ]
             )
             .await,
             ("req-1".to_owned(), vec!["req-1".to_owned()])
         );
-        let (seen, _) = answered(
-            Inbound::Mint,
-            &[(HEADER, b"req 1"), (service_identity::HEADER, b"token")],
-        )
-        .await;
-        assert!(is_minted(&seen), "{seen}");
+        let foreign = token(
+            "k1:1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100",
+            0,
+        );
+        let expired = token(KEYS, -120);
+        for (sent, identity) in [
+            ("req 1", genuine.as_str()),
+            ("req-1", "cfsi1.k.p.s"),
+            ("req-1", foreign.as_str()),
+            ("req-1", expired.as_str()),
+        ] {
+            let (seen, echoed) = answered(
+                Inbound::Mint,
+                &[
+                    (HEADER, sent.as_bytes()),
+                    (service_identity::HEADER, identity.as_bytes()),
+                ],
+            )
+            .await;
+            assert!(is_minted(&seen), "{sent:?} {identity:?}: {seen}");
+            assert_eq!(echoed, [seen]);
+        }
     }
 
     #[test]

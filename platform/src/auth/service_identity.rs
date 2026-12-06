@@ -257,6 +257,44 @@ pub fn verify(
     expected: &Expected<'_>,
     now: i64,
 ) -> Result<Claims, IdentityError> {
+    let claims = authentic(keys, token, now)?;
+    [
+        (
+            claims.tenant_id != expected.tenant_id,
+            IdentityError::Tenant,
+        ),
+        (
+            claims.target_service != expected.target_service,
+            IdentityError::Service,
+        ),
+        (
+            !claims.method.eq_ignore_ascii_case(expected.method),
+            IdentityError::Method,
+        ),
+        (claims.path != expected.path, IdentityError::Path),
+        (claims.depth > MAX_CALL_DEPTH, IdentityError::Depth),
+        (
+            claims.acting_for.is_some() && claims.depth == 0,
+            IdentityError::Format,
+        ),
+        (
+            claims
+                .acting_for
+                .as_ref()
+                .is_some_and(Delegation::outlives_its_user),
+            IdentityError::Format,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(failed, error)| failed.then_some(error))
+    .map_or(Ok(claims), Err)
+}
+
+pub fn authentic(
+    keys: &ServiceIdentityKeys,
+    token: &str,
+    now: i64,
+) -> Result<Claims, IdentityError> {
     let (signed, signature) = token.rsplit_once('.').ok_or(IdentityError::Format)?;
     let mut parts = signed.splitn(3, '.');
     let (version, kid, payload) = match (parts.next(), parts.next(), parts.next()) {
@@ -298,31 +336,6 @@ pub fn verify(
                     !(0..=MAX_LIFETIME_SECS + CLOCK_SKEW_SECS).contains(&lifetime)
                 }),
             IdentityError::Lifetime,
-        ),
-        (
-            claims.tenant_id != expected.tenant_id,
-            IdentityError::Tenant,
-        ),
-        (
-            claims.target_service != expected.target_service,
-            IdentityError::Service,
-        ),
-        (
-            !claims.method.eq_ignore_ascii_case(expected.method),
-            IdentityError::Method,
-        ),
-        (claims.path != expected.path, IdentityError::Path),
-        (claims.depth > MAX_CALL_DEPTH, IdentityError::Depth),
-        (
-            claims.acting_for.is_some() && claims.depth == 0,
-            IdentityError::Format,
-        ),
-        (
-            claims
-                .acting_for
-                .as_ref()
-                .is_some_and(Delegation::outlives_its_user),
-            IdentityError::Format,
         ),
     ]
     .into_iter()
@@ -418,6 +431,24 @@ mod tests {
                 NOW
             ),
             Ok(claims())
+        );
+    }
+
+    #[test]
+    fn a_token_is_authentic_for_any_call_while_it_lives_and_only_under_its_keys() {
+        let token = mint(&keys(K1), &claims()).expect("mint");
+        assert_eq!(authentic(&keys(K1), &token, NOW), Ok(claims()));
+        assert_eq!(
+            authentic(&keys(K2), &token, NOW),
+            Err(IdentityError::UnknownKey)
+        );
+        assert_eq!(
+            authentic(&keys(K1), &token, NOW + 30 + CLOCK_SKEW_SECS + 1),
+            Err(IdentityError::Expired)
+        );
+        assert_eq!(
+            authentic(&keys(K1), "cfsi1.k1.p.s", NOW),
+            Err(IdentityError::Format)
         );
     }
 
