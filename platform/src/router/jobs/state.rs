@@ -150,12 +150,8 @@ fn failed_by(answer: Answer, job: &WasmJob) -> Option<Attempt> {
     }
 }
 
-fn unread(reason: impl std::fmt::Display) -> String {
-    format!("the job finished, but its result could not be read: {reason}")
-}
-
 fn finished_unread(reason: impl std::fmt::Display) -> Attempt {
-    let reason = unread(reason);
+    let reason = format!("the job finished, but its result could not be read: {reason}");
     Attempt::failed(
         JobErrorClass::Terminal {
             reason: reason.clone(),
@@ -176,6 +172,7 @@ pub struct Classified {
 fn answered(
     response: GuestOutput,
     job: &WasmJob,
+    at_hard_deadline: bool,
     refusal: impl FnOnce(Refused) -> ExecutionError,
 ) -> Classified {
     let answer = answer(&response).ok();
@@ -195,7 +192,7 @@ fn answered(
             Err(refused) => Classified {
                 attempt: finished_unread(refused),
                 hold: Hold::none(),
-                ended: Ended::failed(refusal(refused).class(), Some(unread(refused))),
+                ended: Ended::unanswered(&refusal(refused), at_hard_deadline),
             },
         },
     }
@@ -209,7 +206,7 @@ pub fn classify(
     refusal: impl FnOnce(Refused) -> ExecutionError,
 ) -> Classified {
     match run {
-        Ok(response) => answered(response, job, refusal),
+        Ok(response) => answered(response, job, at_hard_deadline, refusal),
         Err(error) => Classified {
             ended: Ended::unanswered(&error, at_hard_deadline),
             attempt: unanswered(error, job, at_hard_deadline, deferrals_allowed),
@@ -651,7 +648,19 @@ pub(crate) mod tests {
         };
         assert!(matches!(class, JobErrorClass::Terminal { .. }));
         assert!(error.contains("finished"), "{error}");
-        assert_eq!(ended, Ended::failed(ErrorClass::InvalidAnswer, Some(error)));
+        assert!(
+            matches!(
+                &ended,
+                Ended::Ran {
+                    settled: Settled::Failed {
+                        class: ErrorClass::InvalidAnswer,
+                        message: Some(message),
+                    },
+                    answered: None,
+                } if message.starts_with("WASM execution error: WASM guest returned an invalid response: ")
+            ),
+            "{ended:?}"
+        );
         assert!(matches!(
             decide(&class, 1, &[RetryOn::Error]),
             JobDecision::Fail

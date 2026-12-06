@@ -97,6 +97,7 @@ impl From<cufflink_types::openapi::OpenApiError> for PlatformError {
 impl IntoResponse for PlatformError {
     fn into_response(self) -> Response {
         let (status, message) = self.answer();
+        self.report(status);
         let body = json!({ "error": message });
         let mut response = (status, Json(body)).into_response();
         if let PlatformError::RetryLater { after, .. } = &self {
@@ -163,34 +164,37 @@ impl PlatformError {
             PlatformError::Execution { message, .. } => {
                 (StatusCode::INTERNAL_SERVER_ERROR, message.clone())
             }
-            PlatformError::Database(e) => {
-                tracing::error!("Database error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal database error".into(),
-                )
-            }
+            PlatformError::Database(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal database error".into(),
+            ),
             PlatformError::DatabaseOp { op, source } => {
+                db_error_response(&crate::db_error::from_pg(source), *op)
+            }
+            PlatformError::Pool(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database pool error".into(),
+            ),
+            PlatformError::SerdeJson(e) => (StatusCode::BAD_REQUEST, format!("JSON error: {}", e)),
+            PlatformError::Eyre(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()),
+        }
+    }
+
+    /// Logs the detail an answer leaves out, which can hold row values, and
+    /// counts a write's database errors.
+    fn report(&self, status: StatusCode) {
+        match self {
+            PlatformError::Database(e) => tracing::error!("Database error: {:?}", e),
+            PlatformError::DatabaseOp { source, .. } => {
                 let error = crate::db_error::from_pg(source);
-                let (status, message) = db_error_response(&error, *op);
                 metrics::counter!("cufflink_crud_db_errors_total", "kind" => error.kind.as_str(), "status" => status.as_str().to_string()).increment(1);
                 if status.is_server_error() {
                     tracing::error!("Database error: {:?}", source);
                 }
-                (status, message)
             }
-            PlatformError::Pool(e) => {
-                tracing::error!("Pool error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Database pool error".into(),
-                )
-            }
-            PlatformError::SerdeJson(e) => (StatusCode::BAD_REQUEST, format!("JSON error: {}", e)),
-            PlatformError::Eyre(e) => {
-                tracing::error!("Internal error: {:?}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into())
-            }
+            PlatformError::Pool(e) => tracing::error!("Pool error: {:?}", e),
+            PlatformError::Eyre(e) => tracing::error!("Internal error: {:?}", e),
+            _ => {}
         }
     }
 
