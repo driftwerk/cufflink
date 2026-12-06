@@ -5,7 +5,7 @@ use common::{infra, until_loops, PlatformProcess, Tenant, TestDb};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-const SERVICE: &str = "ledger";
+const SERVICE: &str = "loan-service";
 const SETTINGS: &[(&str, &str)] = &[("CONSUMER_RECONCILE_INTERVAL_SECS", "1")];
 
 struct World {
@@ -36,7 +36,7 @@ async fn world() -> Option<World> {
 
 fn subscription(leaf: &str, handler: &str, delivery: Value) -> Value {
     let mut subscription = json!({
-        "subject": format!("dw.{{tenant}}.ledger.{leaf}"),
+        "subject": format!("dw.{{tenant}}.loan-service.{leaf}"),
         "handler": handler,
         "handler_type": "wasm",
     });
@@ -48,7 +48,7 @@ fn subscription(leaf: &str, handler: &str, delivery: Value) -> Value {
     subscription
 }
 
-fn ledger(subscriptions: Vec<Value>, schedules: Vec<Value>) -> Value {
+fn loans(subscriptions: Vec<Value>, schedules: Vec<Value>) -> Value {
     let mut manifest = common::wasm_manifest(SERVICE, &[]);
     manifest["subscriptions"] = json!(subscriptions);
     manifest["schedules"] = json!(schedules);
@@ -86,7 +86,7 @@ impl World {
         );
         self.js
             .publish_with_headers(
-                format!("dw.{}.ledger.{leaf}", self.tenant.slug),
+                format!("dw.{}.loan-service.{leaf}", self.tenant.slug),
                 headers,
                 "{}".into(),
             )
@@ -117,17 +117,14 @@ async fn a_consumed_message_leaves_one_run_record_under_its_publishers_request_i
     let Some(w) = world().await else {
         return;
     };
-    w.deploy(&ledger(
-        vec![subscription("posted", "say", json!({}))],
+    w.deploy(&loans(
+        vec![subscription("lent", "say", json!({}))],
         Vec::new(),
     ))
     .await;
     w.publish(
-        "posted",
-        &[
-            ("X-Request-Id", "req-posted-1"),
-            ("Nats-Msg-Id", "posted-1"),
-        ],
+        "lent",
+        &[("X-Request-Id", "req-lent-1"), ("Nats-Msg-Id", "lent-1")],
     )
     .await;
 
@@ -136,14 +133,14 @@ async fn a_consumed_message_leaves_one_run_record_under_its_publishers_request_i
             record.attribute("cufflink.kind") == Some("subscription")
         })
         .await;
-    let subject = format!("dw.{}.ledger.posted", w.tenant.slug);
+    let subject = format!("dw.{}.loan-service.lent", w.tenant.slug);
     for (name, value) in [
-        ("request.id", "req-posted-1"),
+        ("request.id", "req-lent-1"),
         ("cufflink.handler", "say"),
         ("cufflink.outcome", "ok"),
         ("messaging.system", "nats"),
         ("messaging.destination.name", subject.as_str()),
-        ("messaging.message.id", "posted-1"),
+        ("messaging.message.id", "lent-1"),
         ("cufflink.delivery.attempt", "1"),
         ("cufflink.answered.status", "200"),
     ] {
@@ -160,7 +157,7 @@ async fn a_consumed_message_leaves_one_run_record_under_its_publishers_request_i
         delivery.parent_span_id, "",
         "the record is in its root span"
     );
-    assert_eq!(delivery.attribute("messaging.message.id"), Some("posted-1"));
+    assert_eq!(delivery.attribute("messaging.message.id"), Some("lent-1"));
 
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
@@ -182,7 +179,7 @@ async fn an_answer_that_failed_under_ack_always_is_acknowledged_and_recorded_fai
     let Some(w) = world().await else {
         return;
     };
-    w.deploy(&ledger(
+    w.deploy(&loans(
         vec![subscription(
             "settled",
             "fail_500",
@@ -227,6 +224,51 @@ async fn an_answer_that_failed_under_ack_always_is_acknowledged_and_recorded_fai
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_platform_handler_that_fails_logs_its_cause_beside_its_failed_record() {
+    let Some(w) = world().await else {
+        return;
+    };
+    w.deploy(&loans(
+        vec![json!({
+            "subject": "dw.{tenant}.loan-service.returned",
+            "handler": "remove_loans",
+            "handler_type": "delete_cascade",
+            "config": {"table": "loans", "foreign_key": "book_id"},
+        })],
+        Vec::new(),
+    ))
+    .await;
+    w.publish("returned", &[("X-Request-Id", "req-returned-1")])
+        .await;
+
+    let run = w
+        .run("the platform handler's run record", |record| {
+            record.attribute("cufflink.handler") == Some("remove_loans")
+        })
+        .await;
+    for (name, value) in [
+        ("cufflink.outcome", "failed"),
+        ("error.type", "runtime"),
+        ("request.id", "req-returned-1"),
+    ] {
+        assert_eq!(run.attribute(name), Some(value), "{name} of {run:?}");
+    }
+    assert_eq!(run.attribute("cufflink.error.message"), None);
+    let cause = w
+        .capture
+        .log("the handler's cause", |record| {
+            record.text == "A platform handler failed"
+        })
+        .await
+        .expect("exported");
+    assert_eq!(cause.severity, "ERROR");
+    assert_eq!(cause.attribute("error"), Some("Event missing data.id"));
+    assert_eq!(cause.attribute("handler_type"), Some("delete_cascade"));
+    assert_eq!(cause.span_id, run.span_id, "the cause is in the run's span");
+    assert_eq!(cause.attribute("request.id"), Some("req-returned-1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inline_fire_leaves_a_record_and_a_fire_run_as_a_job_leaves_its_span() {
     let Some(w) = world().await else {
         return;
@@ -235,7 +277,7 @@ async fn an_inline_fire_leaves_a_record_and_a_fire_run_as_a_job_leaves_its_span(
         |name: &str| json!({"name": name, "handler": "say", "spec": {"kind": "every", "secs": 10}});
     let mut swept = every("sweep");
     swept["job"] = json!({"timeout_secs": 60, "max_attempts": 1});
-    w.deploy(&ledger(Vec::new(), vec![every("tick"), swept]))
+    w.deploy(&loans(Vec::new(), vec![every("tick"), swept]))
         .await;
 
     let run = w

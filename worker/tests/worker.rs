@@ -3130,6 +3130,38 @@ async fn a_scheduled_job_a_user_enqueued_names_both_in_its_run_record() {
 }
 
 #[tokio::test]
+async fn a_dead_lettered_job_says_so_in_its_run_record() {
+    let capture = Capture::start().await.expect("capture");
+    let Some(jobs) = JobService::start(&capture.env()).await else {
+        return;
+    };
+    let job_id = jobs
+        .enqueue(&job("fail_always", 60, 1).retrying(RetryOn::Error))
+        .await;
+    jobs.until(job_id, "was dead-lettered", |row| {
+        row.dead_lettered_at.is_some()
+    })
+    .await;
+    let id = job_id.to_string();
+    let record = capture
+        .log("the dead-lettered job's run record", |record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.job.id") == Some(id.as_str())
+        })
+        .await
+        .expect("exported");
+    for (name, value) in [
+        ("cufflink.outcome", "failed"),
+        ("error.type", "503"),
+        ("cufflink.answered.status", "503"),
+        ("cufflink.delivery.dead_lettered", "true"),
+    ] {
+        assert_eq!(record.attribute(name), Some(value), "{name} of {record:?}");
+    }
+    assert_eq!(record.severity, "ERROR");
+}
+
+#[tokio::test]
 async fn cf3_a_refused_worker_job_exports_no_scope() {
     let Some(infra) = infra::infra().await else {
         return;

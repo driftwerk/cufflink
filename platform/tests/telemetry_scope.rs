@@ -158,6 +158,22 @@ async fn cf3_each_execution_exports_its_scope() {
         deploy.attribute("request.id"),
         "on_migrate runs under the id the deploy request was given"
     );
+    let migrated = w
+        .capture
+        .log("the on_migrate run record", |record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.kind") == Some("on_migrate")
+        })
+        .await
+        .expect("exported");
+    assert_eq!(migrated.scope(), w.scope(notes, "say", "on_migrate"));
+    assert_eq!(migrated.attribute("cufflink.outcome"), Some("ok"));
+    assert_eq!(migrated.severity, "INFO");
+    assert_eq!(
+        migrated.attribute("request.id"),
+        deploy.attribute("request.id"),
+        "its record carries the deploy request's id"
+    );
 
     assert_eq!(
         w.send(Method::POST, "/notes/_fn/say", Some(json!({})))
