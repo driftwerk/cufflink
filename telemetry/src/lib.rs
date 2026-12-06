@@ -1,16 +1,23 @@
+pub mod run;
 pub mod scope;
 
+pub use cufflink_types::event::attribute::COMPONENT;
 pub use scope::{Kind, Scope};
 #[doc(hidden)]
 pub use tracing as __tracing;
 
+use cufflink_types::event::attribute::SERVICE_INSTANCE_ID;
 use eyre::WrapErr;
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
+use opentelemetry::logs::LoggerProvider;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::KeyValue;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::logs::{BatchLogProcessor, LogExporter, SdkLoggerProvider};
+use opentelemetry_sdk::resource::{
+    EnvResourceDetector, SdkProvidedResourceDetector, TelemetryResourceDetector,
+};
 use opentelemetry_sdk::trace::{BatchSpanProcessor, SdkTracerProvider, SpanExporter};
 use opentelemetry_sdk::Resource;
 use scope::{ScopeLayer, ScopeLogProcessor, ScopeSpanProcessor};
@@ -39,9 +46,13 @@ pub const BYTE_BUCKETS: &[f64] = &[
     1024.0 * 1024.0 * 1024.0,
 ];
 
-pub const COMPONENT: &str = "cufflink.component";
-
 pub const UNTRACED: &str = "cufflink::untraced";
+
+/// The release this binary was built as: the build's `CUFFLINK_VERSION`, or
+/// the crate's version marked `-dev`.
+pub fn release() -> &'static str {
+    option_env!("CUFFLINK_VERSION").unwrap_or(concat!(env!("CARGO_PKG_VERSION"), "-dev"))
+}
 
 pub fn failing<T>(span: &tracing::Span, report: impl FnOnce() -> T) -> T {
     span.record("otel.status_code", "ERROR");
@@ -142,7 +153,27 @@ fn default_filter(service_name: &str) -> String {
 }
 
 pub fn resource(component: Component, extra: &[(&'static str, String)]) -> Resource {
-    Resource::builder()
+    resource_of(component, std::env::var("HOSTNAME").ok(), extra)
+}
+
+/// The resource of `component` running on `hostname`, which names the
+/// instance unless `OTEL_RESOURCE_ATTRIBUTES` does.
+pub fn resource_of(
+    component: Component,
+    hostname: Option<String>,
+    extra: &[(&'static str, String)],
+) -> Resource {
+    Resource::builder_empty()
+        .with_attributes(
+            hostname
+                .filter(|hostname| !hostname.is_empty())
+                .map(|hostname| KeyValue::new(SERVICE_INSTANCE_ID, hostname)),
+        )
+        .with_detectors(&[
+            Box::new(SdkProvidedResourceDetector),
+            Box::new(TelemetryResourceDetector),
+            Box::new(EnvResourceDetector::new()),
+        ])
         .with_service_name(component.service_name())
         .with_attribute(KeyValue::new(COMPONENT, component.as_str()))
         .with_attributes(
@@ -187,9 +218,12 @@ where
                 .json()
                 .with_writer(exporters.stdout),
         )
-        .with(ScopeLayer::new(
-            logger.as_ref().map(OpenTelemetryTracingBridge::new),
-        ))
+        .with(ScopeLayer::new(logger.as_ref().map(|provider| {
+            (
+                OpenTelemetryTracingBridge::new(provider),
+                provider.logger(""),
+            )
+        })))
         .with(tracer.as_ref().map(|provider| {
             tracing_opentelemetry::layer()
                 .with_tracer(provider.tracer(component.service_name()))

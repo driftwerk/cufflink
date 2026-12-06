@@ -1,29 +1,33 @@
 use super::Fields;
-use opentelemetry::logs::{AnyValue, LogRecord};
+use crate::run;
+use opentelemetry::logs::{AnyValue, LogRecord, Logger, Severity};
 use opentelemetry::trace::{SpanId, TraceContextExt, TraceId};
-use opentelemetry::{KeyValue, StringValue};
+use opentelemetry::{Key, KeyValue, StringValue};
 use opentelemetry_sdk::logs::SdkLogRecord;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use tracing::dispatcher::WeakDispatch;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
-use tracing::{Dispatch, Event, Subscriber};
+use tracing::{Dispatch, Event, Level, Subscriber};
 use tracing_log::NormalizeEvent;
 use tracing_opentelemetry::get_otel_context;
 use tracing_subscriber::layer::Context;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
-pub struct ScopeLayer<B> {
-    bridge: Option<B>,
+pub struct ScopeLayer<B, L> {
+    logs: Option<(B, L)>,
     dispatch: OnceLock<WeakDispatch>,
 }
 
-impl<B> ScopeLayer<B> {
-    pub fn new(bridge: Option<B>) -> Self {
+impl<B, L> ScopeLayer<B, L> {
+    /// `logs` is the bridge that exports every other event, and a logger of
+    /// the same provider that exports a run's record and a guest's
+    /// structured line with their attributes typed.
+    pub fn new(logs: Option<(B, L)>) -> Self {
         Self {
-            bridge,
+            logs,
             dispatch: OnceLock::new(),
         }
     }
@@ -34,10 +38,11 @@ impl<B> ScopeLayer<B> {
     }
 }
 
-impl<S, B> Layer<S> for ScopeLayer<B>
+impl<S, B, L> Layer<S> for ScopeLayer<B, L>
 where
     S: Subscriber + for<'span> LookupSpan<'span>,
     B: Layer<S>,
+    L: Logger + 'static,
 {
     fn on_register_dispatch(&self, subscriber: &Dispatch) {
         let _ = self.dispatch.set(subscriber.downgrade());
@@ -78,7 +83,8 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
-        let Some(bridge) = self.bridge.as_ref().filter(|_| !is_an_exports_own(event)) else {
+        let Some((bridge, logger)) = self.logs.as_ref().filter(|_| !is_an_exports_own(event))
+        else {
             return;
         };
         let _restore = EventScope::enter(ctx.event_span(event).map(|span| {
@@ -92,7 +98,11 @@ where
                 trace: self.otel_context(&span.id()).and_then(trace_context),
             }
         }));
-        bridge.on_event(event, ctx);
+        if is_structured(event.metadata().target()) {
+            export_structured(logger, event);
+        } else {
+            bridge.on_event(event, ctx);
+        }
     }
 
     fn on_close(&self, id: Id, ctx: Context<'_, S>) {
@@ -123,6 +133,133 @@ fn is_an_exports_own(event: &Event<'_>) -> bool {
         || is_an_exporters(event.metadata().target()),
         |metadata| is_an_exporters(metadata.target()),
     )
+}
+
+fn is_structured(target: &str) -> bool {
+    target == run::TARGET || target == run::GUEST_TARGET
+}
+
+fn severity(level: Level) -> Severity {
+    match level {
+        Level::TRACE => Severity::Trace,
+        Level::DEBUG => Severity::Debug,
+        Level::INFO => Severity::Info,
+        Level::WARN => Severity::Warn,
+        Level::ERROR => Severity::Error,
+    }
+}
+
+fn export_structured<L: Logger>(logger: &L, event: &Event<'_>) {
+    let metadata = event.metadata();
+    let severity = severity(*metadata.level());
+    if !logger.event_enabled(severity, metadata.target(), Some(metadata.name())) {
+        return;
+    }
+    let mut fields = Structured::default();
+    event.record(&mut fields);
+    let mut record = logger.create_log_record();
+    record.set_target(metadata.target());
+    record.set_event_name(metadata.name());
+    record.set_severity_number(severity);
+    record.set_severity_text(metadata.level().as_str());
+    if let Some(message) = fields.message {
+        record.set_body(message.into());
+    }
+    record.add_attributes(fields.attributes);
+    logger.emit(record);
+}
+
+#[derive(Default)]
+struct Structured {
+    message: Option<String>,
+    attributes: Vec<(Key, AnyValue)>,
+}
+
+impl Structured {
+    fn typed(&mut self, attributes: &str) {
+        match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(attributes) {
+            Ok(object) => self.attributes.extend(
+                object
+                    .into_iter()
+                    .filter_map(|(key, value)| Some((Key::new(key), any_value(value)?))),
+            ),
+            Err(_) => self.attributes.push((
+                Key::from_static_str(run::ATTRIBUTES),
+                AnyValue::from(attributes.to_owned()),
+            )),
+        }
+    }
+
+    fn add(&mut self, field: &Field, value: impl Into<AnyValue>) {
+        self.attributes
+            .push((Key::from_static_str(field.name()), value.into()));
+    }
+
+    fn add_integer<T: TryInto<i64> + std::fmt::Debug + Copy>(&mut self, field: &Field, value: T) {
+        match value.try_into() {
+            Ok(integer) => self.add(field, integer),
+            Err(_) => self.add(field, format!("{value:?}")),
+        }
+    }
+}
+
+fn any_value(value: serde_json::Value) -> Option<AnyValue> {
+    match value {
+        serde_json::Value::String(text) => Some(AnyValue::from(text)),
+        serde_json::Value::Bool(flag) => Some(AnyValue::Boolean(flag)),
+        serde_json::Value::Number(number) => number
+            .as_i64()
+            .map(AnyValue::Int)
+            .or_else(|| number.as_f64().map(AnyValue::Double)),
+        serde_json::Value::Null | serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+            None
+        }
+    }
+}
+
+impl Visit for Structured {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "message" => self.message = Some(value.to_owned()),
+            run::ATTRIBUTES => self.typed(value),
+            _ => self.add(field, value.to_owned()),
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.record_str(field, &format!("{value:?}"));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.add(field, value);
+    }
+
+    fn record_f64(&mut self, field: &Field, value: f64) {
+        self.add(field, value);
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.add(field, value);
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.add_integer(field, value);
+    }
+
+    fn record_i128(&mut self, field: &Field, value: i128) {
+        self.add_integer(field, value);
+    }
+
+    fn record_u128(&mut self, field: &Field, value: u128) {
+        self.add_integer(field, value);
+    }
+
+    fn record_error(&mut self, _: &Field, value: &(dyn std::error::Error + 'static)) {
+        self.attributes.push((
+            Key::from_static_str("exception.message"),
+            AnyValue::from(value.to_string()),
+        ));
+    }
 }
 
 fn key_value((name, value): (&'static str, StringValue)) -> KeyValue {

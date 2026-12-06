@@ -1,9 +1,10 @@
 use cufflink_telemetry::scope::TENANT;
-use cufflink_telemetry::{resource, Component, COMPONENT};
+use cufflink_telemetry::{resource, resource_of, Component, COMPONENT};
+use cufflink_types::event::attribute::SERVICE_INSTANCE_ID;
 use opentelemetry::{Key, Value};
 
 #[test]
-fn the_resource_names_its_component_and_merges_the_environment() {
+fn the_resource_names_its_component_and_instance_and_merges_the_environment() {
     std::env::set_var(
         "OTEL_RESOURCE_ATTRIBUTES",
         "deployment.environment.name=dev,cufflink.component=spoofed,service.name=spoofed",
@@ -45,4 +46,21 @@ fn the_resource_names_its_component_and_merges_the_environment() {
         attribute(&tenant_runner, COMPONENT).as_deref(),
         Some("ext-runner")
     );
+
+    let on = |hostname: Option<&str>| {
+        attribute(
+            &resource_of(Component::Platform, hostname.map(str::to_owned), &[]),
+            SERVICE_INSTANCE_ID,
+        )
+    };
+    assert_eq!(on(Some("platform-1")).as_deref(), Some("platform-1"));
+    assert_eq!(on(Some("")), None);
+    assert_eq!(on(None), None);
+
+    std::env::set_var(
+        "OTEL_RESOURCE_ATTRIBUTES",
+        "deployment.environment.name=dev,service.instance.id=pinned-1",
+    );
+    assert_eq!(on(Some("platform-1")).as_deref(), Some("pinned-1"));
+    assert_eq!(on(None).as_deref(), Some("pinned-1"));
 }

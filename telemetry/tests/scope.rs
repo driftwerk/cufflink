@@ -1,11 +1,13 @@
 mod support;
 
-use cufflink_telemetry::scope::{HANDLER, KIND, SERVICE, TENANT, VERSION};
+use cufflink_telemetry::scope::{HANDLER, KIND, REQUEST_ID, SERVICE, TENANT, VERSION};
 use cufflink_telemetry::{scopable_span, scoped_span, Kind, Scope, UNTRACED};
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use opentelemetry::Context;
 use serde_json::{json, Value};
-use support::{exported_by, log_attribute, log_scope, log_trace, pairs, span_scope, span_trace};
+use support::{
+    exported_by, log_attribute, log_scope, log_trace, pairs, span_attribute, span_scope, span_trace,
+};
 use tracing::{info, info_span, warn};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -74,6 +76,42 @@ fn a_span_outside_any_scope_carries_none() {
     ["deploy", "migrate"]
         .into_iter()
         .for_each(|name| assert_eq!(span_scope(exported.span(name)), [], "{name}"));
+}
+
+#[test]
+fn the_request_id_is_inherited_like_the_scope_and_answered_by_it() {
+    let exported = exported_by(|| {
+        let request = scopable_span!("request").entered();
+        request.record(REQUEST_ID, "req-1");
+        assert_eq!(Scope::current(), None);
+        list_notes().record_on(&request);
+        assert_eq!(
+            Scope::current(),
+            Some(list_notes().with_request_id("req-1"))
+        );
+        let _handler = scoped_span!("wasm_handler", list_notes()).entered();
+        info_span!("db.query").in_scope(|| info!("queried"));
+        let _replayed = scoped_span!("replayed", list_notes().with_request_id("req-2")).entered();
+        info!("replayed");
+    });
+
+    ["request", "wasm_handler", "db.query"]
+        .into_iter()
+        .for_each(|name| {
+            assert_eq!(
+                span_attribute(exported.span(name), REQUEST_ID).as_deref(),
+                Some("req-1"),
+                "{name}"
+            )
+        });
+    assert_eq!(
+        log_attribute(exported.log("queried"), REQUEST_ID).as_deref(),
+        Some("req-1")
+    );
+    assert_eq!(
+        log_attribute(exported.log("replayed"), REQUEST_ID).as_deref(),
+        Some("req-2")
+    );
 }
 
 #[test]
@@ -546,7 +584,6 @@ fn stdout_lines_keep_their_top_level_keys_and_event_fields() {
             http.method = %"GET",
             http.response.status_code = tracing::field::Empty,
             url.path = %"/svc/acme/notes/books",
-            request.id = tracing::field::Empty,
         );
         request.record("request.id", "req-1");
         list_notes().record_on(&request);
