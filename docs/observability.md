@@ -96,7 +96,7 @@ A log record exported over OTLP carries the trace id and the span id of the span
 
 ### One trace per message
 
-A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A message an event stream's reducer handles always starts a trace of its own and links to the publisher's: every open stream reduces the same message, so continuing the publisher's trace would add a span to it for each stream. The `sse_event` span covers the reducer alone, not the events' delivery to the client, and a reducer that fails or answers a state over its limit marks it as an error. An event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
+A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A message an event stream's reducer handles always starts a trace of its own and links to the publisher's: every open stream reduces the same message, so continuing the publisher's trace would add a span to it for each stream. The `sse_event` span covers the reducer alone, not the events' delivery to the client, and a reducer that fails or answers a state over its limit marks it as an error and leaves a [run record](#messages-schedules-and-jobs). An event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
 
 ### The request id
 
@@ -114,8 +114,8 @@ One id follows a request from the first hop to the last consumer: every span and
 | `subscription` | the message's `X-Request-Id`, checked by the same rule; minted when it is absent or malformed |
 | `schedule` | minted for each fire |
 | `worker_job` | for a route's or an after-hook's job, the message's `X-Request-Id`, checked; for a long-running job, the id it was enqueued under; minted when either is absent or malformed |
-| `sse_event` | the message's `X-Request-Id`, checked; none when it is absent or malformed |
-| `wasm_handler` of `on_migrate` | the deploy request's |
+| `sse_event` | the message's `X-Request-Id`, checked; minted when it is absent or malformed |
+| `on_migrate` | the deploy request's |
 
 **Outbound.** Every hop the platform makes writes `X-Request-Id` beside `traceparent` and `tracestate`, and every reader matches the name without regard to case:
 
@@ -225,8 +225,34 @@ A `failed` or `cancelled` record names its class in `error.type`, one of a close
 | `database`, `pool` | the database, or its connection pool |
 | `internal` | any other fault of the platform's |
 | `interrupted`, `cancelled` | a shutdown, a client that went away |
+| `enqueue` | a schedule fire whose job could not be enqueued |
+| `reducer_failed`, `state_over_limit` | an event stream's reducer that failed, or answered a state over its limit |
 
 `cufflink.error.message` is the platform's own text for the failure, cut to 512 bytes: the message the client received (`Internal database error`) or the execution's (`WASM execution timed out after 30s`). It is never a driver's error and never a guest's body. The detailed `Database error: …` lines stay error-level lines of their own, in the run's span and under its request id, because their text can hold row values.
+
+### Messages, schedules and jobs
+
+**Subscriptions.** A message its handler ran, a guest's or the platform's own (`delete_cascade`, `update_field`, `webhook`), leaves one record, emitted once the delivery is settled. It carries:
+
+| Attribute | Value |
+|-----------|-------|
+| `messaging.system` | `nats` |
+| `messaging.destination.name` | the message's subject |
+| `messaging.consumer.group.name` | the durable consumer |
+| `messaging.message.id` | the `Nats-Msg-Id` header, when the publisher set one |
+| `cufflink.delivery.attempt` | JetStream's delivered count |
+| `cufflink.answered.status` | the status the guest answered, when it answered |
+| `cufflink.delivery.dead_lettered` | `true` when the message was dead-lettered |
+
+The outcome is read from what the handler did, never from how the delivery is acknowledged. A guest that answers 500 under `ack = always` is acknowledged, and its record is `failed` with `error.type=500`. A guest that gives the message up (`terminal`) or asks for it later (`retry_after`) is `refused`. An answer the platform cannot read is `failed` with `error.type=invalid_answer`. A message the handler never started, because there was no capacity or the binary was stopping, leaves no record: its redelivery is its run. A payload that is not JSON is `refused`.
+
+**Schedules.** A fire that runs inline leaves one record with `cufflink.schedule.name`, `cufflink.schedule.fire_at` (RFC 3339) and `cufflink.schedule.catch_up`. A fire run as a job leaves none on the platform: its span carries `cufflink.job.id`, and the job's record on the worker is the fire's. A fire whose job cannot be enqueued is `failed` with `error.type=enqueue`. A superseded fire is not a run.
+
+**Worker jobs.** A job the worker ran leaves one record, on the worker, when the job ends. It carries `cufflink.job.kind` (`sync`, `async` or `long`), the deployment's version and commit, and for a long-running job `cufflink.job.id` and, when it was enqueued by a user, their `user.id`. A long-running job a schedule enqueued carries `cufflink.schedule.name`. A long-running job that runs out of attempts and is dead-lettered carries `cufflink.delivery.dead_lettered`. A job whose deployment is unknown, or whose identity does not match its deployment, is not a run of the guest and leaves no record: it stays the `cufflink_worker_job_identity_mismatch_total` counter and its warning.
+
+**Event streams.** A reduction leaves a record only when it fails: `failed`, with `error.type` `reducer_failed` or `state_over_limit`. A reduction that succeeds leaves its `sse_event` span alone.
+
+**`on_migrate`.** The hook runs in an `on_migrate` span under the deploy and leaves one record when it ends.
 
 ### Querying
 
