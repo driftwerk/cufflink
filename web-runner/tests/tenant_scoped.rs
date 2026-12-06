@@ -192,27 +192,29 @@ impl World {
         assert_eq!(status, 200, "{revoked}");
     }
 
-    async fn runner(&self) -> ChildProcess {
+    async fn runner(&self, ports: &str, events: &[(&str, &str)]) -> ChildProcess {
         let (apps, key_file) = (
             self.apps.path().to_string_lossy().to_string(),
             self.key_file.to_string_lossy().to_string(),
         );
+        let env: Vec<(&str, &str)> = [
+            ("WEB_TENANT", self.a.slug.as_str()),
+            ("PLATFORM_URL", self.platform.base_url.as_str()),
+            ("CUFFLINK_RUNNER_KEY_FILE", key_file.as_str()),
+            ("CUFFLINK_BASE_DOMAIN", BASE_DOMAIN),
+            ("CUFFLINK_PUBLIC_SCHEME", "http"),
+            ("APPS_DIR", apps.as_str()),
+            ("WEB_PORT_RANGE", ports),
+            ("WEB_STATUS_TOKEN", TOKEN),
+            ("RUST_LOG", "info,cufflink_web_runner=debug"),
+        ]
+        .into_iter()
+        .chain(events.iter().copied())
+        .collect();
         ChildProcess::spawn(
             Path::new(env!("CARGO_BIN_EXE_cufflink-web-runner")),
             "RUNNER_PORT",
-            &[
-                ("WEB_TENANT", self.a.slug.as_str()),
-                ("PLATFORM_URL", self.platform.base_url.as_str()),
-                ("CUFFLINK_RUNNER_KEY_FILE", key_file.as_str()),
-                ("NATS_URL", self.nats_url),
-                ("CUFFLINK_BASE_DOMAIN", BASE_DOMAIN),
-                ("CUFFLINK_PUBLIC_SCHEME", "http"),
-                ("APPS_DIR", apps.as_str()),
-                ("WEB_PORT_RANGE", "21020-21030"),
-                ("WEB_POLL_SECS", "1"),
-                ("WEB_STATUS_TOKEN", TOKEN),
-                ("RUST_LOG", "info,cufflink_web_runner=debug"),
-            ],
+            &env,
         )
         .await
     }
@@ -293,7 +295,12 @@ async fn a_tenant_scoped_runner_serves_its_tenant_from_the_runner_api_alone() {
         .await;
     assert_eq!(status, 200, "{body}");
     let first_key = w.rotate_key().await;
-    let mut runner = w.runner().await;
+    let mut runner = w
+        .runner(
+            "21020-21030",
+            &[("NATS_URL", w.nats_url), ("WEB_POLL_SECS", "1")],
+        )
+        .await;
     until_ready(&runner, 200).await;
 
     let served = served_marker(&runner, &w.a, "a-1").await;
@@ -382,5 +389,54 @@ async fn a_tenant_scoped_runner_serves_its_tenant_from_the_runner_api_alone() {
             .is_some_and(|status| status.success()),
         "the runner stops cleanly; its output:\n{}",
         runner.output_tail()
+    );
+}
+
+#[tokio::test]
+async fn a_runner_with_deploy_events_off_converges_by_reconcile_alone() {
+    let Some(w) = World::start().await else {
+        return;
+    };
+    w.deploy(&w.a, bundle("a-1")).await;
+    w.rotate_key().await;
+    let nats = std::net::TcpListener::bind("127.0.0.1:0").expect("a port no NATS answers on");
+    nats.set_nonblocking(true).expect("nonblocking");
+    let nats_url = format!("nats://{}", nats.local_addr().expect("its address"));
+    let mut runner = w
+        .runner(
+            "21060-21070",
+            &[
+                ("WEB_EVENTS", "off"),
+                ("WEB_RECONCILE_SECS", "1"),
+                ("NATS_URL", nats_url.as_str()),
+            ],
+        )
+        .await;
+    until_ready(&runner, 200).await;
+    served_marker(&runner, &w.a, "a-1").await;
+
+    w.deploy(&w.a, bundle("a-2")).await;
+    let released = Instant::now();
+    served_marker(&runner, &w.a, "a-2").await;
+    assert!(
+        released.elapsed() < Duration::from_secs(20),
+        "the release lands within a reconcile and a start: {:?}",
+        released.elapsed()
+    );
+    assert_eq!(runner.status("/_cufflink/ready").await, Some(200));
+
+    runner.sigterm();
+    assert!(
+        runner
+            .wait_exit(Duration::from_secs(30))
+            .await
+            .is_some_and(|status| status.success()),
+        "the runner stops cleanly; its output:\n{}",
+        runner.output_tail()
+    );
+    assert_eq!(
+        nats.accept().map(|_| ()).map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::WouldBlock),
+        "the runner never connected to NATS_URL"
     );
 }

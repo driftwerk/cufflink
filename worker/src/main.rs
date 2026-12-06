@@ -220,7 +220,7 @@ async fn run() -> eyre::Result<()> {
     let finished = shutdown::finish(
         &shutdown,
         &[("tasks", shutdown::drained(tasks))],
-        nats_conn::flush_and_drain(&nats),
+        Some(nats_conn::flush_and_drain(&nats)),
     )
     .await;
     startup_failed.map_or(finished, Err)

@@ -3,8 +3,8 @@ use super::cgroup::CgroupLimit;
 use super::ledger::Limits;
 use crate::policy::PolicyMode;
 use cufflink_db::Vars;
+use cufflink_settings::Switch;
 use eyre::{eyre, Result};
-use std::str::FromStr;
 use std::time::Duration;
 
 const MIB: usize = 1024 * 1024;
@@ -53,24 +53,6 @@ pub struct WaitRelease {
     pub after: Duration,
     pub max_parked: usize,
     pub max_parked_per_service: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Switch {
-    On,
-    Off,
-}
-
-impl FromStr for Switch {
-    type Err = String;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value.trim() {
-            "on" => Ok(Switch::On),
-            "off" => Ok(Switch::Off),
-            other => Err(format!("expected on or off, not {other:?}")),
-        }
-    }
 }
 
 impl WaitRelease {
