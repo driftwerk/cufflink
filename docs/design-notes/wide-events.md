@@ -656,14 +656,13 @@ pub fn debug_with(msg: &str, fields: &[(&str, event::Value<'_>)]);
   on.
 - `error_code(code)` sets `cufflink.error.code`, the one `cufflink.`
   attribute a guest may write. It goes through `cufflink_event_set` under
-  that key. `Fields` admits that key on a run's event alone, never on a log
-  line, and only with a value matching `[a-z0-9_.]{1,64}`
-  (`event::is_error_code`); any other value is dropped (reason `value`).
-  `set` and `extend` send no key that `check_key` refuses, and it refuses
-  `cufflink.error.code` as reserved, so `error_code` is the one call that
-  writes it. A guest that calls the import by hand can write it too, under
-  the same syntax: the code is the guest's own either way. The code does
-  not count toward the 48 keys.
+  that key. `Fields` admits that key on a run's event alone, and only with
+  a value matching `[a-z0-9_.]{1,64}` (`event::is_error_code`); any other
+  value is dropped (reason `value`). `set("cufflink.error.code", …)`
+  therefore acts as `error_code` does, which is harmless: the value can
+  only be a code of that syntax. Every other `cufflink.` key reaches the
+  host and is refused there as `reserved`, and counted. On a log line the
+  key is `reserved` too. The code does not count toward the 48 keys.
 - `extend` sends one host call for many fields.
 - `run_headers()` is what a guest passes as the `headers` of the outbox rows
   it enqueues in its own transaction (7.3). Off a run it is empty.
