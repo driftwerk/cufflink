@@ -338,6 +338,7 @@ mod tests {
                             crate::errors::PlatformError::Execution {
                                 class: cufflink_telemetry::run::ErrorClass::Trap,
                                 message: "WASM execution error: WASM trap: unreachable".into(),
+                                unanswered: None,
                             }
                             .into_response(),
                         )

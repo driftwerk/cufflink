@@ -11,7 +11,7 @@ use crate::nats_manager::pump::{
 use crate::nats_manager::reconciler::{DesiredLoop, RunningLoop, Served, WorkSpec};
 use crate::nats_manager::subjects::{is_valid_publish_subject, PLATFORM_INBOX_PREFIX};
 use crate::registry::ServiceIdentity;
-use crate::router::guest_response;
+use crate::router::{execution_message, guest_response};
 use crate::runs::{record_commit, Ended, Running};
 use crate::schedules::work::ScheduleWork;
 use crate::shutdown::DrainOutcome;
@@ -508,32 +508,27 @@ pub(crate) enum HandlerFailure {
 }
 
 impl HandlerFailure {
-    fn unanswered(error: ExecutionError, what: &str, at_hard_deadline: bool) -> Self {
+    fn unanswered(error: ExecutionError, at_hard_deadline: bool) -> Self {
         let ended = Ended::unanswered(&error, at_hard_deadline);
-        let report = |error: ExecutionError| match error {
-            ExecutionError::DeadlineExceeded { budget } => {
-                eyre::eyre!("WASM {what} handler timed out after {}s", budget.as_secs())
-            }
-            other => eyre::eyre!("WASM execution error: {other}"),
-        };
+        let message = execution_message("WASM", &error);
         match error {
-            ExecutionError::Undelivered { reason, answer } => Self::Settled {
+            ExecutionError::Undelivered { answer, .. } => Self::Settled {
                 answer,
                 ended,
-                reason,
+                reason: message,
             },
             ExecutionError::Overloaded { retry_after, .. } => Self::Deferred {
                 after: retry_after,
                 ended,
-                reason: report(error),
+                reason: eyre::eyre!(message),
             },
-            ExecutionError::NotStarted => Self::NotStarted(report(error)),
+            ExecutionError::NotStarted => Self::NotStarted(eyre::eyre!(message)),
             error if error.interrupted_by_shutdown(at_hard_deadline) => {
-                Self::Interrupted(report(error))
+                Self::Interrupted(eyre::eyre!(message))
             }
-            error => Self::Failed {
+            _ => Self::Failed {
                 ended,
-                reason: report(error),
+                reason: eyre::eyre!(message),
             },
         }
     }
@@ -569,7 +564,7 @@ impl HandlerFailure {
 
     fn reply(&self) -> String {
         match self {
-            HandlerFailure::Settled { reason, .. } => format!("WASM execution error: {reason}"),
+            HandlerFailure::Settled { reason, .. } => reason.clone(),
             HandlerFailure::Interrupted(reason)
             | HandlerFailure::NotStarted(reason)
             | HandlerFailure::Failed { reason, .. }
@@ -848,11 +843,10 @@ pub(crate) async fn run_handler(
     state: &Arc<AppState>,
     run: Run<'_>,
 ) -> Result<GuestOutput, HandlerFailure> {
-    let (tenant_slug, service_name, handler_name, what) = (
+    let (tenant_slug, service_name, handler_name) = (
         run.identity.tenant_slug.as_str(),
         run.identity.service_name.as_str(),
         run.handler,
-        run.kind.as_str(),
     );
     let wasm_engine = state
         .wasm_engine
@@ -916,9 +910,7 @@ pub(crate) async fn run_handler(
             },
         )
         .await
-        .map_err(|error| {
-            HandlerFailure::unanswered(error, what, state.shutdown.hard_deadline_reached())
-        })
+        .map_err(|error| HandlerFailure::unanswered(error, state.shutdown.hard_deadline_reached()))
 }
 
 fn reply_inbox(headers: Option<&HeaderMap>) -> Option<String> {
@@ -1500,13 +1492,7 @@ mod delivery_tests {
         let ran = |settled, answered| Ended::Ran { settled, answered };
         let rpc = |text: &str| HandlerOutcome::Rpc(Ok(output(text)));
         let failed = |class, message: &str| Ended::failed(class, Some(message.into()));
-        let unanswered = |error| {
-            HandlerOutcome::Rpc(Err(HandlerFailure::unanswered(
-                error,
-                "subscription",
-                false,
-            )))
-        };
+        let unanswered = |error| HandlerOutcome::Rpc(Err(HandlerFailure::unanswered(error, false)));
         let cases = [
             (rpc(r#"{"ok":true}"#), ran(Settled::Handled, Some(200))),
             (
@@ -1585,7 +1571,6 @@ mod delivery_tests {
             ExecutionError::DeadlineExceeded {
                 budget: Duration::from_secs(30),
             },
-            "subscription",
             false,
         );
         assert_eq!(
@@ -1598,8 +1583,8 @@ mod delivery_tests {
         );
         assert_eq!(
             timed_out.reply(),
-            "WASM subscription handler timed out after 30s",
-            "its caller is answered as it always was"
+            "WASM execution timed out after 30s",
+            "its caller is answered in the words its run records"
         );
         let answered_500 = rpc(r#"{"__status":500,"__body":{}}"#);
         assert_eq!(answered_500.outcome(AckMode::Always), Outcome::Ok);
@@ -1668,11 +1653,22 @@ mod delivery_tests {
                         delivery,
                     }),
                 },
-                "subscription",
                 false,
             )
         };
         assert_eq!(failure(200, None).outcome(), Outcome::Ok);
+        assert_eq!(
+            failure(200, None).ended(),
+            Ended::failed(
+                ErrorClass::Runtime,
+                Some("WASM execution error: past the cap".into())
+            ),
+            "a delivery its answer settles is still a run whose answer never arrived"
+        );
+        assert_eq!(
+            failure(200, None).reply(),
+            "WASM execution error: past the cap"
+        );
         assert!(matches!(
             failure(503, None).outcome(),
             Outcome::Retry { .. }

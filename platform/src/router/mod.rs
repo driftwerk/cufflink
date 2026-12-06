@@ -114,6 +114,7 @@ pub(crate) fn map_execution_error(subject: &str, err: ExecutionError) -> Platfor
         err => PlatformError::Execution {
             class: err.class(),
             message: execution_message(subject, &err),
+            unanswered: Some(Box::new(err)),
         },
     }
 }

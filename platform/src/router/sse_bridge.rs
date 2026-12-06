@@ -344,7 +344,7 @@ impl Reducer {
             },
         )
         .await
-        .map_err(Unreduced::from)?;
+        .map_err(|error| Unreduced::stopped(&error, self.state.shutdown.hard_deadline_reached()))?;
         drop(held);
         Reduction::read(output).map_err(Unreduced::Failed)
     }
@@ -357,21 +357,10 @@ enum Unreduced {
     Failed(String),
 }
 
-impl From<PlatformError> for Unreduced {
-    fn from(error: PlatformError) -> Self {
-        let ended = match &error {
-            PlatformError::Execution {
-                class: ErrorClass::Interrupted,
-                ..
-            } => Ended::interrupted(),
-            PlatformError::Execution {
-                class: ErrorClass::Cancelled,
-                ..
-            } => Ended::Cancelled,
-            _ => return Self::Failed(error.to_string()),
-        };
+impl Unreduced {
+    fn stopped(error: &PlatformError, at_hard_deadline: bool) -> Self {
         Self::Stopped {
-            ended,
+            ended: Ended::errored(error, at_hard_deadline),
             reason: error.to_string(),
         }
     }
@@ -1026,32 +1015,59 @@ mod tests {
     }
 
     #[test]
-    fn a_reduction_the_platform_stopped_is_not_the_reducers_failure() {
+    fn a_reduction_the_platform_stopped_ends_as_any_run_it_stops() {
+        use crate::router::map_execution_error;
         use crate::telemetry::support::log_attribute;
-        let execution = |class| PlatformError::Execution {
-            class,
-            message: "WASM execution aborted: platform is shutting down".into(),
+        use crate::wasm_runtime::ExecutionError;
+        let deadline = || ExecutionError::DeadlineExceeded {
+            budget: Duration::from_secs(5),
         };
-        assert!(matches!(
-            Unreduced::from(execution(ErrorClass::Trap)),
-            Unreduced::Failed(_)
-        ));
-        for (class, outcome, error_type) in [
-            (ErrorClass::Interrupted, "cancelled", "interrupted"),
-            (ErrorClass::Cancelled, "cancelled", "cancelled"),
-        ] {
+        let stopped = |error, at_hard_deadline| {
             let mut state = json!({"seen": 0});
             let exported = reduced_under_a_request(
                 &message("{}"),
                 &mut state,
-                Err(Unreduced::from(execution(class))),
+                Err(Unreduced::stopped(
+                    &map_execution_error("WASM", error),
+                    at_hard_deadline,
+                )),
             );
             assert_eq!(state, json!({"seen": 0}));
+            exported
+        };
+        assert!(stopped(ExecutionError::NotStarted, false).runs().is_empty());
+        for (error, at_hard_deadline, outcome, error_type, severity) in [
+            (
+                ExecutionError::ShuttingDown,
+                false,
+                "cancelled",
+                "interrupted",
+                "INFO",
+            ),
+            (
+                ExecutionError::Cancelled,
+                false,
+                "cancelled",
+                "cancelled",
+                "INFO",
+            ),
+            (deadline(), true, "cancelled", "interrupted", "INFO"),
+            (deadline(), false, "failed", "deadline_exceeded", "ERROR"),
+            (
+                ExecutionError::Trap("unreachable".into()),
+                false,
+                "failed",
+                "trap",
+                "ERROR",
+            ),
+        ] {
+            let exported = stopped(error, at_hard_deadline);
             let run = exported.run();
-            assert_eq!(run.severity_text(), Some("INFO"));
+            assert_eq!(run.severity_text(), Some(severity), "{error_type}");
             assert_eq!(
                 log_attribute(run, "cufflink.outcome").as_deref(),
-                Some(outcome)
+                Some(outcome),
+                "{error_type}"
             );
             assert_eq!(
                 log_attribute(run, "error.type").as_deref(),

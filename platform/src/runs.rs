@@ -1,3 +1,4 @@
+use crate::errors::PlatformError;
 use crate::router::{execution_message, guest_response};
 use crate::wasm_runtime::{Answer, ExecutionError, GuestOutput};
 use cufflink_telemetry::run::{ErrorClass, Failure, RunEnd, RunEvent, Settled};
@@ -95,27 +96,32 @@ impl Ended {
     /// The one reading of an execution error as the end of a run, whatever
     /// kind of run it ended, in the words a request's client receives.
     pub fn unanswered(error: &ExecutionError, at_hard_deadline: bool) -> Self {
-        let message = || execution_message("WASM", error);
-        match error {
-            ExecutionError::NotStarted => Self::NotStarted,
-            ExecutionError::Cancelled => Self::Cancelled,
-            ExecutionError::Undelivered {
-                answer: Some(answer),
-                ..
-            } => Self::answered(answer),
-            ExecutionError::Overloaded { .. } => Self::Overloaded {
-                class: error.class(),
-                message: message(),
-            },
-            error if error.interrupted_by_shutdown(at_hard_deadline) => Self::interrupted(),
-            error => Self::failed(error.class(), Some(message())),
+        Self::stopped(error, execution_message("WASM", error), at_hard_deadline)
+    }
+
+    /// How a run answered with a platform error ended: by the execution error
+    /// that stopped it, when one did, and otherwise as the error fails a
+    /// request.
+    pub fn errored(error: &PlatformError, at_hard_deadline: bool) -> Self {
+        let (class, message) = error.failure();
+        match (error.unanswered(), message) {
+            (Some(unanswered), Some(message)) => {
+                Self::stopped(unanswered, message, at_hard_deadline)
+            }
+            (_, message) => Self::failed(class, message),
         }
     }
 
-    pub fn of(run: &Result<GuestOutput, ExecutionError>, at_hard_deadline: bool) -> Self {
-        match run {
-            Ok(output) => Self::output(output),
-            Err(error) => Self::unanswered(error, at_hard_deadline),
+    fn stopped(error: &ExecutionError, message: String, at_hard_deadline: bool) -> Self {
+        match error {
+            ExecutionError::NotStarted => Self::NotStarted,
+            ExecutionError::Cancelled => Self::Cancelled,
+            ExecutionError::Overloaded { .. } => Self::Overloaded {
+                class: error.class(),
+                message,
+            },
+            error if error.interrupted_by_shutdown(at_hard_deadline) => Self::interrupted(),
+            error => Self::failed(error.class(), Some(message)),
         }
     }
 
@@ -187,12 +193,6 @@ impl Running {
     pub fn finish(mut self, end: RunEnd) {
         self.abandoned = None;
         self.event.clone().finish(end);
-    }
-
-    /// Finishes a run a Rust panic stopped, where the panic is caught before
-    /// the run is dropped.
-    pub fn panicked(self) {
-        self.finish(panicked());
     }
 }
 
@@ -319,23 +319,18 @@ mod tests {
             unanswered(ExecutionError::ShuttingDown),
             Ended::interrupted()
         );
-        assert_eq!(
-            unanswered(ExecutionError::Undelivered {
-                reason: "the answer is over its cap".into(),
-                answer: Some(answer(422, None)),
-            }),
-            ran(Settled::Handled, Some(422))
-        );
-        assert_eq!(
-            unanswered(ExecutionError::Undelivered {
-                reason: "the answer is over its cap".into(),
-                answer: None,
-            }),
-            Ended::failed(
-                ErrorClass::Runtime,
-                Some("WASM execution error: the answer is over its cap".into())
-            )
-        );
+        for answer in [Some(answer(200, None)), Some(answer(422, None)), None] {
+            assert_eq!(
+                unanswered(ExecutionError::Undelivered {
+                    reason: "the answer is over its cap".into(),
+                    answer,
+                }),
+                Ended::failed(
+                    ErrorClass::Runtime,
+                    Some("WASM execution error: the answer is over its cap".into())
+                )
+            );
+        }
         assert_eq!(
             unanswered(ExecutionError::Trap("unreachable".into())),
             Ended::failed(
@@ -354,6 +349,90 @@ mod tests {
             )
         );
         assert_eq!(Ended::unanswered(&deadline, true), Ended::interrupted());
+    }
+
+    #[test]
+    fn a_platform_error_ends_its_run_by_the_execution_error_it_carries() {
+        let errored = |error: ExecutionError, at_hard_deadline| {
+            Ended::errored(
+                &crate::router::map_execution_error("Hook", error),
+                at_hard_deadline,
+            )
+        };
+        let deadline = || ExecutionError::DeadlineExceeded {
+            budget: Duration::from_secs(30),
+        };
+        assert_eq!(
+            errored(ExecutionError::NotStarted, false),
+            Ended::NotStarted
+        );
+        assert_eq!(errored(ExecutionError::Cancelled, false), Ended::Cancelled);
+        assert_eq!(
+            errored(ExecutionError::ShuttingDown, false),
+            Ended::interrupted()
+        );
+        assert_eq!(errored(deadline(), true), Ended::interrupted());
+        assert_eq!(
+            errored(deadline(), false),
+            Ended::failed(
+                ErrorClass::DeadlineExceeded,
+                Some("Hook execution timed out after 30s".into())
+            )
+        );
+        assert_eq!(
+            errored(ExecutionError::Trap("unreachable".into()), false),
+            Ended::failed(
+                ErrorClass::Trap,
+                Some("Hook execution error: WASM trap: unreachable".into())
+            )
+        );
+        assert_eq!(
+            errored(
+                ExecutionError::Overloaded {
+                    reason: crate::wasm_runtime::budget::Reason::Memory,
+                    retry_after: Duration::from_secs(1),
+                    ran: true,
+                },
+                false
+            )
+            .end(Settlement::Settled),
+            RunEnd::Delivery {
+                settled: Settled::Failed {
+                    class: ErrorClass::Status(503),
+                    message: Some(
+                        "guest capacity exhausted while the request ran; it may have been \
+                         partly applied"
+                            .into()
+                    ),
+                },
+                answered: None,
+                dead_lettered: false,
+            }
+        );
+        assert_eq!(
+            Ended::errored(
+                &PlatformError::Execution {
+                    class: ErrorClass::DeadlineExceeded,
+                    message: "WASM worker execution timed out".into(),
+                    unanswered: None,
+                },
+                true
+            ),
+            Ended::failed(
+                ErrorClass::DeadlineExceeded,
+                Some("WASM worker execution timed out".into())
+            )
+        );
+        assert_eq!(
+            Ended::errored(
+                &PlatformError::Internal("WASM runtime not available".into()),
+                false
+            ),
+            Ended::failed(
+                ErrorClass::Internal,
+                Some("WASM runtime not available".into())
+            )
+        );
     }
 
     #[test]
@@ -387,10 +466,9 @@ mod tests {
                 panic!("the platform panics");
             });
             assert!(unwound.is_err());
-            Running::new(RunEvent::new(tracing::info_span!("caught"))).panicked();
         });
         let records = exported.runs();
-        assert_eq!(records.len(), 2);
+        assert_eq!(records.len(), 1);
         for record in records {
             assert_eq!(record.severity_text(), Some("ERROR"));
             for (name, value) in [
@@ -408,6 +486,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_run_a_panic_unwinds_through_is_a_failure_though_its_caller_catches_the_panic() {
+        use crate::telemetry::support::{exported_by, log_attribute};
+        use futures_util::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        async fn panics() {
+            panic!("the platform panics");
+        }
+        let migrated = async {
+            let run = Running::new(RunEvent::new(tracing::info_span!("on_migrate")));
+            panics().await;
+            run.finish(RunEnd::Reduced);
+        };
+        let exported = exported_by(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            assert!(runtime
+                .block_on(AssertUnwindSafe(migrated).catch_unwind())
+                .is_err());
+        });
+        let run = exported.run();
+        assert_eq!(
+            log_attribute(run, "cufflink.outcome").as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            log_attribute(run, "error.type").as_deref(),
+            Some("internal")
+        );
     }
 
     #[test]

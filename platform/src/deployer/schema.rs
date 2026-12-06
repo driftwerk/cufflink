@@ -19,16 +19,13 @@ use crate::schema_manager::migrate_exec::MigrationRef;
 use crate::schema_manager::sql_migrations::{self, MigrationsReport};
 use crate::tenant_sessions::{Purpose, ServiceSessions};
 use crate::AppState;
-use axum::http::StatusCode;
-use cufflink_telemetry::run::{ErrorClass, RunEvent};
+use cufflink_telemetry::run::RunEvent;
 use cufflink_telemetry::{scoped_span, Kind};
 use cufflink_types::manifest::validate::folded;
 use cufflink_types::{HistoryMode, SchemaDiff};
-use futures_util::FutureExt;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use tracing::{info, Instrument};
 use uuid::Uuid;
@@ -541,7 +538,7 @@ async fn migrate(state: &Arc<AppState>, hook: &Hook<'_>, body: Value) -> Platfor
     );
     let run = Running::new(RunEvent::new(span.clone()));
     record_commit(run.event(), hook.service.commit_hash.as_deref());
-    let caught = AssertUnwindSafe(crate::router::crud::execute_hook_as(
+    let ran = crate::router::crud::execute_hook_as(
         crate::wasm_runtime::InvocationKind::OnMigrate,
         crate::wasm_runtime::Class::Committed,
         state,
@@ -550,36 +547,17 @@ async fn migrate(state: &Arc<AppState>, hook: &Hook<'_>, body: Value) -> Platfor
         body,
         None,
         None,
-    ))
-    .catch_unwind()
+    )
     .instrument(span)
     .await;
-    let ran = match caught {
-        Ok(ran) => ran,
-        Err(panic) => {
-            run.panicked();
-            std::panic::resume_unwind(panic)
-        }
-    };
-    let ended = ran.as_ref().map_or_else(unmigrated, |_| Ended::handled());
+    let ended = ran.as_ref().map_or_else(
+        |error| Ended::errored(error, state.shutdown.hard_deadline_reached()),
+        |_| Ended::handled(),
+    );
     run.finish(ended.end(Settlement::Settled));
     ran.map(drop).map_err(|e| {
         PlatformError::SchemaMigration(format!("on_migrate hook '{}' failed: {}", hook.name, e))
     })
-}
-
-fn unmigrated(error: &PlatformError) -> Ended {
-    match error {
-        PlatformError::Execution { class, message } => Ended::failed(*class, Some(message.clone())),
-        PlatformError::RetryLater { message, .. } => Ended::failed(
-            ErrorClass::Status(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
-            Some(message.clone()),
-        ),
-        PlatformError::Internal(message) => {
-            Ended::failed(ErrorClass::Internal, Some(message.clone()))
-        }
-        _ => Ended::failed(ErrorClass::Runtime, None),
-    }
 }
 
 fn applied_before(error: PlatformError, report: Option<&MigrationsReport>) -> PlatformError {
@@ -624,17 +602,23 @@ mod tests {
 
     #[test]
     fn an_on_migrate_hook_that_failed_names_what_stopped_it_and_never_the_guests_words() {
+        use crate::wasm_runtime::ExecutionError;
+        use cufflink_telemetry::run::ErrorClass;
         let failed = |class, message: &str| Ended::failed(class, Some(message.into()));
         for (error, ended) in [
             (
-                PlatformError::Execution {
-                    class: ErrorClass::Trap,
-                    message: "Hook execution error: WASM trap: unreachable".into(),
-                },
+                crate::router::map_execution_error(
+                    "Hook",
+                    ExecutionError::Trap("unreachable".into()),
+                ),
                 failed(
                     ErrorClass::Trap,
                     "Hook execution error: WASM trap: unreachable",
                 ),
+            ),
+            (
+                crate::router::map_execution_error("Hook", ExecutionError::ShuttingDown),
+                Ended::interrupted(),
             ),
             (
                 crate::router::retry_later(std::time::Duration::from_secs(1), false),
@@ -649,10 +633,10 @@ mod tests {
             ),
             (
                 PlatformError::Validation("Hook error: loan 42 is still out".into()),
-                Ended::failed(ErrorClass::Runtime, None),
+                Ended::failed(ErrorClass::Status(422), None),
             ),
         ] {
-            assert_eq!(unmigrated(&error), ended, "{error}");
+            assert_eq!(Ended::errored(&error, false), ended, "{error}");
         }
     }
 

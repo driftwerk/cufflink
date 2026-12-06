@@ -11,7 +11,7 @@ use cufflink_platform::nats_manager::pump::{
 use cufflink_platform::repo::deployments::{execution_context, ExecutionContext};
 use cufflink_platform::repo::wasm_jobs::{self, Claim, Failure, Fence, Fenced, Requeue, WasmJob};
 use cufflink_platform::router::jobs::state::{
-    classify, decide_job, inspect, Attempt, Inspection, JobDecision, JobErrorClass,
+    classify, decide_job, inspect, Attempt, Classified, Inspection, JobDecision, JobErrorClass,
 };
 use cufflink_platform::router::jobs::{count_transition, dead_letter, fail_lost, JOB_RETENTION};
 use cufflink_platform::runs::{Ended, Ending, Running, Settlement};
@@ -470,13 +470,16 @@ impl LongJobs {
                 },
             )
             .await;
-        let at_hard_deadline = self.app_state.shutdown.hard_deadline_reached();
-        let ended = Ended::of(&run, at_hard_deadline);
-        let (attempt, hold) = classify(
+        let Classified {
+            attempt,
+            hold,
+            ended,
+        } = classify(
             run,
             job,
-            at_hard_deadline,
+            self.app_state.shutdown.hard_deadline_reached(),
             self.wasm_engine.capacity_deferrals_allowed(),
+            |refused| self.wasm_engine.refusal(refused, true),
         );
         Attempted {
             attempt,

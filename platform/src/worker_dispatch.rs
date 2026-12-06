@@ -160,6 +160,7 @@ pub async fn execute_on_worker(
     .map_err(|_| PlatformError::Execution {
         class: cufflink_telemetry::run::ErrorClass::DeadlineExceeded,
         message: "WASM worker execution timed out".into(),
+        unanswered: None,
     })?
     .map_err(|e| PlatformError::Internal(format!("NATS request failed: {}", e)))?;
 

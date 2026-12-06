@@ -1,3 +1,4 @@
+use crate::wasm_runtime::ExecutionError;
 use axum::{
     http::{header::RETRY_AFTER, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -62,7 +63,11 @@ pub enum PlatformError {
     Internal(String),
 
     #[error("Internal error: {message}")]
-    Execution { class: ErrorClass, message: String },
+    Execution {
+        class: ErrorClass,
+        message: String,
+        unanswered: Option<Box<ExecutionError>>,
+    },
 
     #[error(transparent)]
     Database(#[from] tokio_postgres::Error),
@@ -91,7 +96,52 @@ impl From<cufflink_types::openapi::OpenApiError> for PlatformError {
 
 impl IntoResponse for PlatformError {
     fn into_response(self) -> Response {
-        let (status, message) = match &self {
+        let (status, message) = self.answer();
+        let body = json!({ "error": message });
+        let mut response = (status, Json(body)).into_response();
+        if let PlatformError::RetryLater { after, .. } = &self {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(*after)));
+        }
+        if let Some(class) = self.class(status) {
+            response.extensions_mut().insert(Failure {
+                class,
+                message: message.clone(),
+            });
+        }
+        response
+            .extensions_mut()
+            .insert(PlatformErrorBody { status, message });
+        response
+    }
+}
+
+impl PlatformError {
+    /// The execution error that stopped the run this error answers for.
+    pub fn unanswered(&self) -> Option<&ExecutionError> {
+        match self {
+            PlatformError::Execution { unanswered, .. } => unanswered.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// What a run answered with this error failed of: the class the error
+    /// names, or else its status, and the platform's words for it, never the
+    /// words of a refusal, which are its caller's or its guest's.
+    pub fn failure(&self) -> (ErrorClass, Option<String>) {
+        let (status, message) = self.answer();
+        match self.class(status) {
+            Some(class) => (class, Some(message)),
+            None => (
+                ErrorClass::Status(status.as_u16()),
+                status.is_server_error().then_some(message),
+            ),
+        }
+    }
+
+    fn answer(&self) -> (StatusCode, String) {
+        match self {
             PlatformError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
             PlatformError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
             PlatformError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
@@ -141,29 +191,9 @@ impl IntoResponse for PlatformError {
                 tracing::error!("Internal error: {:?}", e);
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into())
             }
-        };
-
-        let body = json!({ "error": message });
-        let mut response = (status, Json(body)).into_response();
-        if let PlatformError::RetryLater { after, .. } = &self {
-            response
-                .headers_mut()
-                .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(*after)));
         }
-        if let Some(class) = self.class(status) {
-            response.extensions_mut().insert(Failure {
-                class,
-                message: message.clone(),
-            });
-        }
-        response
-            .extensions_mut()
-            .insert(PlatformErrorBody { status, message });
-        response
     }
-}
 
-impl PlatformError {
     fn class(&self, status: StatusCode) -> Option<ErrorClass> {
         match self {
             PlatformError::Execution { class, .. } => Some(*class),
@@ -329,6 +359,7 @@ mod tests {
             failure(PlatformError::Execution {
                 class: ErrorClass::Trap,
                 message: "WASM execution error: WASM trap: unreachable".into(),
+                unanswered: None,
             }),
             failed(
                 ErrorClass::Trap,
@@ -352,6 +383,7 @@ mod tests {
             PlatformError::Execution {
                 class: ErrorClass::DeadlineExceeded,
                 message: "WASM execution timed out after 30s".into(),
+                unanswered: None,
             }
             .to_string(),
             "Internal error: WASM execution timed out after 30s"
