@@ -4,6 +4,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::post;
 use axum::Router;
+use cufflink_types::event::attribute;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue};
@@ -17,7 +18,13 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 const EXPORT_EVERY_MS: &str = "50";
-const SCOPE_PREFIX: &str = "cufflink.";
+const SCOPE: [&str; 5] = [
+    attribute::TENANT,
+    attribute::SERVICE,
+    attribute::VERSION,
+    attribute::HANDLER,
+    attribute::KIND,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Signal {
@@ -37,7 +44,7 @@ impl Signal {
     pub fn scope(&self) -> Vec<(&str, &str)> {
         self.attributes
             .iter()
-            .filter(|(name, _)| name.starts_with(SCOPE_PREFIX))
+            .filter(|(name, _)| SCOPE.contains(&name.as_str()))
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .collect()
     }
@@ -287,6 +294,7 @@ mod tests {
                         attributes: vec![
                             string("cufflink.tenant", "acme"),
                             string("cufflink.service", "notes"),
+                            string("cufflink.outcome", "failed"),
                             string("http.method", "GET"),
                         ],
                         status: Some(Status {
