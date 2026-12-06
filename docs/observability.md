@@ -198,7 +198,7 @@ The record is a log record of target `cufflink::run`, `cufflink_event="run"` in 
 | `cufflink.event` | `cufflink_event` | `run` |
 | the [scope](#the-scope) | `service_namespace`, `service_name`, `service_version`, `cufflink_handler`, `cufflink_kind` | as every scoped record carries it. A run that resolved no service carries none |
 | `cufflink.outcome` | `cufflink_outcome` | `ok`, `refused`, `failed` or `cancelled` |
-| `cufflink.duration_ms` | `cufflink_duration_ms` | from the run's start to its end, to the microsecond |
+| `cufflink.duration_ms` | `cufflink_duration_ms` | from the run's start to its end, to the microsecond. A request ends when its answer is ready; a message, fire or job ends when its handler answers or fails, before its delivery is settled |
 | `request.id` | `request_id` | [the request id](#the-request-id) |
 | trace id, span id | `trace_id`, `span_id` | the root span's, so the record opens its trace |
 | `cufflink.commit` | `cufflink_commit` | the commit the deployment named; absent when it named none |
@@ -234,7 +234,7 @@ A token's email, name and other identifying claims are never recorded: a manifes
 |---------|-------|-------|
 | `ok` | info | the work was done |
 | `refused` | info | the run declined the work: a 4xx, a message given up or put off by its handler, a payload the handler does not take |
-| `failed` | error | the run could not do the work: a 5xx, a trap, a timeout, a database fault |
+| `failed` | error | the run could not do the work: a 5xx, a trap, a timeout, a database fault, a panic of the platform's |
 | `cancelled` | info | the run was stopped before it ended: its client went away, or the binary shut down |
 
 The level is the record's severity, so Loki's `detected_level` and `cufflink logs --level` follow it. A `failed` run's root span has the status `ERROR`.
@@ -246,15 +246,15 @@ A `failed` or `cancelled` record names its class in `error.type`, one of a close
 | `error.type` | From |
 |--------------|------|
 | `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
-| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | the guest's execution |
+| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | the guest's execution: a trap, its memory limit, its deadline, or another fault of the run. `runtime` is also a platform handler's failure |
 | `invalid_answer` | a guest answer the platform cannot read |
 | `database`, `pool` | the database, or its connection pool |
-| `internal` | any other fault of the platform's |
+| `internal` | any other fault of the platform's, a Rust panic in the run included |
 | `interrupted`, `cancelled` | a shutdown, a client that went away |
 | `enqueue` | a schedule fire whose job could not be enqueued |
 | `reducer_failed`, `state_over_limit` | an event stream's reducer that failed, or answered a state over its limit |
 
-`cufflink.error.message` is the platform's own text for the failure, cut to 512 bytes: the message the client received (`Internal database error`) or the execution's (`WASM execution timed out after 30s`). It is never a driver's error and never a guest's body. The detailed `Database error: …` lines stay error-level lines of their own, in the run's span and under its request id, because their text can hold row values.
+`cufflink.error.message` is the platform's own text for the failure, cut to 512 bytes: the message the client received (`Internal database error`) or the execution's (`WASM execution timed out after 30s`). Every kind of run reads an execution error in the same words. It is never a driver's error and never a guest's body. The detailed `Database error: …` lines stay error-level lines of their own, in the run's span and under its request id, because their text can hold row values. So do the causes of a platform handler's failure (`A platform handler failed`) and of a fire not enqueued (`A schedule fire was not enqueued: …`), in their `error` field.
 
 ### Messages, schedules and jobs
 
@@ -270,15 +270,15 @@ A `failed` or `cancelled` record names its class in `error.type`, one of a close
 | `cufflink.answered.status` | the status the guest answered, when it answered |
 | `cufflink.delivery.dead_lettered` | `true` when the message was dead-lettered |
 
-The outcome is read from what the handler did, never from how the delivery is acknowledged. A guest that answers 500 under `ack = always` is acknowledged, and its record is `failed` with `error.type=500`. A guest that gives the message up (`terminal`) or asks for it later (`retry_after`) is `refused`. An answer the platform cannot read is `failed` with `error.type=invalid_answer`. A message the handler never started, because there was no capacity or the binary was stopping, leaves no record: its redelivery is its run. A payload that is not JSON is `refused`.
+The outcome is read from what the handler did, never from how the delivery is acknowledged. A guest that answers 500 under `ack = always` is acknowledged, and its record is `failed` with `error.type=500`. A guest that gives the message up (`terminal`) or asks for it later (`retry_after`) is `refused`. An answer the platform cannot read is `failed` with `error.type=invalid_answer`. A message the binary was stopping before its handler started leaves no record, and neither does one put off for capacity: its redelivery is its run. One given up for capacity once its deliveries run out is `failed` with `error.type=503`. A payload that is not JSON is `refused`.
 
 **Schedules.** A fire that runs inline leaves one record with `cufflink.schedule.name`, `cufflink.schedule.fire_at` (RFC 3339) and `cufflink.schedule.catch_up`. A fire run as a job leaves none on the platform: its span carries `cufflink.job.id`, and the job's record on the worker is the fire's. A fire whose job cannot be enqueued is `failed` with `error.type=enqueue`. A superseded fire is not a run.
 
-**Worker jobs.** A job the worker ran leaves one record, on the worker, when the job ends. It carries `cufflink.job.kind` (`sync`, `async` or `long`), the deployment's version and commit, and for a long-running job `cufflink.job.id` and, when it was enqueued by a user, their `user.id`. A long-running job a schedule enqueued carries `cufflink.schedule.name`. A long-running job that runs out of attempts and is dead-lettered carries `cufflink.delivery.dead_lettered`. A job whose deployment is unknown, or whose identity does not match its deployment, is not a run of the guest and leaves no record: it stays the `cufflink_worker_job_identity_mismatch_total` counter and its warning.
+**Worker jobs.** A job the worker ran leaves one record, on the worker, when the job ends. It carries `cufflink.job.kind` (`sync`, `async` or `long`), the deployment's version and commit, and for a long-running job `cufflink.job.id` and, when it was enqueued by a user, their `user.id`. A long-running job a schedule enqueued carries `cufflink.schedule.name`. A long-running job that runs out of attempts carries `cufflink.delivery.dead_lettered` once its dead letter is filed. A long-running job put off for capacity without spending an attempt leaves no record; one past its deferrals, whose attempt is spent, is `failed` with `error.type=503`. A job whose deployment is unknown, or whose identity does not match its deployment, is not a run of the guest and leaves no record: it stays the `cufflink_worker_job_identity_mismatch_total` counter and its warning.
 
-**Event streams.** A reduction leaves a record only when it fails: `failed`, with `error.type` `reducer_failed` or `state_over_limit`. A reduction that succeeds leaves its `sse_event` span alone.
+**Event streams.** A reduction leaves a record only when it fails: `failed`, with `error.type` `reducer_failed` or `state_over_limit`. One the platform stopped, a shutdown or a cancellation, is `cancelled`. A reduction that succeeds leaves its `sse_event` span alone.
 
-**`on_migrate`.** The hook runs in an `on_migrate` span under the deploy and leaves one record when it ends.
+**`on_migrate`.** The hook runs in an `on_migrate` span under the deploy and leaves one record when it ends. A failure names its execution's class, `503` for want of capacity, `internal` for the platform's, and `runtime` with no message when the guest refused.
 
 ### Querying
 
