@@ -13,9 +13,7 @@ use cufflink_platform::repo::wasm_jobs::{self, Claim, Failure, Fence, Fenced, Re
 use cufflink_platform::router::jobs::state::{
     classify, decide_job, inspect, Attempt, Inspection, JobDecision, JobErrorClass,
 };
-use cufflink_platform::router::jobs::{
-    count_transition, dead_letter, enqueued_under, fail_lost, JOB_RETENTION,
-};
+use cufflink_platform::router::jobs::{count_transition, dead_letter, fail_lost, JOB_RETENTION};
 use cufflink_platform::wasm_runtime::budget::Hold;
 use cufflink_platform::wasm_runtime::{Class, Invocation, InvocationKind, WasmEngine};
 use cufflink_platform::AppState;
@@ -34,7 +32,6 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
-use tracing_opentelemetry::OpenTelemetrySpanExt;
 use uuid::Uuid;
 
 const CONSUMER_NAME: &str = "cufflink-long-jobs";
@@ -334,10 +331,7 @@ impl LongJobs {
                     attempt = claim.job.attempts,
                     "Executing long-running job"
                 );
-                let span = jobs::span("long", None);
-                if let Some(enqueued_under) = enqueued_under(&claim.job) {
-                    let _ = span.set_parent(enqueued_under);
-                }
+                let span = jobs::enqueued(&claim.job);
                 async {
                     let (attempt, _response) = self.execute(&claim, claimed_at).await;
                     self.conclude(&claim, attempt).await
@@ -740,6 +734,28 @@ mod tests {
             capacity_deferrals: 0,
             schedule_name: None,
         }
+    }
+
+    #[test]
+    fn a_long_job_runs_under_the_request_id_it_was_enqueued_under_or_a_minted_one() {
+        use crate::jobs::tests::request_ids;
+        use cufflink_testkit::request_id::is_minted;
+        let stored = |trace_context| WasmJob {
+            trace_context,
+            ..job_fixture(Uuid::new_v4(), 1, 3)
+        };
+        let ids = request_ids(
+            [
+                Some(json!({"X-Request-Id": "req-1"})),
+                Some(json!({"x-request-id": "req 1"})),
+                None,
+            ]
+            .into_iter()
+            .map(|trace_context| jobs::enqueued(&stored(trace_context))),
+        );
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert_eq!(ids[0], "req-1");
+        assert!(ids[1..].iter().all(|id| is_minted(id)), "{ids:?}");
     }
 
     #[test]

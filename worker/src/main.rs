@@ -3,6 +3,9 @@ mod http;
 mod jobs;
 mod long_jobs;
 mod reclaimer;
+#[cfg(test)]
+#[path = "../../telemetry/tests/support/mod.rs"]
+mod support;
 
 use cufflink_platform::api::version::platform_version;
 use cufflink_platform::app::{until_ready, Abort};
@@ -220,7 +223,7 @@ async fn run() -> eyre::Result<()> {
     let finished = shutdown::finish(
         &shutdown,
         &[("tasks", shutdown::drained(tasks))],
-        nats_conn::flush_and_drain(&nats),
+        Some(nats_conn::flush_and_drain(&nats)),
     )
     .await;
     startup_failed.map_or(finished, Err)

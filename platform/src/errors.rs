@@ -3,6 +3,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use cufflink_telemetry::run::{ErrorClass, Failure};
 use cufflink_types::db::{DbError, DbErrorKind};
 use serde_json::json;
 use std::time::Duration;
@@ -60,6 +61,9 @@ pub enum PlatformError {
     #[error("Internal error: {0}")]
     Internal(String),
 
+    #[error("Internal error: {message}")]
+    Execution { class: ErrorClass, message: String },
+
     #[error(transparent)]
     Database(#[from] tokio_postgres::Error),
 
@@ -106,6 +110,9 @@ impl IntoResponse for PlatformError {
                 (StatusCode::UNPROCESSABLE_ENTITY, msg.clone())
             }
             PlatformError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
+            PlatformError::Execution { message, .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, message.clone())
+            }
             PlatformError::Database(e) => {
                 tracing::error!("Database error: {:?}", e);
                 (
@@ -143,10 +150,45 @@ impl IntoResponse for PlatformError {
                 .headers_mut()
                 .insert(RETRY_AFTER, HeaderValue::from(retry_after_secs(*after)));
         }
+        if let Some(class) = self.class(status) {
+            response.extensions_mut().insert(Failure {
+                class,
+                message: message.clone(),
+            });
+        }
         response
             .extensions_mut()
             .insert(PlatformErrorBody { status, message });
         response
+    }
+}
+
+impl PlatformError {
+    fn class(&self, status: StatusCode) -> Option<ErrorClass> {
+        match self {
+            PlatformError::Execution { class, .. } => Some(*class),
+            PlatformError::Database(_) => Some(ErrorClass::Database),
+            PlatformError::DatabaseOp { .. } => {
+                status.is_server_error().then_some(ErrorClass::Database)
+            }
+            PlatformError::Pool(_) => Some(ErrorClass::Pool),
+            PlatformError::Internal(_)
+            | PlatformError::SchemaMigration(_)
+            | PlatformError::Eyre(_) => Some(ErrorClass::Internal),
+            PlatformError::NotFound(_)
+            | PlatformError::BadRequest(_)
+            | PlatformError::Unauthorized(_)
+            | PlatformError::Forbidden(_)
+            | PlatformError::Conflict(_)
+            | PlatformError::Validation(_)
+            | PlatformError::TooManyRequests(_)
+            | PlatformError::PayloadTooLarge(_)
+            | PlatformError::Unavailable(_)
+            | PlatformError::RetryLater { .. }
+            | PlatformError::GatewayTimeout(_)
+            | PlatformError::DestructiveChanges(_)
+            | PlatformError::SerdeJson(_) => None,
+        }
     }
 }
 
@@ -271,6 +313,49 @@ mod tests {
         assert_eq!(body, r#"{"error":"not ready"}"#);
         let unavailable = PlatformError::Unavailable("down".into()).into_response();
         assert!(unavailable.headers().get(RETRY_AFTER).is_none());
+    }
+
+    #[test]
+    fn a_server_error_names_its_class_in_the_platforms_own_words() {
+        let failure =
+            |error: PlatformError| error.into_response().extensions().get::<Failure>().cloned();
+        let failed = |class, message: &str| {
+            Some(Failure {
+                class,
+                message: message.into(),
+            })
+        };
+        assert_eq!(
+            failure(PlatformError::Execution {
+                class: ErrorClass::Trap,
+                message: "WASM execution error: WASM trap: unreachable".into(),
+            }),
+            failed(
+                ErrorClass::Trap,
+                "WASM execution error: WASM trap: unreachable"
+            )
+        );
+        assert_eq!(
+            failure(PlatformError::Eyre(eyre::eyre!("secret detail"))),
+            failed(ErrorClass::Internal, "Internal error")
+        );
+        assert_eq!(
+            failure(PlatformError::Internal("WASM runtime not available".into())),
+            failed(ErrorClass::Internal, "WASM runtime not available")
+        );
+        assert_eq!(
+            failure(PlatformError::Unavailable("server busy".into())),
+            None
+        );
+        assert_eq!(failure(PlatformError::NotFound("gone".into())), None);
+        assert_eq!(
+            PlatformError::Execution {
+                class: ErrorClass::DeadlineExceeded,
+                message: "WASM execution timed out after 30s".into(),
+            }
+            .to_string(),
+            "Internal error: WASM execution timed out after 30s"
+        );
     }
 
     #[tokio::test]

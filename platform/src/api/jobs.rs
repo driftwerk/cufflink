@@ -1,6 +1,7 @@
 use crate::auth::binding::bind_principal;
 use crate::auth::{require_deploy_authority, AuthUser};
 use crate::errors::{PlatformError, PlatformResult};
+use crate::middleware::run::Caller;
 use crate::repo::wasm_jobs::{self, WasmJob};
 use crate::router::jobs::{count_transition, publish, JOB_RETENTION};
 use crate::AppState;
@@ -23,6 +24,7 @@ async fn bound(
     tenant_slug: &str,
     headers: &HeaderMap,
     auth: AuthUser,
+    route: &str,
 ) -> PlatformResult<AuthUser> {
     let tenant = state
         .tenants
@@ -34,7 +36,18 @@ async fn bound(
         .flatten()
         .filter(|auth| auth.tenant_id == tenant.tenant.id)
         .ok_or_else(not_found)?;
-    crate::telemetry::resolve(&Scope::tenant(tenant.tenant.slug.as_str()), "_jobs");
+    crate::telemetry::resolve(crate::telemetry::Resolved {
+        scope: &Scope::tenant(tenant.tenant.slug.as_str()),
+        leaf: "_jobs",
+        route,
+        commit: None,
+    });
+    Caller {
+        user: Some(&auth),
+        partner: None,
+        call: None,
+    }
+    .record(&[]);
     Ok(auth)
 }
 
@@ -44,7 +57,7 @@ pub async fn get_job(
     headers: HeaderMap,
     auth: AuthUser,
 ) -> PlatformResult<Json<Value>> {
-    let auth = bound(&state, &tenant_slug, &headers, auth).await?;
+    let auth = bound(&state, &tenant_slug, &headers, auth, "/_jobs/:id").await?;
 
     let job = wasm_jobs::get(&state.platform_db, job_id)
         .await?
@@ -70,7 +83,9 @@ pub async fn retry_job(
     headers: HeaderMap,
     auth: AuthUser,
 ) -> PlatformResult<Json<Value>> {
-    let user = require_deploy_authority(bound(&state, &tenant_slug, &headers, auth).await?)?;
+    let user = require_deploy_authority(
+        bound(&state, &tenant_slug, &headers, auth, "/_jobs/:id/retry").await?,
+    )?;
     let retried =
         wasm_jobs::retry_failed(&state.platform_db, user.tenant_id, job_id, JOB_RETENTION).await?;
     let job = match retried {

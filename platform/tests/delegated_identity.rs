@@ -1,9 +1,10 @@
 use cufflink_testkit as common;
 
 use async_nats::jetstream::{self, consumer::DeliverPolicy};
+use common::service_identity::{self as signing, Claims, KEYS};
 use common::{PlatformProcess, Tenant, TestDb};
 use cufflink_platform::auth::service_identity::{
-    self, Claims, DelegatedMethod, DelegatedToken, Delegation, ServiceIdentityKeys,
+    self, DelegatedMethod, DelegatedToken, Delegation,
 };
 use cufflink_test_guests::Profile;
 use futures_util::StreamExt;
@@ -12,7 +13,6 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-const KEYS: &str = "k1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 const TARGET: &str = "loan-service";
 
 fn route(path: &str, posture: Value) -> Value {
@@ -87,26 +87,16 @@ fn now() -> i64 {
 }
 
 fn token(tenant_id: uuid::Uuid, identity: Identity<'_>) -> String {
-    let now = now();
-    service_identity::mint(
-        &ServiceIdentityKeys::from_setting(Some(KEYS)).expect("keys"),
-        &Claims {
-            tenant_id,
-            caller_service: "catalog-service".into(),
-            caller_service_id: uuid::Uuid::new_v4(),
-            caller_version: 1,
-            target_service: TARGET.into(),
-            method: identity.method.into(),
-            path: identity.path.into(),
-            issued_at: now,
-            expires_at: now + 30,
-            jti: uuid::Uuid::new_v4(),
-            depth: identity.depth,
-            on_behalf_of: identity.acting_for.as_ref().map(|act| act.subject.clone()),
-            acting_for: identity.acting_for,
-        },
-    )
-    .expect("token")
+    signing::token(&Claims {
+        caller_service: "catalog-service".into(),
+        target_service: TARGET.into(),
+        method: identity.method.into(),
+        path: identity.path.into(),
+        depth: identity.depth,
+        on_behalf_of: identity.acting_for.as_ref().map(|act| act.subject.clone()),
+        acting_for: identity.acting_for,
+        ..signing::claims(tenant_id)
+    })
 }
 
 fn as_user_at(tenant: &Tenant, method: &str, path: &str, subject: &str, expires_at: i64) -> String {

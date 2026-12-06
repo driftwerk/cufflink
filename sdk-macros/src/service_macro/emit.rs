@@ -81,6 +81,7 @@ pub(super) fn service(def: &ServiceDef) -> TokenStream {
         .map(|p| quote! { #p.to_string() })
         .collect();
     let extensions = &def.extensions;
+    let claims = &def.claims;
 
     quote! {
         fn __cufflink_manifest(
@@ -114,6 +115,9 @@ pub(super) fn service(def: &ServiceDef) -> TokenStream {
                 schema_name: #schema_name,
                 migrations: vec![#(#migration_tokens),*],
                 migration_history: #migration_history,
+                observability: ::cufflink::manifest::Observability {
+                    claims: vec![#(#claims.to_string()),*]
+                },
             };
             #components
             manifest.required_platform_features = manifest

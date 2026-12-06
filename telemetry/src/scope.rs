@@ -6,18 +6,14 @@ pub use layer::ScopeLayer;
 pub use logs::ScopeLogProcessor;
 pub use spans::ScopeSpanProcessor;
 
+pub use cufflink_types::event::attribute::{HANDLER, KIND, REQUEST_ID, SERVICE, TENANT, VERSION};
+
 use opentelemetry::StringValue;
 use std::sync::Arc;
 use tracing::field::{Field, Visit};
 use tracing::Span;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Registry;
-
-pub const TENANT: &str = "cufflink.tenant";
-pub const SERVICE: &str = "cufflink.service";
-pub const VERSION: &str = "cufflink.version";
-pub const HANDLER: &str = "cufflink.handler";
-pub const KIND: &str = "cufflink.kind";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
@@ -26,6 +22,7 @@ pub struct Scope {
     pub version: Option<i32>,
     pub handler: Option<Arc<str>>,
     pub kind: Option<Kind>,
+    pub request_id: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +89,7 @@ impl Scope {
             version: None,
             handler: None,
             kind: None,
+            request_id: None,
         }
     }
 
@@ -121,6 +119,13 @@ impl Scope {
         }
     }
 
+    pub fn with_request_id(self, request_id: impl Into<Arc<str>>) -> Self {
+        Self {
+            request_id: Some(request_id.into()),
+            ..self
+        }
+    }
+
     pub fn version_label(&self) -> Option<String> {
         self.version.map(version_label)
     }
@@ -131,20 +136,20 @@ impl Scope {
         span.record(VERSION, self.version_label().as_deref());
         span.record(HANDLER, self.handler.as_deref());
         span.record(KIND, self.kind.map(Kind::as_str));
+        span.record(REQUEST_ID, self.request_id.as_deref());
     }
 
     pub fn current() -> Option<Self> {
-        Span::current()
-            .with_subscriber(|(id, dispatch)| {
-                dispatch
-                    .downcast_ref::<Registry>()?
-                    .span(id)?
-                    .extensions()
-                    .get::<Fields>()?
-                    .scope()
-            })
-            .flatten()
+        Self::of(&Span::current())
     }
+
+    pub fn of(span: &Span) -> Option<Self> {
+        Fields::read(span, Fields::scope)
+    }
+}
+
+pub fn current_request_id() -> Option<Arc<str>> {
+    Fields::read(&Span::current(), Fields::request_id)
 }
 
 #[macro_export]
@@ -158,6 +163,7 @@ macro_rules! scoped_span {
             cufflink.version = scope.version_label().as_deref(),
             cufflink.handler = scope.handler.as_deref(),
             cufflink.kind = scope.kind.map($crate::Kind::as_str),
+            request.id = scope.request_id.as_deref(),
             $($field)*
         )
     }};
@@ -179,6 +185,7 @@ macro_rules! scopable_span {
             cufflink.version = $crate::__tracing::field::Empty,
             cufflink.handler = $crate::__tracing::field::Empty,
             cufflink.kind = $crate::__tracing::field::Empty,
+            request.id = $crate::__tracing::field::Empty,
             $($field)*
         )
     };
@@ -190,10 +197,10 @@ macro_rules! scopable_span {
     };
 }
 
-const NAMES: [&str; 5] = [TENANT, SERVICE, VERSION, HANDLER, KIND];
+const NAMES: [&str; 6] = [TENANT, SERVICE, VERSION, HANDLER, KIND, REQUEST_ID];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct Fields([Option<Arc<str>>; 5]);
+struct Fields([Option<Arc<str>>; NAMES.len()]);
 
 impl Fields {
     fn declared(record: impl FnOnce(&mut dyn Visit)) -> Self {
@@ -202,8 +209,26 @@ impl Fields {
         fields
     }
 
+    fn read<T>(span: &Span, read: impl FnOnce(&Self) -> Option<T>) -> Option<T> {
+        span.with_subscriber(|(id, dispatch)| {
+            read(
+                dispatch
+                    .downcast_ref::<Registry>()?
+                    .span(id)?
+                    .extensions()
+                    .get::<Self>()?,
+            )
+        })
+        .flatten()
+    }
+
     fn is_empty(&self) -> bool {
         self.0.iter().all(Option::is_none)
+    }
+
+    fn request_id(&self) -> Option<Arc<str>> {
+        let [.., request_id] = &self.0;
+        request_id.clone()
     }
 
     fn or(&self, inherited: &Self) -> Self {
@@ -226,13 +251,14 @@ impl Fields {
     }
 
     fn scope(&self) -> Option<Scope> {
-        let [tenant, service, version, handler, kind] = &self.0;
+        let [tenant, service, version, handler, kind, request_id] = &self.0;
         Some(Scope {
             tenant: tenant.clone()?,
             service: service.clone(),
             version: version.as_deref().and_then(version_number),
             handler: handler.clone(),
             kind: kind.as_deref().and_then(Kind::named),
+            request_id: request_id.clone(),
         })
     }
 }
@@ -302,6 +328,11 @@ mod tests {
             }
         );
         assert_eq!(Scope::service("acme", "notes", None).version, None);
+        assert_eq!(service.request_id, None);
+        assert_eq!(
+            service.clone().with_request_id("req-1").request_id,
+            Some("req-1".into())
+        );
         assert_eq!(
             service.clone().of_kind(Kind::Crud),
             Scope {
@@ -336,7 +367,12 @@ mod tests {
 
     #[test]
     fn declared_fields_win_over_inherited_ones_field_by_field() {
-        let inherited = fields(&[(TENANT, "acme"), (SERVICE, "notes"), (KIND, "route")]);
+        let inherited = fields(&[
+            (TENANT, "acme"),
+            (SERVICE, "notes"),
+            (KIND, "route"),
+            (REQUEST_ID, "req-1"),
+        ]);
         let declared = fields(&[(HANDLER, "on_book"), (KIND, "hook"), (VERSION, "v3")]);
 
         let effective = declared.or(&inherited);
@@ -348,6 +384,7 @@ mod tests {
                 version: Some(3),
                 handler: Some("on_book".into()),
                 kind: Some(Kind::Hook),
+                request_id: Some("req-1".into()),
             })
         );
         assert_eq!(
@@ -358,7 +395,15 @@ mod tests {
                 (VERSION, "v3".to_owned()),
                 (HANDLER, "on_book".to_owned()),
                 (KIND, "hook".to_owned()),
+                (REQUEST_ID, "req-1".to_owned()),
             ]
+        );
+        assert_eq!(
+            fields(&[(REQUEST_ID, "req-2")])
+                .or(&effective)
+                .scope()
+                .and_then(|scope| scope.request_id),
+            Some("req-2".into())
         );
     }
 

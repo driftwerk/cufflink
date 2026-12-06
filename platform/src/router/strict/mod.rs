@@ -36,7 +36,11 @@ pub(crate) async fn route(
             custom::strict_route_handler(state, service, route, target, request).await
         }
         Resolution::Doc(service, docs, target) => {
-            crate::telemetry::resolve(&service.scope(), &format!("_docs/{}", docs.name(&target)));
+            service.resolve(
+                &service.scope(),
+                &format!("_docs/{}", docs.name(&target)),
+                &docs.route(&target),
+            );
             public_docs::answer(&docs, &target, request.method(), request.headers())
         }
     };

@@ -1,10 +1,33 @@
+use cufflink_platform::middleware::request_id;
 use cufflink_platform::nats_manager::pump::PumpExit;
+use cufflink_platform::repo::wasm_jobs::WasmJob;
+use cufflink_platform::router::jobs::{enqueued_request_id, enqueued_under};
 use cufflink_telemetry::GaugeGuard;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 pub const KINDS: [&str; 3] = ["sync", "async", "long"];
 
 pub fn span(kind: &'static str, headers: Option<&async_nats::HeaderMap>) -> tracing::Span {
+    opened(
+        kind,
+        headers.and_then(cufflink_platform::telemetry::context_from_nats_headers),
+        &request_id::of_message_or_minted(headers),
+    )
+}
+
+pub fn enqueued(job: &WasmJob) -> tracing::Span {
+    opened(
+        "long",
+        enqueued_under(job),
+        &enqueued_request_id(job).map_or_else(request_id::minted, str::to_owned),
+    )
+}
+
+fn opened(
+    kind: &'static str,
+    parent: Option<opentelemetry::Context>,
+    request_id: &str,
+) -> tracing::Span {
     let span = cufflink_telemetry::scopable_span!(
         parent: None,
         "worker_job",
@@ -12,8 +35,8 @@ pub fn span(kind: &'static str, headers: Option<&async_nats::HeaderMap>) -> trac
         otel.kind = "consumer",
         job.kind = kind,
     );
-    if let Some(parent) = headers.and_then(cufflink_platform::telemetry::context_from_nats_headers)
-    {
+    span.record(cufflink_telemetry::scope::REQUEST_ID, request_id);
+    if let Some(parent) = parent {
         let _ = span.set_parent(parent);
     }
     span
@@ -36,8 +59,9 @@ pub fn ended(consumer: &str, exit: PumpExit) -> eyre::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use cufflink_testkit::request_id::is_minted;
     use tracing_subscriber::registry::LookupSpan;
 
     #[test]
@@ -56,6 +80,42 @@ mod tests {
             })
         });
         assert_eq!(roots, [true; 3]);
+    }
+
+    pub(crate) fn request_ids(open: impl IntoIterator<Item = tracing::Span>) -> Vec<String> {
+        crate::support::exported_by(|| {
+            open.into_iter().for_each(|job| {
+                let _job = job.entered();
+                cufflink_telemetry::Scope::service("acme", "reports", 1)
+                    .running(cufflink_telemetry::Kind::Job, "run")
+                    .record_on(&tracing::Span::current());
+            })
+        })
+        .spans
+        .iter()
+        .filter_map(|span| {
+            crate::support::span_attribute(span, cufflink_telemetry::scope::REQUEST_ID)
+        })
+        .collect()
+    }
+
+    #[test]
+    fn a_job_runs_under_the_well_formed_request_id_its_message_carries_or_a_minted_one() {
+        let carrying = |id: &str| {
+            let mut headers = async_nats::HeaderMap::new();
+            headers.insert("x-REQUEST-id", id);
+            headers
+        };
+        let (kept, malformed) = (carrying("req-1"), carrying("req 1"));
+        let ids = request_ids(
+            [Some(&kept), Some(&malformed), None]
+                .into_iter()
+                .map(|headers| span("sync", headers)),
+        );
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert_eq!(ids[0], "req-1");
+        assert!(ids[1..].iter().all(|id| is_minted(id)), "{ids:?}");
+        assert_ne!(ids[1], ids[2]);
     }
 
     #[test]

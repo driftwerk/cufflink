@@ -26,6 +26,17 @@ impl RegisteredService {
         Scope::service(self.tenant_slug.as_str(), self.name.as_str(), self.version)
     }
 
+    /// Resolves the current request to this service, its `scope` within it,
+    /// the `leaf` it is named by and its `route` template.
+    pub fn resolve(&self, scope: &Scope, leaf: &str, route: &str) {
+        crate::telemetry::resolve(crate::telemetry::Resolved {
+            scope,
+            leaf,
+            route,
+            commit: self.commit_hash.as_deref(),
+        });
+    }
+
     pub fn identity(&self) -> ServiceIdentity {
         ServiceIdentity {
             tenant_id: self.tenant_id,

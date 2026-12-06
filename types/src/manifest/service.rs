@@ -95,6 +95,77 @@ pub struct ServiceManifest {
     pub migrations: Vec<SqlMigration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration_history: Option<MigrationHistory>,
+    /// What the service's run events record beyond the platform's own fields.
+    #[serde(default, skip_serializing_if = "Observability::is_empty")]
+    pub observability: Observability,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observability {
+    /// Token claims each run event records as `cufflink.claim.<name>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claims: Vec<String>,
+}
+
+impl Observability {
+    pub const MAX_CLAIMS: usize = 8;
+    pub const MAX_CLAIM_BYTES: usize = 64;
+    /// OpenID Connect's identity claims, and `sub`, which every event
+    /// already records as `user.id`.
+    pub const IDENTITY_CLAIMS: &'static [&'static str] = &[
+        "email",
+        "email_verified",
+        "name",
+        "given_name",
+        "family_name",
+        "middle_name",
+        "nickname",
+        "preferred_username",
+        "phone_number",
+        "phone_number_verified",
+        "address",
+        "birthdate",
+        "picture",
+        "profile",
+        "website",
+        "sub",
+    ];
+
+    pub fn is_empty(&self) -> bool {
+        self.claims.is_empty()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.claims.len() > Self::MAX_CLAIMS {
+            return Err(format!(
+                "observability.claims names {} claims; at most {} are recorded",
+                self.claims.len(),
+                Self::MAX_CLAIMS
+            ));
+        }
+        self.claims
+            .iter()
+            .try_for_each(|claim| Self::check_claim(claim))
+    }
+
+    fn check_claim(claim: &str) -> Result<(), String> {
+        let mut bytes = claim.bytes();
+        let well_formed = claim.len() <= Self::MAX_CLAIM_BYTES
+            && bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !well_formed {
+            Err(format!(
+                "observability.claims: '{claim}' must match [a-z][a-z0-9_]{{0,63}}"
+            ))
+        } else if Self::IDENTITY_CLAIMS.contains(&claim) {
+            Err(format!(
+                "observability.claims: '{claim}' identifies a person and is never recorded"
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +656,75 @@ mod tests {
         assert_eq!(json["routing"], "strict");
         let parsed: ServiceManifest = serde_json::from_value(json).unwrap();
         assert_eq!(parsed.routing, RoutingMode::Strict);
+    }
+
+    #[test]
+    fn observability_claims_are_bounded_named_and_never_identify_a_person() {
+        let claims = |claims: &[&str]| Observability {
+            claims: claims.iter().map(|claim| claim.to_string()).collect(),
+        };
+        assert_eq!(claims(&[]).check(), Ok(()));
+        assert_eq!(
+            claims(&["org_id", "account_id", "a", &"a".repeat(64)]).check(),
+            Ok(())
+        );
+        let eight: Vec<String> = (0..8).map(|n| format!("claim_{n}")).collect();
+        let eight: Vec<&str> = eight.iter().map(String::as_str).collect();
+        assert_eq!(claims(&eight).check(), Ok(()));
+        let nine = [eight.as_slice(), &["claim_8"]].concat();
+        assert!(claims(&nine)
+            .check()
+            .is_err_and(|e| e.contains("names 9 claims; at most 8")));
+        for malformed in [
+            "",
+            "Org",
+            "1org",
+            "org-id",
+            "org.id",
+            "_org",
+            &"a".repeat(65),
+        ] {
+            assert!(
+                claims(&[malformed])
+                    .check()
+                    .is_err_and(|e| e.contains("must match")),
+                "{malformed}"
+            );
+        }
+        for identity in Observability::IDENTITY_CLAIMS {
+            assert!(
+                claims(&["org_id", identity])
+                    .check()
+                    .is_err_and(|e| e.contains("identifies a person")),
+                "{identity}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_observability_serialises_as_before() {
+        let manifest = sample_manifest();
+        let json = serde_json::to_value(&manifest).unwrap();
+        assert!(json.get("observability").is_none(), "{json}");
+        let parsed: ServiceManifest = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), json);
+        let observed = ServiceManifest {
+            observability: Observability {
+                claims: vec!["org_id".into()],
+            },
+            ..sample_manifest()
+        };
+        let json = serde_json::to_value(&observed).unwrap();
+        assert_eq!(
+            json["observability"],
+            serde_json::json!({ "claims": ["org_id"] })
+        );
+        let parsed: ServiceManifest = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.observability, observed.observability);
+        assert!(serde_json::from_value::<Observability>(
+            serde_json::json!({ "claims": [], "fields": [] })
+        )
+        .is_err());
     }
 
     #[test]

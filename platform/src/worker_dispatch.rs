@@ -157,7 +157,10 @@ pub async fn execute_on_worker(
         nats.request_with_headers(subject, headers, payload.into()),
     )
     .await
-    .map_err(|_| PlatformError::Internal("WASM worker execution timed out".into()))?
+    .map_err(|_| PlatformError::Execution {
+        class: cufflink_telemetry::run::ErrorClass::DeadlineExceeded,
+        message: "WASM worker execution timed out".into(),
+    })?
     .map_err(|e| PlatformError::Internal(format!("NATS request failed: {}", e)))?;
 
     let mut hold = hold.delivering();

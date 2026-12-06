@@ -240,20 +240,22 @@ pub(super) fn outer(routes: Router<Arc<AppState>>, state: &AppState) -> Router<A
             state.registry.clone(),
             crate::router::public_docs::cors::layer,
         ))
+        .layer(axum::middleware::from_fn(middleware::run::http))
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(|req: &axum::http::Request<_>| {
                     crate::telemetry::request_span(req.method(), req.uri().path(), req.headers())
                 })
-                .on_response(
-                    |resp: &axum::http::Response<_>, _latency: Duration, span: &tracing::Span| {
-                        crate::telemetry::record_response(span, resp.status())
-                    },
-                ),
+                .on_response(()),
         )
-        .layer(axum::middleware::from_fn(middleware::http_metrics::record))
         .layer(middleware::request_id::propagate_layer())
-        .layer(middleware::request_id::set_layer())
+        .layer(axum::middleware::from_fn_with_state(
+            middleware::request_id::Accepting {
+                inbound: state.config.request_id,
+                keys: state.service_identity.clone(),
+            },
+            middleware::request_id::accept,
+        ))
 }
 
 #[cfg(test)]

@@ -1,11 +1,10 @@
 use cufflink_testkit as common;
 
+use common::service_identity::{self as identity, Claims, KEYS};
 use common::{PlatformProcess, Tenant};
-use cufflink_platform::auth::service_identity::{self, Claims, ServiceIdentityKeys};
+use cufflink_platform::auth::service_identity;
 use cufflink_test_guests::Profile;
 use serde_json::{json, Value};
-
-const KEYS: &str = "k1:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
 
 fn route(method: &str, path: &str, handler: &str, posture: Value) -> Value {
     json!({"method": method, "path": path, "handler": handler, "posture": posture})
@@ -46,26 +45,14 @@ fn token(tenant_id: uuid::Uuid, path: &str, depth: u8) -> String {
 }
 
 fn token_for(tenant_id: uuid::Uuid, path: &str, depth: u8, lifetime: i64) -> String {
-    let now = chrono::Utc::now().timestamp();
-    service_identity::mint(
-        &ServiceIdentityKeys::from_setting(Some(KEYS)).expect("keys"),
-        &Claims {
-            tenant_id,
-            caller_service: "front".into(),
-            caller_service_id: uuid::Uuid::new_v4(),
-            caller_version: 1,
-            target_service: "back".into(),
-            method: "POST".into(),
-            path: path.into(),
-            issued_at: now,
-            expires_at: now + lifetime,
-            jti: uuid::Uuid::new_v4(),
-            depth,
-            on_behalf_of: None,
-            acting_for: None,
-        },
-    )
-    .expect("token")
+    let claims = identity::claims(tenant_id);
+    identity::token(&Claims {
+        method: "POST".into(),
+        path: path.into(),
+        expires_at: claims.issued_at + lifetime,
+        depth,
+        ..claims
+    })
 }
 
 #[tokio::test]

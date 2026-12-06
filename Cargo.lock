@@ -1159,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink"
-version = "0.25.2"
+version = "0.25.3"
 dependencies = [
  "chrono",
  "cufflink-sdk-macros",
@@ -1173,7 +1173,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-cli"
-version = "0.32.2"
+version = "0.32.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-fn"
-version = "0.41.2"
+version = "0.41.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-migrate"
-version = "0.25.2"
+version = "0.25.3"
 dependencies = [
  "chrono",
  "cufflink-types",
@@ -1298,7 +1298,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-model"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "serde",
  "serde_json",
@@ -1306,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-native"
-version = "0.13.2"
+version = "0.13.3"
 dependencies = [
  "async-nats",
  "axum",
@@ -1327,7 +1327,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-nats"
-version = "0.9.14"
+version = "0.9.15"
 dependencies = [
  "async-nats",
  "eyre",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-pgcodec"
-version = "0.25.2"
+version = "0.25.3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-sdk-macros"
-version = "0.25.2"
+version = "0.25.3"
 dependencies = [
  "cufflink-migrate",
  "cufflink-types",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-sql-parse"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "cufflink-types",
  "hex",
@@ -1563,6 +1563,7 @@ dependencies = [
 name = "cufflink-telemetry"
 version = "0.1.0"
 dependencies = [
+ "cufflink-types",
  "eyre",
  "metrics",
  "metrics-exporter-prometheus",
@@ -1576,6 +1577,7 @@ dependencies = [
  "tracing-log",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1589,6 +1591,7 @@ dependencies = [
  "async-nats",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "cufflink-db",
  "cufflink-migrate",
  "cufflink-platform",
@@ -1622,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "cufflink-types"
-version = "0.25.2"
+version = "0.25.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1703,6 +1706,8 @@ dependencies = [
  "eyre",
  "futures-util",
  "metrics",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

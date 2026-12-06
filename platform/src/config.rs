@@ -21,6 +21,7 @@ pub struct PlatformConfig {
     pub redis_url: Option<String>,
     pub loki_url: Option<String>,
     pub loki_label_model: crate::api::logs::LokiLabelModel,
+    pub request_id: crate::middleware::request_id::Inbound,
     pub default_tenant_slug: String,
     pub max_tenant_pools: usize,
     pub max_conns_per_tenant: usize,
@@ -193,6 +194,7 @@ impl PlatformConfig {
             redis_url: vars("REDIS_URL"),
             loki_url: std::env::var("LOKI_URL").ok(),
             loki_label_model: env_var("LOKI_LABEL_MODEL", Default::default())?,
+            request_id: env_var("CUFFLINK_REQUEST_ID_INBOUND", Default::default())?,
             default_tenant_slug: std::env::var("DEFAULT_TENANT_SLUG")
                 .unwrap_or_else(|_| "default".into()),
             max_tenant_pools: positive("MAX_TENANT_POOLS", pool_defaults.max_pools)?,
@@ -294,6 +296,7 @@ impl PlatformConfig {
             redis_url: None,
             loki_url: None,
             loki_label_model: Default::default(),
+            request_id: Default::default(),
             default_tenant_slug: "default".into(),
             max_tenant_pools: 1,
             max_conns_per_tenant: 1,
@@ -1048,6 +1051,39 @@ mod tests {
                 assert_eq!(
                     PlatformConfig::load(env).unwrap_err().to_string(),
                     "LOKI_LABEL_MODEL has an invalid value \"otlp\": 'otlp' is not one of legacy, scoped"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn an_incoming_request_id_is_kept_unless_set_to_mint_and_refused_when_unknown() {
+        use crate::middleware::request_id::Inbound;
+        for (raw, inbound) in [
+            (None, Inbound::Keep),
+            (Some("keep"), Inbound::Keep),
+            (Some(" Mint "), Inbound::Mint),
+        ] {
+            with_env(
+                &[("RUN_ENV", None), ("CUFFLINK_REQUEST_ID_INBOUND", raw)],
+                || {
+                    assert_eq!(
+                        PlatformConfig::load(env).expect("loads").request_id,
+                        inbound,
+                        "{raw:?}"
+                    );
+                },
+            );
+        }
+        with_env(
+            &[
+                ("RUN_ENV", None),
+                ("CUFFLINK_REQUEST_ID_INBOUND", Some("trust")),
+            ],
+            || {
+                assert_eq!(
+                    PlatformConfig::load(env).unwrap_err().to_string(),
+                    "CUFFLINK_REQUEST_ID_INBOUND has an invalid value \"trust\": 'trust' is not one of keep, mint"
                 );
             },
         );

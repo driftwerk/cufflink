@@ -95,19 +95,28 @@ fn kept_request(request_json: &Value) -> Value {
 
 fn current_trace_context() -> Option<Value> {
     let mut carrier = HashMap::new();
-    crate::telemetry::inject_current_context(&mut carrier);
+    crate::telemetry::inject_current_context(&mut carrier, crate::telemetry::GuestId::Replace);
     (!carrier.is_empty()).then(|| json!(carrier))
 }
 
-pub fn enqueued_under(job: &WasmJob) -> Option<opentelemetry::Context> {
-    let carrier: HashMap<String, String> = job
-        .trace_context
+fn stored_context(job: &WasmJob) -> impl Iterator<Item = (&str, &str)> {
+    job.trace_context
         .as_ref()
-        .and_then(Value::as_object)?
-        .iter()
-        .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)))
+}
+
+pub fn enqueued_under(job: &WasmJob) -> Option<opentelemetry::Context> {
+    let carrier: HashMap<String, String> = stored_context(job)
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     crate::telemetry::context_from_map(&carrier)
+}
+
+pub fn enqueued_request_id(job: &WasmJob) -> Option<&str> {
+    crate::middleware::request_id::carried(stored_context(job))
 }
 
 fn refused_for_backlog(unfinished: i64) -> Option<PlatformError> {
@@ -397,5 +406,36 @@ mod tests {
     #[test]
     fn a_job_enqueued_outside_any_trace_keeps_none() {
         assert_eq!(current_trace_context(), None);
+    }
+
+    #[test]
+    fn a_job_keeps_the_request_id_it_was_enqueued_under() {
+        let enqueued = |trace_context| WasmJob {
+            trace_context,
+            ..state::tests::job(JobStatus::Running, 1, 3)
+        };
+        let mut kept = None;
+        crate::telemetry::support::exported_by(|| {
+            let scope = cufflink_telemetry::Scope::tenant("acme").with_request_id("req-1");
+            let _request =
+                cufflink_telemetry::scoped_span!(parent: None, "request", scope).entered();
+            kept = current_trace_context();
+        });
+        assert_eq!(
+            kept.as_ref().map(|kept| &kept["X-Request-Id"]),
+            Some(&json!("req-1"))
+        );
+        assert_eq!(enqueued_request_id(&enqueued(kept)), Some("req-1"));
+        for without in [
+            None,
+            Some(json!({"x-request-id": "req 1"})),
+            Some(json!({"x-request-id": 7})),
+        ] {
+            assert_eq!(
+                enqueued_request_id(&enqueued(without.clone())),
+                None,
+                "{without:?}"
+            );
+        }
     }
 }

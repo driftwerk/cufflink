@@ -12,8 +12,10 @@ Every binary logs JSON on stdout and serves Prometheus metrics; with `OTEL_EXPOR
 | Handler | `cufflink.handler`, and the [span name](#span-and-route-names) | unchanged | metadata `cufflink_handler` | `span.cufflink.handler`, `name` | `span_name` | `handler`, `route` |
 | Kind of execution | `cufflink.kind` | unchanged | metadata `cufflink_kind` | `span.cufflink.kind` | `cufflink_kind` | `kind` |
 | Binary | resource `cufflink.component` | unchanged | label `cufflink_component` | `resource.cufflink.component` | — | the scrape's `job` |
+| Instance | resource `service.instance.id` | unchanged | metadata `service_instance_id` | `resource.service.instance.id` | — | the scrape's `instance` |
 | Environment | resource `deployment.environment.name`, from `OTEL_RESOURCE_ATTRIBUTES` | unchanged | label `deployment_environment_name` | resource | — | what the scrape configuration adds |
 | Trace | trace id and span id on spans and on log records | unchanged | metadata `trace_id`, `span_id` | the trace | exemplar `traceID` | — |
+| Request | `request.id` | unchanged | metadata `request_id` | `span.request.id` | — | — |
 
 "After the collector", Loki, Tempo and the span metrics are what the [canonical monitoring assets](#the-canonical-monitoring-assets) make of the export. The first two columns and the last hold for any install.
 
@@ -30,12 +32,15 @@ Every span and log record a binary exports carries its process's resource:
 | `service.name` | `cufflink-platform`, `cufflink-worker`, `cufflink-web-runner` or `cufflink-ext-runner` |
 | `cufflink.component` | `platform`, `worker`, `web-runner` or `ext-runner` |
 | `cufflink.tenant` | the tenant of a runner that serves one (`WEB_TENANT`, `EXT_TENANT`); absent otherwise |
+| `service.instance.id` | the host's name (`HOSTNAME`), so that a fault confined to one replica can be found; absent when `HOSTNAME` is unset or empty |
 
-`OTEL_RESOURCE_ATTRIBUTES` adds to these (`deployment.environment.name=prod`, for one). It cannot replace the three above.
+`OTEL_RESOURCE_ATTRIBUTES` adds to these (`deployment.environment.name=prod`, for one). It cannot replace the first three. A `service.instance.id` it names replaces the host's name.
+
+Loki's own defaults make `service.instance.id` a stream label. The canonical [`loki-config.yaml`](#the-canonical-monitoring-assets) keeps it structured metadata (`ignore_defaults: true`), and a Loki of your own should do the same: a container's host name is new with every container, so as a label it would open a new stream with each one.
 
 ### The scope
 
-A span can declare a **scope**: the tenant it works for and, within the tenant, the service, the deployed version, the handler and the kind of execution. The scope is five span attributes:
+A span can declare a **scope**: the tenant it works for and, within the tenant, the service, the deployed version, the handler and the kind of execution, and the request it serves. The scope is six span attributes:
 
 | Attribute | Value |
 |-----------|-------|
@@ -44,11 +49,12 @@ A span can declare a **scope**: the tenant it works for and, within the tenant, 
 | `cufflink.version` | the deployment's version, as `v<n>` |
 | `cufflink.handler` | the handler's name |
 | `cufflink.kind` | `route`, `crud`, `hook`, `subscription`, `schedule`, `job`, `worker_route`, `sse_reducer`, `on_migrate` or `child` |
+| `request.id` | the id of the request the work serves, set where the work starts ([the request id](#the-request-id)) |
 
-A scope may name less than all five: one that names a tenant alone carries `cufflink.tenant` only.
+A scope may name less than all six: one that names a tenant alone carries `cufflink.tenant` only. `request.id` is inherited and stamped like the other five, but it is not a scope of its own: a span or record that carries it and no tenant is still the binary's own, so a request that resolves no service still carries its id.
 
 - **Spans inherit.** Every span opened under a span with a scope is exported with that scope, field by field: a field the span declares itself wins, the rest come from its parent. A span reads its parent's scope once, when it is opened, so a scope recorded on a span later reaches only the spans opened after that.
-- **Log records carry it.** A log record emitted under any of those spans is exported with the same five attributes. An attribute of that name the event sets itself is kept.
+- **Log records carry it.** A log record emitted under any of those spans is exported with the same attributes. An attribute of that name the event sets itself is kept. A query for one request's lines and spans is therefore `request_id="…"` in Loki and `span.request.id = "…"` in TraceQL.
 - **Outside a scope nothing is added.** Startup, deploys and the management API export as before, under the binary's `service.name`.
 
 ### Where a scope opens
@@ -69,7 +75,7 @@ A scope may name less than all five: one that names a tenant alone carries `cuff
 
 The Span column is the span's name on stdout (`span.name`). Tempo and the span metrics show its exported name: a request's [route name](#span-and-route-names); `{tenant}/{service}/{handler}` for a subscription message, a schedule fire and a reduced event-stream message; and `worker/sync`, `worker/async` or `worker/long` for a worker's job, whose handler is in `cufflink.handler`. The other spans are exported under the name in the table.
 
-Everything a handler does (its queries, fetches, publishes, service and extension calls) and every line it logs, the guest's `[wasm]` lines included, is under one of these spans and so carries its scope. A service call another service's guest makes is its callee's from the callee's `request` span on, in the caller's trace: the call carries the caller's `traceparent`, over HTTP and in process alike, and a `traceparent` or `tracestate` a guest sets on a call itself is dropped.
+Everything a handler does (its queries, fetches, publishes, service and extension calls) and every line it logs, the guest's `[wasm]` lines included, is under one of these spans and so carries its scope. A service call another service's guest makes is its callee's from the callee's `request` span on, in the caller's trace and under its request id: the call carries the caller's `traceparent` and `X-Request-Id`, over HTTP and in process alike, and a `traceparent`, `tracestate` or `X-Request-Id` a guest sets on a call itself is dropped.
 
 **A scope is recorded only once it is resolved.** A request takes its scope where the registry answers for its tenant and service, and a worker's job where what the job claims of itself matches the deployment the platform recorded. A request that resolves no service and a job that is refused carry no scope: they stay the platform's and the worker's own.
 
@@ -84,6 +90,8 @@ A resolved request is named `{tenant}/{service}/{leaf}`: the handler under `_fn`
 
 A request for a table the service does not serve is `{tenant}/{service}/:id`. So neither span names nor the `route` label grow with what a scanner sends: their values are bounded by the services deployed and what those declare.
 
+A request span carries `http.request.method`, `http.response.status_code` and, once a handler resolves it, `http.route` (see [HTTP requests](#http-requests)). Its `http.method`, the method as sent, is kept for the queries that name it, and is deprecated.
+
 ### Traces on log records
 
 A log record exported over OTLP carries the trace id and the span id of the span it was emitted in, so a log line links to its trace. Under a parent propagated from another process (a `traceparent` header, a NATS message's headers) that is the caller's trace id. A record emitted outside any span carries neither.
@@ -91,6 +99,38 @@ A log record exported over OTLP carries the trace id and the span id of the span
 ### One trace per message
 
 A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A message an event stream's reducer handles always starts a trace of its own and links to the publisher's: every open stream reduces the same message, so continuing the publisher's trace would add a span to it for each stream. The `sse_event` span covers the reducer alone, not the events' delivery to the client, and a reducer that fails or answers a state over its limit marks it as an error. An event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
+
+### The request id
+
+One id follows a request from the first hop to the last consumer: every span and log record under it carries it as `request.id`, so a consumer's lines name the request that caused them.
+
+**Inbound.** A request's id is its `X-Request-Id` when that is 1 to 64 bytes of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`; when several are sent, the first such one. Anything else, and a request without one, gets a new UUID. The chosen id replaces the request's own headers, so every reader sees one value, and the response echoes it. The id is correlation, not authority: nothing is granted or refused by it. An edge proxy in front of the platform that sets the header therefore makes its id the request's, and a value that is malformed, or too long to belong in a span, is never logged.
+
+`CUFFLINK_REQUEST_ID_INBOUND=mint` makes the platform mint an id for every request, for a platform that faces clients with no edge setting one. A well-formed id is still kept on a request whose service-identity header carries a token signed with one of the platform's `CUFFLINK_SERVICE_IDENTITY_KEYS` and not expired, so a service call made over HTTP keeps its caller's id. A forged, foreign or expired token keeps nothing: the request gets a new id.
+
+**Where each run's id comes from:**
+
+| Span | Its id |
+|------|--------|
+| `request` | the request's, as above |
+| `subscription` | the message's `X-Request-Id`, checked by the same rule; minted when it is absent or malformed |
+| `schedule` | minted for each fire |
+| `worker_job` | for a route's or an after-hook's job, the message's `X-Request-Id`, checked; for a long-running job, the id it was enqueued under; minted when either is absent or malformed |
+| `sse_event` | the message's `X-Request-Id`, checked; none when it is absent or malformed |
+| `wasm_handler` of `on_migrate` | the deploy request's |
+
+**Outbound.** Every hop the platform makes under a request id writes `X-Request-Id` beside `traceparent` and `tracestate`, a hop of a request that resolves no service included, and every reader matches the name without regard to case:
+
+| Hop | The id | An `X-Request-Id` the guest set |
+|-----|--------|----------------------------------|
+| A NATS publish or request | written | dropped |
+| An outbox row the platform writes (data events, audit records, webhooks) | stored with the row when it is written, and published with it by the relay | — |
+| An outbox row a guest enqueues in its own transaction | the headers the guest passed, as before | the guest's choice |
+| A worker's job, a long-running job, an extension call | written | — |
+| A service call, over HTTP and in process | written | dropped |
+| A fetch | written when the guest set none | kept |
+
+A fetch keeps the guest's own `X-Request-Id`, because third-party APIs give that header meanings of their own. On the platform's own hops the platform's id always wins, so a consumer's id is the one its publisher ran under. A message published by an older platform, or an outbox row written before the upgrade, carries no id, and its consumer takes the one the table above gives a message without one.
 
 ### Tasks that run as long as their binary
 
@@ -115,6 +155,8 @@ The JSON lines keep their shape: `timestamp`, `level`, `fields`, `target`, `span
 
 - the `span` and `spans` entries of a span that declares a scope include its `cufflink.*` fields;
 - the lines of a subscription message, a schedule fire or a worker job no longer list the pump's `{"name":"task",…}` entry first in `spans`: the message's span is the first entry.
+
+A [run event](#run-events) is one line of target `cufflink::run` whose fields hold `cufflink.attributes`, the record's attributes as one JSON object.
 
 stdout carries everything, whatever is exported. The OTLP log export leaves out the diagnostics of the export path itself (events of `opentelemetry*`, `h2`, `hyper`, `hyper_util`, `reqwest`, `rustls` and `tonic`), which would otherwise be exported by the code they describe.
 
@@ -143,6 +185,85 @@ What each store keeps of a record that went through the canonical collector:
 
 A Loki stream is therefore one service of one tenant as one kind of binary ran it in one environment, not each process that ran it: the pod and the instance are not labels.
 
+## Run events
+
+A **run** is one unit of work a binary does for a service: a request, a message, a schedule fire, a job. A run that leaves a record ends in exactly one, emitted by the binary that did the work when the work ends, and the run's root span gets the same attributes. The record is the place to read what a run did: its scope, its outcome, its duration, its request id and trace, and what it was asked. Which runs leave one is set out by kind below.
+
+The record is a log record of target `cufflink::run`, `cufflink_event="run"` in Loki. Its body is a short sentence for people (`POST /orders/:id 422 refused 12.4ms`); every fact in it is also a field, and nothing parses it. On stdout its fields are one JSON object, the event field `cufflink.attributes`; over OTLP they are typed attributes of the record and the string is not sent. `RUST_LOG` filters `cufflink::run` like any target: `cufflink::run=off` turns the records off and keeps the span attributes.
+
+### What every record carries
+
+| Attribute | Loki | Value |
+|-----------|------|-------|
+| `cufflink.event` | `cufflink_event` | `run` |
+| the [scope](#the-scope) | `service_namespace`, `service_name`, `service_version`, `cufflink_handler`, `cufflink_kind` | as every scoped record carries it. A run that resolved no service carries none |
+| `cufflink.outcome` | `cufflink_outcome` | `ok`, `refused`, `failed` or `cancelled` |
+| `cufflink.duration_ms` | `cufflink_duration_ms` | from the run's start to its end, to the microsecond |
+| `request.id` | `request_id` | [the request id](#the-request-id) |
+| trace id, span id | `trace_id`, `span_id` | the root span's, so the record opens its trace |
+| `cufflink.commit` | `cufflink_commit` | the commit the deployment named; absent when it named none |
+| `cufflink.platform.version` | `cufflink_platform_version` | the binary's release |
+
+A count or a time a run tallies is present only when it is not zero. Loki turns every `.` of an attribute's name into `_`, so a query names `cufflink.outcome` as `cufflink_outcome`.
+
+### HTTP requests
+
+Every request under `/svc` leaves a record, `_meta/health` excepted. The platform's own API, `/health`, `/ready` and `/metrics` leave none. A request no handler resolves (an unknown tenant, service or route, or one answered before its handler runs, such as a 429 or a 413) leaves a record with no scope and no `http.route`, so what a scanner sends is counted without naming anything. A service called in process leaves a record of its own, under its caller's request id.
+
+| Attribute | Value |
+|-----------|-------|
+| `http.request.method` | the method; one outside the known methods is `_OTHER` |
+| `http.route` | the declared route, its parameters as `:name` (`/orders/:id/confirm`); `/_fn/{handler}` under `_fn`; `/{table}`, `/{table}/:id`, `/{table}/batch`, `/{table}/stream`, `/graphql/schema` for CRUD; `/_meta/{leaf}`; `/_jobs/:id` |
+| `http.response.status_code` | the status answered; absent when the client went away first |
+| `user_agent.original` | the client's `User-Agent`, cut to 256 bytes |
+| `cufflink.auth.method` | `jwt`, `api_key` or `service` |
+| `cufflink.auth.api_key_id` | the key's id, never the key |
+| `user.id` | the subject the request was authenticated as |
+| `cufflink.auth.service_account` | `true` for a service account |
+| `cufflink.caller.service`, `cufflink.caller.delegated` | the calling service of a service call, and `true` when it carries a user's identity |
+| `cufflink.claim.<name>` | each claim the manifest names in `observability.claims`, when the token holds it as a string, a number or a boolean |
+| `cufflink.db.calls`, `cufflink.db.duration_ms` | the statements the platform ran for the request, and their time |
+
+The request span carries the same attributes. A 4xx is `refused` and a 5xx `failed`. A 5xx the platform answered for a fault of its own names that fault's class in `error.type` (`trap`, `deadline_exceeded`, `database`, …), and any other names its status. A client that goes away before the answer leaves a `cancelled` record without a status.
+
+A token's email, name and other identifying claims are never recorded: a manifest that names one in `observability.claims` is refused at deploy ([Building on Cufflink](building-on-cufflink.md#what-a-run-records-of-its-caller)).
+
+### Outcome and level
+
+| Outcome | Level | Means |
+|---------|-------|-------|
+| `ok` | info | the work was done |
+| `refused` | info | the run declined the work: a 4xx, a message given up or put off by its handler, a payload the handler does not take |
+| `failed` | error | the run could not do the work: a 5xx, a trap, a timeout, a database fault |
+| `cancelled` | info | the run was stopped before it ended: its client went away, or the binary shut down |
+
+The level is the record's severity, so Loki's `detected_level` and `cufflink logs --level` follow it. A `failed` run's root span has the status `ERROR`.
+
+### Errors
+
+A `failed` or `cancelled` record names its class in `error.type`, one of a closed set, so it can be grouped:
+
+| `error.type` | From |
+|--------------|------|
+| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
+| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime` | the guest's execution |
+| `invalid_answer` | a guest answer the platform cannot read |
+| `database`, `pool` | the database, or its connection pool |
+| `internal` | any other fault of the platform's |
+| `interrupted`, `cancelled` | a shutdown, a client that went away |
+
+`cufflink.error.message` is the platform's own text for the failure, cut to 512 bytes: the message the client received (`Internal database error`) or the execution's (`WASM execution timed out after 30s`). It is never a driver's error and never a guest's body. The detailed `Database error: …` lines stay error-level lines of their own, in the run's span and under its request id, because their text can hold row values.
+
+### Querying
+
+```logql
+{service_namespace="acme"} | cufflink_event="run" | cufflink_outcome="failed"
+{service_name="orders"} | cufflink_event="run" | cufflink_duration_ms > 500
+{service_namespace="acme"} | request_id="4bf92f35-77b3-4da6-a3ce-929d0e0e4736"
+```
+
+The first finds a tenant's failed runs, the second a service's slow ones, the third every record of one request, its run events and its lines alike.
+
 ## Settings
 
 | Setting | Read by | Values | Default |
@@ -150,6 +271,7 @@ A Loki stream is therefore one service of one tenant as one kind of binary ran i
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | platform, worker, web-runner, ext-runner | the collector's OTLP/HTTP address, e.g. `http://otel-collector:4318` | unset: nothing is exported |
 | `OTEL_RESOURCE_ATTRIBUTES` | the same four | `key=value,…`; name the environment with `deployment.environment.name=<env>` | unset |
 | `RUST_LOG` | the same four | a `tracing` filter | `info,cufflink_<component>=debug` (`info,cufflink_platform=debug`, …) |
+| `CUFFLINK_REQUEST_ID_INBOUND` | platform | `keep`, `mint` ([the request id](#the-request-id)); read without regard to case or surrounding spaces, and any other value stops the platform at start | `keep` |
 | `LOKI_URL` | platform | the Loki that [`cufflink logs`](#logs-cufflink-logs) reads | unset: the command is refused |
 | `LOKI_LABEL_MODEL` | platform | `legacy`, `scoped` ([below](#loki_label_model)) | `legacy` |
 | `CUFFLINK_CHILD_TELEMETRY` | web-runner, ext-runner | `legacy`, `scoped` ([children's telemetry](deployment.md#childrens-telemetry)) | `legacy` |
@@ -239,7 +361,7 @@ With that in place, and the collector and the stores on internal addresses only,
 |------|--------------|
 | `otel-collector-config.yaml` | A span or log record that carries a service's [scope](#the-scope) leaves the binary's resource for one named as the tenant's service: `service.namespace` is the tenant, `service.name` the service, `service.version` the version ([above](#what-the-collector-makes-of-it)). A record scoped to a tenant alone stays the binary's, with `cufflink.tenant` beside it. Traces go to Tempo and logs to Loki, both over OTLP. There is no metrics pipeline |
 | `otel-collector-tenant.yaml` | [A runner's collector](deployment.md#a-runners-collector), for where more than one tenant's code runs: everything it receives is forwarded to the collector above as the telemetry of the one tenant its `CUFFLINK_TENANT` names. The compose stack declares it under the profile `tenant-collector` and does not start it |
-| `loki-config.yaml` | OTLP ingestion with the stream labels `service_name`, `service_namespace`, `cufflink_component` and `deployment_environment_name`; everything else a line carries (`detected_level`, `service_version`, `cufflink_handler`, `cufflink_kind`, `trace_id`, `span_id`) is structured metadata. Volume, level detection and patterns are on, which Logs Drilldown needs; lines are kept 30 days |
+| `loki-config.yaml` | OTLP ingestion with the stream labels `service_name`, `service_namespace`, `cufflink_component` and `deployment_environment_name`; everything else a line carries (`detected_level`, `service_version`, `service_instance_id`, `cufflink_handler`, `cufflink_kind`, `request_id`, `trace_id`, `span_id`) is structured metadata. Volume, level detection and patterns are on, which Logs Drilldown needs; lines are kept 30 days |
 | `tempo.yaml` | Span metrics and service graphs written to Prometheus with exemplars, and local blocks for TraceQL metrics, which Traces Drilldown needs; traces are kept 7 days |
 | `prometheus.yml` | Scrapes of the platform (`platform:8080`) and the worker (`wasm-worker:8081`), under the external label `cluster: cufflink`: set the labels that name your own environment. Prometheus is started with `--web.enable-remote-write-receiver` and `--enable-feature=exemplar-storage`, for what Tempo writes. It loads `alerts.yml` |
 | `alerts.yml` | The [alerts](#alerts) on guest memory, checked with `promtool check rules` in CI |

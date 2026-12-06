@@ -1,6 +1,7 @@
 pub mod backoff;
 pub mod db;
 pub mod delivery;
+pub mod event;
 pub mod ext;
 pub mod features;
 pub mod grants;

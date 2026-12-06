@@ -32,7 +32,7 @@ const SUBSYSTEM_FEATURES: [&[&str]; 16] = [
 ];
 
 pub fn platform_version() -> &'static str {
-    option_env!("CUFFLINK_VERSION").unwrap_or(concat!(env!("CARGO_PKG_VERSION"), "-dev"))
+    cufflink_telemetry::release()
 }
 
 pub fn supports(state: &AppState) -> Vec<&'static str> {

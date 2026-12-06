@@ -9,7 +9,7 @@ use crate::wasm_runtime::{Class, CompiledModule, GuestOutput, InvocationKind};
 use crate::AppState;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use cufflink_telemetry::{scoped_span, Kind};
+use cufflink_telemetry::{scoped_span, Kind, Scope};
 use cufflink_types::host::request::GuestRequest;
 use cufflink_types::SseRouteDef;
 use futures_util::{FutureExt, StreamExt};
@@ -582,7 +582,11 @@ fn reduction_span(
         scoped_span!(
             parent: None,
             "sse_event",
-            identity.scope(None).running(Kind::SseReducer, handler),
+            Scope {
+                request_id: crate::middleware::request_id::of_message(message.headers.as_ref())
+                    .map(Into::into),
+                ..identity.scope(None).running(Kind::SseReducer, handler)
+            },
             otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
             otel.kind = "consumer",
             otel.status_code = tracing::field::Empty,
@@ -885,6 +889,32 @@ mod tests {
             [parent]
         );
         assert_eq!(event.status, opentelemetry::trace::Status::Unset);
+    }
+
+    #[test]
+    fn a_reduction_carries_the_well_formed_request_id_of_its_message() {
+        use crate::telemetry::support::span_attribute;
+        let carried = |id: Option<&str>| {
+            let mut message = message("{}");
+            if let Some(id) = id {
+                message
+                    .headers
+                    .get_or_insert_with(Default::default)
+                    .insert("X-Request-Id", id);
+            }
+            let exported = reduced_under_a_request(
+                &message,
+                &mut json!({"seen": 0}),
+                Ok(reduction(json!({"seen": 1}))),
+            );
+            span_attribute(
+                exported.span("acme/receipts/on_progress"),
+                cufflink_telemetry::scope::REQUEST_ID,
+            )
+        };
+        assert_eq!(carried(Some("req-1")).as_deref(), Some("req-1"));
+        assert_eq!(carried(Some("req 1")), None);
+        assert_eq!(carried(None), None);
     }
 
     #[test]

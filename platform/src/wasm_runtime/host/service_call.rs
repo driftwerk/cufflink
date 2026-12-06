@@ -3,9 +3,10 @@ use crate::app::routes::SvcService;
 use crate::auth::delegation::MintedHere;
 use crate::auth::service_identity::{self, Claims, MAX_CALL_DEPTH};
 use crate::egress::{EgressError, EgressGuard, EgressTarget, OutboundRequest};
+use crate::middleware::{request_id, run};
 use crate::policy::{Denied, PolicyKey};
 use crate::router::HOP_BY_HOP_HEADERS;
-use crate::telemetry::{record_response, request_span, resolving};
+use crate::telemetry::{request_span, GuestId};
 use crate::wasm_runtime::budget::Refused;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, DefaultBodyLimit};
@@ -18,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ const ENVELOPE_ALLOWANCE: u64 = 64 * 1024;
 
 const DECODE_ROUNDS: usize = 3;
 
-const RESERVED_HEADERS: [&str; 13] = [
+const RESERVED_HEADERS: [&str; 14] = [
     "authorization",
     "cf-connecting-ip",
     "content-length",
@@ -46,6 +47,7 @@ const RESERVED_HEADERS: [&str; 13] = [
     "x-api-key",
     "x-forwarded-for",
     "x-real-ip",
+    request_id::HEADER,
     service_identity::HEADER,
 ];
 
@@ -323,14 +325,7 @@ fn with_identity(
     let token = HeaderValue::from_str(token)
         .map_err(|e| CallFailure::Transport(format!("identity token: {e}")))?;
     headers.insert(service_identity::HEADER, token);
-    let mut trace = HashMap::new();
-    crate::telemetry::inject_current_context(&mut trace);
-    headers.extend(trace.iter().filter_map(|(name, value)| {
-        Some((
-            HeaderName::from_bytes(name.as_bytes()).ok()?,
-            HeaderValue::from_str(value).ok()?,
-        ))
-    }));
+    crate::telemetry::inject_current_context(&mut headers, GuestId::Replace);
     if has_body && !headers.contains_key(axum::http::header::CONTENT_TYPE) {
         headers.insert(
             axum::http::header::CONTENT_TYPE,
@@ -377,14 +372,14 @@ async fn send_local(
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
     request.extensions_mut().insert(MintedHere);
     let span = request_span(request.method(), request.uri().path(), request.headers());
-    let (response, _) = resolving(service.oneshot(request))
-        .instrument(span.clone())
-        .await;
-    let response = match response {
-        Ok(response) => response,
-        Err(infallible) => match infallible {},
-    };
-    record_response(&span, response.status());
+    let (response, _) = run::serve(&span, request, |request| async {
+        match service.oneshot(request).await {
+            Ok(response) => response,
+            Err(infallible) => match infallible {},
+        }
+    })
+    .instrument(span.clone())
+    .await;
     refuse_event_stream(response.headers())?;
     let status = response.status().as_u16();
     let headers = response_headers(response.headers());
@@ -883,6 +878,7 @@ mod tests {
                 "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01".to_string(),
             ),
             ("tracestate".to_string(), "vendor=1".to_string()),
+            ("X-Request-Id".to_string(), "forged".to_string()),
         ]);
         call.body_b64 = Some(STANDARD.encode(b"{}"));
         let t = target(call).expect("target");

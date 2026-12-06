@@ -1,7 +1,8 @@
 use crate::artifact::ArchiveCaps;
 use crate::child_env::{env_mode, WEB_ENV};
 use crate::host::HostnameFormat;
-use cufflink_settings::Vars;
+use cufflink_nats::NatsAuth;
+use cufflink_settings::{Switch, Vars};
 use cufflink_supervisor::runner_api::{
     platform_url, RunnerKey, RunnerTenant, KEY_FILE_VAR, KEY_VAR,
 };
@@ -81,11 +82,52 @@ impl Reconcile {
     }
 }
 
+const EVENTS_VAR: &str = "WEB_EVENTS";
+const NATS_URL_VAR: &str = "NATS_URL";
+const NATS_VARS: [&str; 5] = [
+    NATS_URL_VAR,
+    "NATS_CREDS_FILE",
+    "NATS_NKEY_SEED",
+    "NATS_USER",
+    "NATS_PASSWORD",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Events {
+    Nats { url: String, auth: NatsAuth },
+    Off { ignored: Vec<&'static str> },
+}
+
+impl Events {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Nats { .. } => "on",
+            Self::Off { .. } => "off",
+        }
+    }
+
+    fn from_vars(vars: &Vars<impl Fn(&str) -> Option<String>>) -> eyre::Result<Self> {
+        match vars.parsed(EVENTS_VAR, Switch::On)? {
+            Switch::On => Ok(Self::Nats {
+                url: vars
+                    .get(NATS_URL_VAR)
+                    .unwrap_or_else(|| "nats://localhost:4222".to_string()),
+                auth: NatsAuth::from_vars(|name| vars.get(name))?,
+            }),
+            Switch::Off => Ok(Self::Off {
+                ignored: NATS_VARS
+                    .into_iter()
+                    .filter(|name| vars.get(name).is_some_and(|value| !value.trim().is_empty()))
+                    .collect(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WebRunnerConfig {
     pub scope: Scope,
-    pub nats_url: String,
-    pub nats_auth: cufflink_nats::NatsAuth,
+    pub events: Events,
     pub runner_port: u16,
     pub apps_dir: String,
     pub base_domain: String,
@@ -113,8 +155,7 @@ impl WebRunnerConfig {
         let reconcile = Reconcile::from_vars(&vars, &scope)?;
         Ok(Self {
             scope,
-            nats_url: or("NATS_URL", "nats://localhost:4222"),
-            nats_auth: cufflink_nats::NatsAuth::from_vars(|name| vars.get(name))?,
+            events: Events::from_vars(&vars)?,
             runner_port,
             apps_dir: or("APPS_DIR", "./apps"),
             base_domain: vars.get("CUFFLINK_BASE_DOMAIN").ok_or_else(|| {
@@ -191,8 +232,13 @@ mod tests {
             ("CUFFLINK_BASE_DOMAIN", "example.com"),
         ]))
         .expect("defaults");
-        assert_eq!(config.nats_url, "nats://localhost:4222");
-        assert_eq!(config.nats_auth, cufflink_nats::NatsAuth::Anonymous);
+        assert_eq!(
+            config.events,
+            Events::Nats {
+                url: "nats://localhost:4222".into(),
+                auth: NatsAuth::Anonymous
+            }
+        );
         assert_eq!(config.runner_port, 3100);
         assert_eq!(config.apps_dir, "./apps");
         assert_eq!(config.base_domain, "example.com");
@@ -227,6 +273,7 @@ mod tests {
             ("SHUTDOWN_GRACE_SECS", "soon"),
             ("WEB_ARTIFACT_MAX_BYTES", "-1"),
             ("WEB_DRAIN_GRACE_SECS", "-1"),
+            (EVENTS_VAR, "no"),
         ] {
             assert!(
                 WebRunnerConfig::load(cufflink_settings::fixed(&[
@@ -238,6 +285,52 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    fn events(pairs: &[(&str, &str)]) -> eyre::Result<Events> {
+        Events::from_vars(&Vars(cufflink_settings::fixed(pairs)))
+    }
+
+    #[test]
+    fn events_are_on_unless_switched_off() {
+        assert_eq!(
+            events(&[
+                (NATS_URL_VAR, "nats://nats:4222"),
+                ("NATS_USER", "runner"),
+                ("NATS_PASSWORD", "nats-secret"),
+            ])
+            .expect("on by default"),
+            Events::Nats {
+                url: "nats://nats:4222".into(),
+                auth: NatsAuth::UserPassword {
+                    user: "runner".into(),
+                    password: "nats-secret".into()
+                }
+            }
+        );
+        assert_eq!(events(&[(EVENTS_VAR, "on")]).expect("on").as_str(), "on");
+        assert_eq!(
+            events(&[(EVENTS_VAR, " off "), (NATS_URL_VAR, " ")]).expect("off"),
+            Events::Off { ignored: vec![] }
+        );
+        assert_eq!(
+            events(&[
+                (EVENTS_VAR, "off"),
+                (NATS_URL_VAR, "nats://nats:4222"),
+                ("NATS_USER", "runner"),
+                ("NATS_CREDS_FILE", "/run/secrets/nats.creds"),
+            ])
+            .expect("a NATS setting is ignored, even one that would be refused with events on"),
+            Events::Off {
+                ignored: vec![NATS_URL_VAR, "NATS_CREDS_FILE", "NATS_USER"]
+            }
+        );
+        assert_eq!(
+            events(&[(EVENTS_VAR, "false")])
+                .expect_err("not a switch")
+                .to_string(),
+            "WEB_EVENTS has an invalid value \"false\": expected on or off, not \"false\""
+        );
     }
 
     #[test]
@@ -284,8 +377,11 @@ mod tests {
             }
         );
         assert_eq!(
-            config.nats_auth,
-            cufflink_nats::NatsAuth::NKeySeed("in /run/secrets/nats-seed".into())
+            config.events,
+            Events::Nats {
+                url: "nats://localhost:4222".into(),
+                auth: NatsAuth::NKeySeed("in /run/secrets/nats-seed".into())
+            }
         );
         assert_eq!(
             config.status_token.as_deref(),
