@@ -1,7 +1,7 @@
 # Wide events: one structured event per handler run
 
-Accepted. Issue #140. PRs 1–3 of section 13 are merged (#145, #142,
-#147); this note describes what they built, and the rest as designed.
+Accepted. Issue #140. PRs 1–4 of section 13 are merged (#145, #142, #147,
+#148); this note describes what they built, and the rest as designed.
 
 A handler run leaves no single record of what happened today. The status
 and the duration exist only as metrics. A guest can log only prose. The
@@ -64,7 +64,7 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
 
 ## 1. What the platform does today
 
-Line numbers are those of `main` once PRs 1–3 merged. Where those PRs
+Line numbers are those of `main` once PRs 1–4 merged. Where those PRs
 changed a fact, the row says what the code does now.
 
 | Fact | Where |
@@ -72,17 +72,17 @@ changed a fact, the row says what the code does now.
 | The guest log import takes a level and a string. The host logs it as `"[wasm] {}"` at the guest's level, target `cufflink_platform::wasm_runtime::host::log` | `cufflink-fn/src/log.rs:9-40`, `platform/src/wasm_runtime/host/log.rs:12-20` |
 | Guest lines run inside the `wasm_handler` span, which carries the scope; the `[wasm]` lines therefore carry `cufflink.*` and the trace | `platform/src/wasm_runtime/mod.rs:1026-1032`, `telemetry/src/scope.rs:156-200` |
 | An OTLP log record is stamped with the scope and the trace and span ids by `ScopeLogProcessor`, from a thread-local `EventScope` the `ScopeLayer` sets around each event. Records of the targets `cufflink::run` and `cufflink::guest` are built by the `ScopeLayer` itself (2.4) | `telemetry/src/scope/layer.rs:85-170`, `322-340`, `telemetry/src/scope/logs.rs` |
-| The request span holds `http.method`, `url.path`, `http.response.status_code` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}` once a handler resolves it | `platform/src/telemetry.rs:94-124` |
-| `TraceLayer` only records the response status on the span; it logs nothing | `platform/src/app/layers.rs:243-253` |
-| A custom route logs `Executing WASM handler '<h>'` at info, with no status or duration. A CRUD route logs nothing | `platform/src/router/custom/dispatch.rs:347-351` |
+| The request span holds `http.method`, `url.path` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}` once a handler resolves it. `http.request.method` and `http.response.status_code` are set by the run's `finish`, or by `record_response` on a request that leaves no record (8) | `platform/src/telemetry.rs:155-198` |
+| `TraceLayer` opens the request span and records nothing on it (`on_response(())`); it logs nothing | `platform/src/app/layers.rs:244-250` |
+| Every request under `/svc/` but `_meta/health` leaves one `cufflink::run` record (section 4). The custom route's `Executing WASM handler '<h>'` line is gone | `platform/src/middleware/run.rs` |
 | Each subscription message and each inline schedule fire logs `Executing WASM <kind> handler '<h>'` and `WASM <kind> handler '<h>' completed: <first 200 chars of the response>` at info. A failed fire also logs `Schedule '<name>' failed: <reason>` | `platform/src/nats_manager/subscriptions.rs:806-810`, `873-880`, `platform/src/schedules/work.rs:369-372` |
-| `PlatformError::into_response` logs `Database error: {:?}`, `Pool error: {:?}` and `Internal error: {:?}` at error. The `Debug` of a Postgres error can hold row values | `platform/src/errors.rs:110-134` |
+| `PlatformError::into_response` logs `Database error: {:?}`, `Pool error: {:?}` and `Internal error: {:?}` at error. The `Debug` of a Postgres error can hold row values | `platform/src/errors.rs:114-143` |
 | `db.v2.*` spans carry the name and the kind alone | `platform/src/wasm_runtime/host/db_v2/mod.rs:170-174` |
-| `middleware::request_id::accept` keeps the first incoming `X-Request-Id` that is well formed, mints one otherwise, and writes the chosen id onto the request; the response echoes it. `CUFFLINK_REQUEST_ID_INBOUND` sets the rule (7.1) | `platform/src/middleware/request_id.rs`, `app/layers.rs:255-262` |
-| The request id is the scope's sixth attribute: every span and record under a run carries it. It also reaches the custom-route audit record and the outbox's audit rows | `telemetry/src/scope.rs`, `platform/src/telemetry.rs:110-112`, `router/custom/dispatch.rs:367-376`, `outbox/emit.rs:63,140` |
-| `traceparent`, `tracestate` and `X-Request-Id` travel together. Every outbound path goes through `telemetry::inject_current_context` or `traced_nats_headers`: NATS publishes, the outbox (headers stored with the row), worker dispatch, jobs, extension calls, fetches and service calls. A `traceparent` or `tracestate` a guest sets is dropped; a guest's `X-Request-Id` is dropped except on a fetch (7.3) | `platform/src/telemetry.rs:133-268`, `host/nats.rs:190-215`, `255`, `host/http.rs:123`, `270`, `590`, `host/service_call.rs:328`, `worker_dispatch.rs:153,221`, `router/jobs/mod.rs:98,263`, `host/ext.rs:246` |
-| An in-process service call builds its own `request_span`, `resolving` and `record_response` around `oneshot`, beside the HTTP stack's own copy of the same three steps | `platform/src/wasm_runtime/host/service_call.rs:374-382`, `app/layers.rs:243-253`, `middleware/http_metrics.rs:11-26` |
-| `resolving` keeps the route a handler resolved in a task-local. The metrics middleware labels `cufflink_http_request_duration_seconds` with it | `platform/src/telemetry.rs:55-66`, `middleware/http_metrics.rs` |
+| `middleware::request_id::accept` keeps the first incoming `X-Request-Id` that is well formed, mints one otherwise, and writes the chosen id onto the request; the response echoes it. `CUFFLINK_REQUEST_ID_INBOUND` sets the rule (7.1) | `platform/src/middleware/request_id.rs`, `app/layers.rs:251-258` |
+| The request id is the scope's sixth attribute: every span and record under a run carries it. It also reaches the custom-route audit record and the outbox's audit rows | `telemetry/src/scope.rs`, `platform/src/telemetry.rs:170-172`, `router/custom/dispatch.rs:375-381`, `outbox/emit.rs:63,140` |
+| `traceparent`, `tracestate` and `X-Request-Id` travel together. Every outbound path goes through `telemetry::inject_current_context` or `traced_nats_headers`: NATS publishes, the outbox (headers stored with the row), worker dispatch, jobs, extension calls, fetches and service calls. A `traceparent` or `tracestate` a guest sets is dropped; a guest's `X-Request-Id` is dropped except on a fetch (7.3) | `platform/src/telemetry.rs:200-335`, `host/nats.rs:190-215`, `255`, `host/http.rs:123`, `270`, `590`, `host/service_call.rs:328`, `worker_dispatch.rs:153,224`, `router/jobs/mod.rs:98,263`, `host/ext.rs:246` |
+| An in-process service call opens its own `request_span` and serves the callee through `run::serve`, the function the HTTP layer `run::http` serves every request through, so the callee leaves its own record (4.3) | `platform/src/wasm_runtime/host/service_call.rs:374-381`, `middleware/run.rs:24-63` |
+| `telemetry::running` keeps the run's `RunEvent` and the route a handler resolved in the task-local `RUN`. `run::http` labels `cufflink_http_request_duration_seconds` with that route | `platform/src/telemetry.rs:59-91`, `middleware/run.rs:24-40` |
 | Host functions are grouped into features (`HOST_FEATURES`). A module declares the SDK features it uses in its `cufflink.features` section, and a platform that does not advertise one refuses the deploy | `platform/src/wasm_runtime/host/mod.rs:530-597`, `cufflink-fn/src/features.rs` |
 | The SDK's native build routes host calls to a thread-local `HostSet`, which the `test-host` feature installs. Off wasm, `log::*` is a no-op | `cufflink-fn/src/host/mod.rs`, `cufflink-fn/src/log.rs:35-38` |
 | `cufflink_testkit::otlp::Capture` receives a platform's OTLP export in integration tests | `platform/tests/telemetry_scope.rs` |
@@ -151,7 +151,7 @@ lives under `cufflink.`, so no platform field can collide with a guest's
 | Attribute | Type | Value |
 |-----------|------|-------|
 | `http.request.method` | string | the method, from the set the metrics name. A method outside it is `_OTHER`, as semconv asks; the metric's own label for it stays `other` |
-| `http.route` | string | the route template the handler resolved, relative to the service and always starting with `/`: the declared path (`/orders/:id`), `/{table}` or `/{table}/:id`, `/graphql`, `/_meta/{leaf}` or `/_jobs/:id`. Absent when unresolved |
+| `http.route` | string | the route template the handler resolved, relative to the service and always starting with `/`: the declared path, its parameters as `:name` (`/orders/:id/confirm`), or `/_fn/{handler}` under `_fn`; CRUD's `/{table}`, `/{table}/:id`, `/{table}/batch`, `/{table}/stream`, `/graphql` and `/graphql/schema`, and `/:id` (or `/:id/:id`) for a table the service does not serve, as its span name is; `/_meta/{leaf}`; `/_jobs/:id`; a public document's `/{mount}/*file`. Absent when unresolved |
 | `http.response.status_code` | int | the status |
 | `user_agent.original` | string | the `User-Agent`, cut to 256 bytes |
 
@@ -320,11 +320,15 @@ whose fields matter most.
 - `Invocation` gains `event: RunEvent`, and `HostState` holds it, so every
   host function of the guest reaches it directly. A retry for capacity
   happens before the guest starts, so it has set nothing.
-- On the HTTP path a `tokio::task_local!` named `RUN` replaces `RESOLVED`
-  (`telemetry.rs:55`). `resolve()` records the route on it. The auth
-  extractor records the caller. CRUD's statement executor and the hook
-  runner add their tallies through it. Dispatch hands it to the guest's
-  `Invocation`.
+- On the HTTP path the `tokio::task_local!` `RUN` (`telemetry.rs:59-91`)
+  holds the request's `RunEvent` and the route name, through
+  `telemetry::running`.
+  - `telemetry::resolve(Resolved { scope, leaf, route, commit })` records
+    the scope, `http.route` and `cufflink.commit` on it.
+  - Route authorization records the caller, where the principal and the
+    manifest's claims are both known (2.5).
+  - Every statement a tenant session runs under it is tallied (2.6).
+  - Dispatch hands it to the guest's `Invocation` (PR 6).
 
 **Emission is one function**, `RunEvent::finish(self, end: RunEnd)`. It
 computes the outcome, level and body from `RunEnd`, sets every attribute on
@@ -386,11 +390,17 @@ records who a body says called.
 - `user.id` is the token's `sub`.
   - The `user.*` registry is the current semantic convention.
   - `enduser.*` has moved out of the registry to the client-side conventions.
-- An API key adds `cufflink.auth.api_key_id`.
+- `cufflink.auth.method` is `jwt`, `api_key` or `service`. An API key adds
+  `cufflink.auth.api_key_id`, the key's id, never the key; a partner API key
+  is an `api_key` too, with its own id. A service account adds
+  `cufflink.auth.service_account`.
 - A service call adds `cufflink.caller.service`, and `cufflink.caller.delegated`
   when it carries the end user.
 - A consumer, a schedule or a job has no caller. A job that carries an
   `AuthSnapshot` records its `sub` as `user.id`.
+- `middleware::run::Caller { user, partner, call }` records these on the
+  current run, with the manifest's claims, at route authorization, `_meta`
+  and `_jobs`: the auth extractor does not know the service's claims.
 
 **Names, emails and usernames are never recorded.** `AuthUser.name`,
 `email` and `preferred_username` stay off the event, the span and every
@@ -422,7 +432,8 @@ cufflink::service! {
 - Each named claim whose value is a string, a number or a bool becomes
   `cufflink.claim.<name>`. A string is cut to 256 bytes. An array, an object
   or a missing claim records nothing.
-- The deploy validator refuses a manifest that:
+- The `service!` macro, at build time, and the deploy validator refuse a
+  manifest that:
   - names more than 8 claims;
   - names a claim that is not `[a-z][a-z0-9_]{0,63}`;
   - names one of the identity claims of OpenID Connect:
@@ -442,8 +453,10 @@ Each tally is two numbers on the `RunFacts`: a count and a total duration.
   call for its histogram. The same `started.elapsed()` is added to the
   run's tally, so there is no second clock. The v1 `db_query`,
   `db_execute`, `db_execute_all` and `db_query_read_only` add theirs where
-  they record their metrics. CRUD's executor adds its statements through
-  `RUN`.
+  they record their metrics (PR 6). On the HTTP path every statement a
+  tenant session runs under `RUN` is tallied by `telemetry::tallied`
+  (`tenant_sessions.rs`), so a CRUD route's statements and its hooks'
+  count without a call site of their own.
 - **http**: `http_fetch*` add theirs.
 - **service calls**: `service_call` adds its own.
 - **NATS**: `nats_publish*` and `nats_request` add theirs.
@@ -466,19 +479,22 @@ platform cannot tell them apart from the parameters.
 | Class | From |
 |-------|------|
 | `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
-| `trap`, `out_of_memory`, `deadline_exceeded`, `fuel_exhausted`, `runtime` | `ExecutionError` |
-| `invalid_answer` | a guest answer the platform cannot read |
+| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime`, `invalid_answer`, `interrupted`, `cancelled`, `503` | `ExecutionError::class`: a trap; the memory limit or an answer too large; the deadline; a handler not found, undelivered or a runtime fault; an unreadable answer; a shutdown or a run not started; a cancellation; an overload |
+| `fuel_exhausted` | reserved in `ErrorClass` for a fuel limit; nothing produces it yet |
 | `database`, `pool` | `PlatformError::Database`, `DatabaseOp` at 5xx, `Pool` |
-| `internal` | `PlatformError::Internal`, `Eyre` |
-| `enqueue`, `interrupted`, `cancelled`, `reducer_failed`, `state_over_limit` | as in 2.3 |
+| `internal` | `PlatformError::Internal`, `SchemaMigration`, `Eyre`, and a failure a WASM worker answered (its wire carries no class; only the worker's own timeout is `deadline_exceeded`) |
+| `enqueue`, `reducer_failed`, `state_over_limit` | as in 2.3 |
 
-- `PlatformError::into_response` puts its class on the response as an
-  extension, `ErrorClass`, which the HTTP path reads in `finish`.
+- `PlatformError::Execution { class, message }` carries an execution
+  error's class to the response; its wire body is that of `Internal`.
+- `PlatformError::into_response` inserts a `Failure { class, message }`
+  extension on the response for every class above, which the HTTP path
+  passes to `finish` as `RunEnd::Http`'s `failure`.
 - `cufflink.error.message` is only ever text the platform wrote: the message
   the client received (`"Internal database error"`) or the `ExecutionError`'s
-  display (`"WASM handler timed out after 30s"`).
+  display (`"WASM execution timed out after 30s"`).
 - It is never a `Debug` of a driver error, and never a guest's body.
-- The detailed `Database error: {:?}` lines of `errors.rs:110-134` stay as
+- The detailed `Database error: {:?}` lines of `errors.rs:114-143` stay as
   they are: error-level diagnostic lines in the request span. They now
   carry `request.id` (section 7.2), so they sit beside their event. Their
   text can hold row values, so it never moves into the event.
@@ -535,24 +551,24 @@ keys, `RESOURCE` and `LOKI_OWN` stays at or under 128.
 
 ### 4.1 One layer
 
-`middleware::http_metrics::record` becomes `middleware::run::http`. The new
-layer:
+`middleware::run::http`, which replaced `middleware::http_metrics::record`,
+serves every request:
 
-1. opens `RUN`;
-2. runs the inner service;
-3. records the existing histogram, with the same name, labels and values;
-4. finishes the event.
+1. it serves the request through `run::serve` (4.3), which opens `RUN` and
+   runs the inner service;
+2. it records the existing histogram, with the same name, labels and
+   values, under the route the handler resolved.
 
-It moves from outside `TraceLayer` to directly inside it, so the event is
-emitted in the request span and stamps its trace. The histogram's duration
-then excludes the time `TraceLayer` spends opening the span, a few
-microseconds. Its labels do not change.
+It sits directly inside `TraceLayer`, so the event is emitted in the
+request span and stamps its trace. The histogram's duration excludes the
+time `TraceLayer` spends opening the span, a few microseconds. Its labels
+did not change.
 
 ```rust
 // app/layers.rs: each `.layer` wraps the ones before it, so `run::http`
 // sits inside `TraceLayer`, outside the rate limiter and CORS
 .layer(axum::middleware::from_fn(middleware::run::http))
-.layer(TraceLayer::new_for_http().make_span_with(…))   // on_response removed
+.layer(TraceLayer::new_for_http().make_span_with(…).on_response(()))
 .layer(middleware::request_id::propagate_layer())
 .layer(axum::middleware::from_fn_with_state(
     middleware::request_id::Accepting { inbound: state.config.request_id, keys: state.service_identity.clone() },
@@ -564,27 +580,38 @@ Sitting outside the rate limiter and CORS is what lets a 429 and a
 preflight leave their unscoped records (table 2.1).
 
 On a request that emits no record (table 2.1: outside `/svc/`, or
-`_meta/health`), `run::http` runs the inner service and records the
-histogram as today. It creates no `RunEvent`. The predicate is one
-function, `run::emits(path)`, unit-tested on each row of table 2.1.
+`_meta/health`), `run::serve` runs the inner service and creates no
+`RunEvent`; `record_response` sets the span's method and status (8). The
+predicate is one function, `run::emits(path)`, unit-tested on each row of
+table 2.1.
 
 ### 4.2 What reaches `RUN`
 
 | Who | Records |
 |-----|---------|
-| `telemetry::resolve` | `http.route` and the scope, as it renames the span today |
-| the auth extractor, once a token or key is verified | the caller (2.5) |
-| custom dispatch | hands `RUN` to the `Invocation`, and the guest's host functions write to it |
-| CRUD's executor and hooks | tallies; a hook's guest writes fields as a route's does |
-| `PlatformError::into_response` | `ErrorClass` on the response |
+| `run::serve` | `http.request.method` and `user_agent.original` when it opens the event, and the answer when it finishes it |
+| `telemetry::resolve` | `http.route`, `cufflink.commit` and the scope, as it renames the span |
+| route authorization, `_meta` and `_jobs` | the caller and its claims (2.5) |
+| a tenant session | the tally of every statement it runs (2.6) |
+| custom dispatch | hands `RUN` to the `Invocation`, and the guest's host functions write to it (PR 6) |
+| `PlatformError::into_response` | a `Failure { class, message }` on the response (2.7) |
 
 ### 4.3 In-process service calls
 
-The in-process path keeps its own copy of the request span, `resolving` and
-`record_response` (`service_call.rs:379-386`). Both paths call one function,
-`run::serve(request, service) -> Response`. It opens the span, runs the
-service under `RUN` and finishes the event. The middleware becomes
-`run::serve` plus the histogram. The two copies go, and an in-process call
+Both paths call one function:
+
+```rust
+pub(crate) async fn serve<F>(root: &Span, request: Request, inner: impl FnOnce(Request) -> F)
+    -> (Response, Option<String>)
+where F: Future<Output = Response>
+```
+
+The caller opens the request span and passes it as `root`: `TraceLayer`
+on the HTTP path, and `service_call.rs:374-381` in process. `serve` opens
+the event when the path emits one, runs `inner` under `RUN`, and finishes
+the event with the answer, or `cancelled` from a guard's `Drop` when the
+future is dropped first. It answers the route name the handler resolved,
+which `run::http` labels its histogram with. An in-process call therefore
 emits its callee's event exactly as an HTTP call to the callee does.
 
 ## 5. Guest enrichment
@@ -790,7 +817,7 @@ shows up here without reading a single record.
 ### 6.2 Removed lines and idle runs
 
 **Removed:**
-- `Executing WASM handler '<h>'` (`dispatch.rs:347-351`);
+- `Executing WASM handler '<h>'` of a custom route (removed in PR 4);
 - `Executing WASM <kind> handler '<h>'` and `WASM <kind> handler '<h>'
   completed: <preview>` (`subscriptions.rs:806-810`, `873-880`), and
   `response_preview` with them;
@@ -959,10 +986,11 @@ so the reader of a message header must not depend on casing.
 ## 8. Spans
 
 - The root span of a run gets every attribute of its event (2.4).
-- The request span gains `http.request.method` and `http.route`. It stops
-  declaring and recording `http.response.status_code` itself, because
-  `finish` sets it from `RunEnd::Http`; otherwise the span would carry it
-  twice.
+- The request span gains `http.request.method` and `http.route`. It no
+  longer declares `http.response.status_code`: `finish` sets it from
+  `RunEnd::Http`, and on a request that leaves no record (outside `/svc/`,
+  or `_meta/health`) `record_response` sets it with
+  `http.request.method`. Either way the span carries it once.
   - It keeps `http.method` and `url.path` in this release, so existing
     TraceQL and dashboards keep working.
   - The release notes deprecate `http.method` on spans. It is removed in the
@@ -1088,9 +1116,15 @@ A test guest, `test-guests/guests/events.rs`, has these handlers:
 | `consume_always` | a subscription with `ack = always` that answers 500 |
 | `sweep_job` | a schedule run as a job that calls `idle()` and answers 200 |
 
-`platform/tests/run_events.rs` drives the platform with
-`cufflink_testkit::otlp::Capture`. It asserts each record's fields and the
-root span's attributes. The first five tests are #140's acceptance list:
+The integration tests drive the platform with
+`cufflink_testkit::otlp::Capture`, and assert each record's fields and the
+root span's attributes. They live in one file per path, so PRs 4 and 5 do
+not edit one file: `platform/tests/run_events_http.rs` holds tests 1–3, 10
+and 11 (PR 4, with test 1's `cufflink.db.calls` from a CRUD request until
+PR 6 adds a guest's own query), and the message, schedule and job tests go
+in a sibling file of PR 5. PR 6 merges them into
+`platform/tests/run_events.rs`. The first five tests are #140's acceptance
+list:
 
 1. **HTTP ok.**
    - One record, `cufflink.event=run`, at info, with:
@@ -1171,12 +1205,14 @@ the removed lines move to the new records.
 
 - `docs/observability.md`:
   - a section "Run events", holding the tables of 2.1–2.3 and 2.7, the
-    Loki names, and example LogQL;
+    Loki names, and example LogQL. PR 4 wrote it with "HTTP requests",
+    "Outcome and level", "Errors" and "Querying"; PR 5 adds messages,
+    schedules and jobs;
   - the scope table's `request.id`, the "Instance" and "Request" rows of
     the contract table, the section "The request id" and the setting
     `CUFFLINK_REQUEST_ID_INBOUND` (done in PRs 1 and 3);
   - the metrics reference gains the counter of 5.5;
-  - "stdout" describes `cufflink.attributes`.
+  - "stdout" describes `cufflink.attributes` (done in PR 4).
 - `docs/service-calls.md`: what becomes of a guest-set `X-Request-Id` on a
   call (done in PR 3).
 - `docs/wasm-guide.md`:
@@ -1188,7 +1224,7 @@ the removed lines move to the new records.
   - what becomes of a guest-set `X-Request-Id` on a fetch (done in PR 3).
 - `docs/versions.md`: `wide_events` and `wide-events`.
 - `docs/building-on-cufflink.md`: the manifest's `observability.claims` and
-  the PII stance.
+  the PII stance (done in PR 4).
 - The canonical dashboards (`infra/monitoring/`) move their TraceQL to
   `http.request.method` and gain a "Runs" panel. It shows failed and refused
   runs by service, from `cufflink_event="run"`.
@@ -1213,7 +1249,7 @@ its own tests and docs.
 | 1. `telemetry: run events` | `cufflink_telemetry::run` (`RunEvent`, `RunEnd`, `Settled`, `Failure`, `ErrorClass`, `RunOutcome`, `Call`, `finish`), the `ScopeLayer`'s own export of `cufflink::run` and `cufflink::guest` records with typed attributes, root-span attributes, `request.id` in the scope, `service.instance.id` on the resource, `cufflink_telemetry::release()`. Unit and record tests | 2 | merged, #145 |
 | 2. `types: event rules` | `cufflink-types::event`: key syntax, reserved names, Loki-name collision, limits, value parsing, `Fields`, and `event::attribute` (`RUN`, `RESOURCE`, `LOKI_OWN`), the names every attribute is written under. Unit tests | — | merged, #142 |
 | 3. `platform: request id end to end` | `request_id::accept` and its service-call rule under `mint`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context` with `Carrier` and `GuestId`, the fetch exception, `PROPAGATED_HEADERS` and `x-request-id` in `RESERVED_HEADERS`, extraction in consumers, jobs and the worker. Integration tests 8 (without the guest-enqueued row, the worker and event parts) and 9 | 1 | merged, #147 |
-| 4. `platform: HTTP run events` | `middleware::run` and `run::serve`, `RUN` replacing `RESOLVED`, the in-process path folded in, the caller and `observability.claims` with its validator, `ErrorClass` from `PlatformError`, CRUD and hook tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span, and `http.response.status_code` left to `finish` (8). Integration tests 1–3 (without the guest fields), 10 and 11 | 1, 3 | |
+| 4. `platform: HTTP run events` | `middleware::run` (`http`, `serve`, `emits`, `Caller`) replacing `http_metrics`, `RUN` and `telemetry::running` replacing `RESOLVED`, `resolve(Resolved { scope, leaf, route, commit })` at every resolve site, the in-process path folded in, the caller and `observability.claims` with the `service!` macro's and the deploy validator's checks, `ExecutionError::class`, `PlatformError::Execution` and the `Failure` extension, the tenant session's statement tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span, and `http.response.status_code` left to `finish` or `record_response` (8). Integration tests 1–3 (without the guest fields), 10 and 11, in `platform/tests/run_events_http.rs` | 1, 3 | merged, #148 |
 | 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed reductions and `on_migrate`; the exhaustive mapping of `Outcome` and `HandlerFailure` to `Settled`, tested under both ack modes; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `job is enqueued` lines. Integration tests 4 and 12 (without the guest fields) | 1, 3 | |
 | 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`. Integration tests 1–8 completed, and 13 | 2, 4, 5 | |
 | 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 | |
@@ -1264,7 +1300,7 @@ together. Publishing needs the owner's yes.
 
 ## 16. Owner decisions
 
-Decided on 6 Dec: the owner took every recommended default.
+Decided on 6 December 2026: the owner took every recommended default.
 
 | # | Question | Decision |
 |---|----------|----------|
