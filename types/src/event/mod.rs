@@ -53,13 +53,17 @@ pub const RESERVED_PREFIXES: &[&str] = &[
 
 pub const RESERVED_KEYS: &[&str] = &["level", "severity", "message", "body"];
 
+/// Every Loki name under it is the platform's: `cufflink.claim.<name>` is
+/// open-ended.
+const PLATFORMS_LOKI_PREFIX: &str = "cufflink_";
+
 /// What the fields are set on, which sets how many they may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Allowance {
     /// A run's event: 48 keys and 4 KiB of values, plus the guest's error
     /// code.
     Run,
-    /// One log line: 16 keys.
+    /// One log line: 16 keys, whose values can never reach the 4 KiB.
     Line,
 }
 
@@ -72,10 +76,7 @@ impl Allowance {
     }
 
     pub const fn bytes(self) -> usize {
-        match self {
-            Self::Run => 4 * 1024,
-            Self::Line => 16 * MAX_VALUE_BYTES,
-        }
+        4 * 1024
     }
 }
 
@@ -142,13 +143,14 @@ fn is_segment(segment: &str) -> bool {
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn is_platforms_loki_name(loki: &str) -> bool {
-    loki.starts_with("cufflink_")
-        || attribute::LOKI_OWN.contains(&loki)
-        || attribute::RUN
+fn is_platforms_loki_name(key: &str) -> bool {
+    key.get(..PLATFORMS_LOKI_PREFIX.len())
+        .is_some_and(|head| attribute::same_loki_name(head, PLATFORMS_LOKI_PREFIX))
+        || attribute::LOKI_OWN
             .iter()
+            .chain(attribute::RUN)
             .chain(attribute::RESOURCE)
-            .any(|name| attribute::loki_name(name) == loki)
+            .any(|name| attribute::same_loki_name(name, key))
 }
 
 /// Whether a guest may set `key`, before the keys already set are
@@ -162,7 +164,7 @@ pub fn check_key(key: &str) -> Result<(), KeyError> {
             .any(|prefix| key.starts_with(prefix))
     {
         Err(KeyError::Reserved)
-    } else if is_platforms_loki_name(&attribute::loki_name(key)) {
+    } else if is_platforms_loki_name(key) {
         Err(KeyError::Collision)
     } else {
         Ok(())
@@ -177,17 +179,24 @@ pub fn is_error_code(code: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
 }
 
+fn floor(text: &str, max: usize) -> &str {
+    (0..=max)
+        .rev()
+        .find_map(|end| text.get(..end))
+        .unwrap_or_default()
+}
+
 /// `text` cut at a character boundary so that it ends in `…` and holds `max`
-/// bytes at most; `text` itself when it already fits.
+/// bytes at most; `text` itself when it already fits. A `max` too small for
+/// the `…` keeps what fits and no `…`.
 pub fn cut(text: &str, max: usize) -> Cow<'_, str> {
     if text.len() <= max {
         return Cow::Borrowed(text);
     }
-    let kept = (0..=max.saturating_sub(ELLIPSIS.len_utf8()))
-        .rev()
-        .find_map(|end| text.get(..end))
-        .unwrap_or_default();
-    Cow::Owned(format!("{kept}{ELLIPSIS}"))
+    Cow::Owned(match max.checked_sub(ELLIPSIS.len_utf8()) {
+        Some(room) => format!("{}{ELLIPSIS}", floor(text, room)),
+        None => floor(text, max).to_owned(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -225,7 +234,9 @@ impl Value {
 
 type Entries = Vec<(String, Result<Value, Dropped>)>;
 
-/// The entries of a call's body, a JSON object of scalars, in key order.
+/// The entries of a call's body, a JSON object of scalars, in key order
+/// whatever order the body wrote them in, so that which of two keys with one
+/// Loki name is kept never depends on serde_json's features.
 pub fn entries(body: &[u8]) -> Result<Entries, Dropped> {
     if body.len() > MAX_BODY_BYTES {
         return Err(Dropped::Bytes);
@@ -234,6 +245,8 @@ pub fn entries(body: &[u8]) -> Result<Entries, Dropped> {
         Ok(serde_json::Value::Object(object)) => Ok(object
             .into_iter()
             .map(|(key, value)| (key, Value::from_json(value)))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
             .collect()),
         _ => Err(Dropped::NotJson),
     }
@@ -336,11 +349,10 @@ impl Fields {
             },
             scalar => (scalar, false),
         };
-        let loki = attribute::loki_name(key);
         if self
             .values
             .keys()
-            .any(|set| set != key && attribute::loki_name(set) == loki)
+            .any(|set| set != key && attribute::same_loki_name(set, key))
         {
             return Err(Dropped::Collision);
         }

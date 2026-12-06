@@ -153,6 +153,12 @@ pub fn loki_name(name: &str) -> String {
     name.replace('.', "_")
 }
 
+/// Whether `a` and `b` share a Loki name, without building either.
+pub fn same_loki_name(a: &str, b: &str) -> bool {
+    let loki = |byte: u8| if byte == b'.' { b'_' } else { byte };
+    a.len() == b.len() && a.bytes().map(loki).eq(b.bytes().map(loki))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -177,5 +183,15 @@ mod tests {
             "messaging_consumer_group_name"
         );
         assert_eq!(loki_name("order_id"), "order_id");
+    }
+
+    #[test]
+    fn two_names_share_a_loki_name_when_their_dots_and_underscores_line_up() {
+        assert!(same_loki_name("order.id", "order_id"));
+        assert!(same_loki_name("order.id", "order.id"));
+        assert!(same_loki_name(SERVICE_INSTANCE_ID, "service_instance_id"));
+        assert!(!same_loki_name("order.id", "order.ids"));
+        assert!(!same_loki_name("order.id", "orderxid"));
+        assert!(!same_loki_name("", "a"));
     }
 }

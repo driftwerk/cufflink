@@ -141,7 +141,10 @@ fn past_the_byte_allowance_a_value_is_dropped_and_only_current_values_count() {
         Some(("k0", &text("short")))
     );
     assert_eq!(fields.dropped(), 2);
-    assert_eq!(Allowance::Run.bytes(), 4096);
+    assert_eq!(
+        (Allowance::Run.bytes(), Allowance::Line.bytes()),
+        (4096, 4096)
+    );
 }
 
 #[test]
@@ -315,4 +318,41 @@ fn every_reason_is_named_as_the_metric_labels_it() {
     assert_eq!(Dropped::from(KeyError::Syntax), Dropped::Syntax);
     assert_eq!(Dropped::from(KeyError::Reserved), Dropped::Reserved);
     assert_eq!(Dropped::from(KeyError::Collision), Dropped::Collision);
+}
+
+#[test]
+fn a_cut_never_passes_its_limit_even_below_the_ellipsis() {
+    let text = "éabcd";
+    assert_eq!(cut(text, 0), "");
+    assert_eq!(cut(text, 1), "");
+    assert_eq!(cut(text, 2), "é");
+    assert_eq!(cut(text, 3), ELLIPSIS.to_string());
+    assert_eq!(cut(text, 4), format!("{ELLIPSIS}"));
+    assert_eq!(cut(text, 5), format!("é{ELLIPSIS}"));
+    assert_eq!(cut(text, 6), text);
+    (0..=text.len()).for_each(|max| assert!(cut(text, max).len() <= max, "{max}"));
+}
+
+#[test]
+fn which_of_two_keys_with_one_loki_name_is_kept_does_not_depend_on_the_bodys_order() {
+    [
+        br#"{"order.id": "o-1", "order_id": "o-2"}"#.as_slice(),
+        br#"{"order_id": "o-2", "order.id": "o-1"}"#.as_slice(),
+    ]
+    .into_iter()
+    .for_each(|raw| {
+        let mut fields = run();
+        assert_eq!(fields.apply(raw), [Dropped::Collision]);
+        assert_eq!(set_keys(&fields), ["order.id"]);
+    });
+}
+
+#[test]
+fn a_body_of_exactly_the_limit_is_read() {
+    let padding = MAX_BODY_BYTES - br#"{"a":""}"#.len();
+    let exact = body(json!({"a": "x".repeat(padding)}));
+    assert_eq!(exact.len(), MAX_BODY_BYTES);
+    let mut fields = run();
+    assert_eq!(fields.apply(&exact), []);
+    assert_eq!(fields.truncated(), 1);
 }
