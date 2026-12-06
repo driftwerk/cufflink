@@ -29,6 +29,7 @@ thiserror = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 jsonwebtoken = { workspace = true }
 uuid = { workspace = true }
+chrono = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 opentelemetry-proto = { workspace = true }

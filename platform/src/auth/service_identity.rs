@@ -290,6 +290,11 @@ pub fn verify(
     .map_or(Ok(claims), Err)
 }
 
+/// Whether `token` was signed with one of `keys` and is valid at `now`. It
+/// deliberately skips the replay check of a delegated identity's `jti`, which
+/// consumes the token, and the checks of the call's target: a reader that
+/// only trusts the caller, such as the request-id layer, must not spend a
+/// token that authentication checks after it.
 pub fn authentic(
     keys: &ServiceIdentityKeys,
     token: &str,

@@ -61,6 +61,7 @@ pub fn ended(consumer: &str, exit: PumpExit) -> eyre::Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use cufflink_testkit::request_id::is_minted;
     use tracing_subscriber::registry::LookupSpan;
 
     #[test]
@@ -96,10 +97,6 @@ pub(crate) mod tests {
             crate::support::span_attribute(span, cufflink_telemetry::scope::REQUEST_ID)
         })
         .collect()
-    }
-
-    pub(crate) fn is_minted(id: &str) -> bool {
-        uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id)
     }
 
     #[test]
