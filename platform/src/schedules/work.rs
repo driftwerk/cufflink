@@ -318,7 +318,8 @@ fn fire_span(identity: &ServiceIdentity, run: &ScheduleRun) -> tracing::Span {
         "schedule",
         identity
             .scope(None)
-            .running(Kind::Schedule, run.handler.as_str()),
+            .running(Kind::Schedule, run.handler.as_str())
+            .with_request_id(crate::middleware::request_id::minted()),
         otel.name = %format!(
             "{}/{}/{}",
             identity.tenant_slug, identity.service_name, run.handler
@@ -398,6 +399,34 @@ mod tests {
                 &ScheduleRun::of(&schedule()),
             )
         }));
+    }
+
+    #[test]
+    fn each_fire_runs_under_a_request_id_of_its_own() {
+        let (identity, run) = (
+            identity("default", "order-service"),
+            ScheduleRun::of(&schedule()),
+        );
+        let exported = crate::telemetry::support::exported_by(|| {
+            drop(fire_span(&identity, &run));
+            drop(fire_span(&identity, &run));
+        });
+        let ids: Vec<String> = exported
+            .spans
+            .iter()
+            .filter_map(|span| {
+                crate::telemetry::support::span_attribute(
+                    span,
+                    cufflink_telemetry::scope::REQUEST_ID,
+                )
+            })
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            ids.iter().all(|id| uuid::Uuid::parse_str(id).is_ok()),
+            "{ids:?}"
+        );
+        assert_ne!(ids[0], ids[1]);
     }
 
     fn delivered(pending: u64) -> MessageMeta {

@@ -3,6 +3,9 @@ mod http;
 mod jobs;
 mod long_jobs;
 mod reclaimer;
+#[cfg(test)]
+#[path = "../../telemetry/tests/support/mod.rs"]
+mod support;
 
 use cufflink_platform::api::version::platform_version;
 use cufflink_platform::app::{until_ready, Abort};

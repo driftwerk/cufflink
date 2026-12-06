@@ -144,16 +144,12 @@ impl Scope {
     }
 
     pub fn of(span: &Span) -> Option<Self> {
-        span.with_subscriber(|(id, dispatch)| {
-            dispatch
-                .downcast_ref::<Registry>()?
-                .span(id)?
-                .extensions()
-                .get::<Fields>()?
-                .scope()
-        })
-        .flatten()
+        Fields::read(span, Fields::scope)
     }
+}
+
+pub fn current_request_id() -> Option<Arc<str>> {
+    Fields::read(&Span::current(), Fields::request_id)
 }
 
 #[macro_export]
@@ -213,8 +209,26 @@ impl Fields {
         fields
     }
 
+    fn read<T>(span: &Span, read: impl FnOnce(&Self) -> Option<T>) -> Option<T> {
+        span.with_subscriber(|(id, dispatch)| {
+            read(
+                dispatch
+                    .downcast_ref::<Registry>()?
+                    .span(id)?
+                    .extensions()
+                    .get::<Self>()?,
+            )
+        })
+        .flatten()
+    }
+
     fn is_empty(&self) -> bool {
         self.0.iter().all(Option::is_none)
+    }
+
+    fn request_id(&self) -> Option<Arc<str>> {
+        let [.., request_id] = &self.0;
+        request_id.clone()
     }
 
     fn or(&self, inherited: &Self) -> Self {

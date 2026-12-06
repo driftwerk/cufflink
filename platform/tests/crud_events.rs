@@ -841,14 +841,22 @@ fn counts_of(steps: &[Value]) -> VecDeque<(usize, usize)> {
         .collect()
 }
 
-fn through_the_outbox(step: &Value) -> Value {
+fn adding(step: &Value, header: &str) -> Value {
     let mut step = step.clone();
     for message in step["messages"].as_array_mut().into_iter().flatten() {
         let headers = message["headers"].as_array_mut().expect("headers");
-        headers.push(json!("Nats-Msg-Id"));
+        headers.push(json!(header));
         headers.sort_by_key(|name| name.as_str().map(str::to_string));
     }
     step
+}
+
+fn through_the_outbox(step: &Value) -> Value {
+    adding(step, "Nats-Msg-Id")
+}
+
+fn under_its_request_id(step: &Value) -> Value {
+    adding(step, "X-Request-Id")
 }
 
 fn assert_steps(recorded: &[Value], expected: &[Value], mode: &str) {
@@ -887,7 +895,11 @@ async fn with_the_outbox_off_the_data_routes_publish_what_v0_27_0_published() {
         std::fs::write(&file, format!("{text}\n")).expect("the golden file is written");
         return;
     }
-    assert_steps(&single_writes, &steps_of(&golden()), "outbox: off");
+    let expected: Vec<Value> = steps_of(&golden())
+        .iter()
+        .map(under_its_request_id)
+        .collect();
+    assert_steps(&single_writes, &expected, "outbox: off");
 }
 
 #[tokio::test]
@@ -899,7 +911,10 @@ async fn with_the_outbox_enforced_the_data_routes_publish_what_v0_27_0_published
         return;
     };
     s.set_outbox("enforce").await;
-    let expected: Vec<Value> = steps_of(&golden()).iter().map(through_the_outbox).collect();
+    let expected: Vec<Value> = steps_of(&golden())
+        .iter()
+        .map(|step| under_its_request_id(&through_the_outbox(step)))
+        .collect();
     s.expected = counts_of(&expected);
     assert_steps(&single_writes(&mut s).await, &expected, "outbox: enforce");
 }

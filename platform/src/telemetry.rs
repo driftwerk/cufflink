@@ -130,20 +130,82 @@ pub fn record_response(span: &tracing::Span, status: axum::http::StatusCode) {
     }
 }
 
-pub struct HashMapInjector<'a>(pub &'a mut std::collections::HashMap<String, String>);
+pub trait Carrier {
+    fn holds(&self, name: &str) -> bool;
+    fn clear(&mut self, name: &str);
+    fn put(&mut self, name: &str, value: &str);
+}
 
-impl opentelemetry::propagation::Injector for HashMapInjector<'_> {
-    fn set(&mut self, key: &str, value: String) {
-        self.0.insert(key.to_string(), value);
+impl Carrier for std::collections::HashMap<String, String> {
+    fn holds(&self, name: &str) -> bool {
+        self.keys().any(|key| key.eq_ignore_ascii_case(name))
+    }
+
+    fn clear(&mut self, name: &str) {
+        self.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    }
+
+    fn put(&mut self, name: &str, value: &str) {
+        self.insert(name.to_string(), value.to_string());
     }
 }
 
-pub fn inject_current_context(carrier: &mut std::collections::HashMap<String, String>) {
+impl Carrier for axum::http::HeaderMap {
+    fn holds(&self, name: &str) -> bool {
+        self.contains_key(name)
+    }
+
+    fn clear(&mut self, name: &str) {
+        self.remove(name);
+    }
+
+    fn put(&mut self, name: &str, value: &str) {
+        if let (Ok(name), Ok(value)) = (
+            axum::http::HeaderName::from_bytes(name.as_bytes()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            self.insert(name, value);
+        }
+    }
+}
+
+struct Injecting<'a, C>(&'a mut C);
+
+impl<C: Carrier> opentelemetry::propagation::Injector for Injecting<'_, C> {
+    fn set(&mut self, key: &str, value: String) {
+        self.0.put(key, &value);
+    }
+}
+
+const TRACE_HEADERS: [&str; 2] = ["traceparent", "tracestate"];
+
+pub const PROPAGATED_HEADERS: [&str; 3] = [
+    TRACE_HEADERS[0],
+    TRACE_HEADERS[1],
+    crate::middleware::request_id::HEADER,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuestId {
+    Replace,
+    Keep,
+}
+
+pub fn inject_current_context(carrier: &mut impl Carrier, guest: GuestId) {
+    use crate::middleware::request_id;
     use tracing_opentelemetry::OpenTelemetrySpanExt;
+    TRACE_HEADERS.iter().for_each(|name| carrier.clear(name));
     let ctx = tracing::Span::current().context();
     opentelemetry::global::get_text_map_propagator(|p| {
-        p.inject_context(&ctx, &mut HashMapInjector(carrier))
+        p.inject_context(&ctx, &mut Injecting(carrier))
     });
+    if guest == GuestId::Keep && carrier.holds(request_id::HEADER) {
+        return;
+    }
+    carrier.clear(request_id::HEADER);
+    if let Some(id) = cufflink_telemetry::scope::current_request_id() {
+        carrier.put(request_id::NAME, &id);
+    }
 }
 
 pub fn context_from_map(
@@ -196,7 +258,7 @@ pub fn linked(span: tracing::Span, headers: Option<&async_nats::HeaderMap>) -> t
 
 pub fn traced_nats_headers() -> async_nats::HeaderMap {
     let mut carrier = std::collections::HashMap::new();
-    inject_current_context(&mut carrier);
+    inject_current_context(&mut carrier, GuestId::Replace);
     let mut headers = async_nats::HeaderMap::new();
     for (k, v) in &carrier {
         headers.insert(k.as_str(), v.as_str());
@@ -242,6 +304,128 @@ mod tests {
             exported.span("bare").parent_span_id,
             opentelemetry::trace::SpanId::INVALID
         );
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect()
+    }
+
+    fn header_map(pairs: &[(&'static str, &'static str)]) -> axum::http::HeaderMap {
+        pairs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    axum::http::HeaderName::from_static(name),
+                    axum::http::HeaderValue::from_static(value),
+                )
+            })
+            .collect()
+    }
+
+    fn injected<C: Carrier>(mut carrier: C, guest: GuestId) -> C {
+        inject_current_context(&mut carrier, guest);
+        TRACE_HEADERS.iter().for_each(|name| carrier.clear(name));
+        carrier
+    }
+
+    #[test]
+    fn a_hop_carries_the_request_id_of_its_scope_and_a_fetch_keeps_a_guests_own() {
+        let mut seen = None;
+        support::exported_by(|| {
+            let scope = Scope::tenant("acme").with_request_id("req-1");
+            let _run = cufflink_telemetry::scoped_span!(parent: None, "request", scope).entered();
+            seen = Some((
+                injected(
+                    map(&[
+                        ("X-REQUEST-ID", "forged"),
+                        ("x-request-id", "forged"),
+                        ("x-source", "a"),
+                    ]),
+                    GuestId::Replace,
+                ),
+                injected(map(&[("x-Request-ID", "guest-1")]), GuestId::Keep),
+                injected(map(&[]), GuestId::Keep),
+                injected(header_map(&[("x-request-id", "forged")]), GuestId::Replace),
+                injected(header_map(&[("x-request-id", "guest-2")]), GuestId::Keep),
+                traced_nats_headers(),
+            ));
+        });
+        let (replaced, kept, bare, replaced_headers, kept_headers, nats) = seen.expect("ran");
+        assert_eq!(
+            replaced,
+            map(&[("X-Request-Id", "req-1"), ("x-source", "a")])
+        );
+        assert_eq!(kept, map(&[("x-Request-ID", "guest-1")]));
+        assert_eq!(bare, map(&[("X-Request-Id", "req-1")]));
+        assert_eq!(replaced_headers, header_map(&[("x-request-id", "req-1")]));
+        assert_eq!(kept_headers, header_map(&[("x-request-id", "guest-2")]));
+        assert_eq!(
+            nats.get("X-Request-Id").map(|value| value.as_str()),
+            Some("req-1")
+        );
+    }
+
+    #[test]
+    fn outside_a_scope_a_hop_writes_no_id_and_a_platform_hop_still_drops_a_guests() {
+        assert_eq!(
+            injected(map(&[("X-Request-Id", "forged")]), GuestId::Replace),
+            map(&[])
+        );
+        assert_eq!(
+            injected(map(&[("X-Request-Id", "guest-1")]), GuestId::Keep),
+            map(&[("X-Request-Id", "guest-1")])
+        );
+        assert!(traced_nats_headers().get("X-Request-Id").is_none());
+        let mut guests = map(&[("Traceparent", "00-1-2-01"), ("TraceState", "a=1")]);
+        inject_current_context(&mut guests, GuestId::Keep);
+        assert_eq!(guests, map(&[]));
+    }
+
+    #[test]
+    fn a_hop_replaces_a_guests_trace_headers_on_either_carrier_and_carries_an_unscoped_id() {
+        opentelemetry::global::set_text_map_propagator(
+            opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+        );
+        let guests = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let mut seen = None;
+        let exported = support::exported_by(|| {
+            let request = cufflink_telemetry::scopable_span!(parent: None, "request").entered();
+            request.record(cufflink_telemetry::scope::REQUEST_ID, "req-1");
+            let mut pairs = map(&[
+                ("Traceparent", guests),
+                ("TraceState", "vendor=1"),
+                ("x-request-id", "forged"),
+            ]);
+            inject_current_context(&mut pairs, GuestId::Replace);
+            let mut headers = header_map(&[
+                ("traceparent", guests),
+                ("tracestate", "vendor=1"),
+                ("x-request-id", "guest-1"),
+            ]);
+            inject_current_context(&mut headers, GuestId::Keep);
+            seen = Some((pairs, headers));
+        });
+        let (pairs, headers) = seen.expect("ran");
+        let ours = format!(
+            "00-{}-{}-01",
+            exported.span("request").span_context.trace_id(),
+            exported.span("request").span_context.span_id()
+        );
+        assert_eq!(
+            pairs,
+            map(&[
+                ("traceparent", &ours),
+                ("tracestate", ""),
+                ("X-Request-Id", "req-1")
+            ])
+        );
+        assert_eq!(headers.len(), 3, "{headers:?}");
+        assert_eq!(headers["traceparent"], ours.as_str());
+        assert_eq!(headers["tracestate"], "");
+        assert_eq!(headers["x-request-id"], "guest-1");
     }
 
     #[test]
@@ -393,7 +577,7 @@ mod tests {
         let ctx = opentelemetry::Context::new().with_remote_span_context(remote.clone());
         let mut carrier = std::collections::HashMap::new();
         opentelemetry::global::get_text_map_propagator(|p| {
-            p.inject_context(&ctx, &mut HashMapInjector(&mut carrier))
+            p.inject_context(&ctx, &mut Injecting(&mut carrier))
         });
         let round_tripped = context_from_map(&carrier).expect("valid context survives");
         assert_eq!(

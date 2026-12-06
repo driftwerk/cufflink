@@ -253,7 +253,13 @@ pub(super) fn outer(routes: Router<Arc<AppState>>, state: &AppState) -> Router<A
         )
         .layer(axum::middleware::from_fn(middleware::http_metrics::record))
         .layer(middleware::request_id::propagate_layer())
-        .layer(middleware::request_id::set_layer())
+        .layer(axum::middleware::from_fn_with_state(
+            middleware::request_id::Accepting {
+                inbound: state.config.request_id,
+                keys: state.service_identity.clone(),
+            },
+            middleware::request_id::accept,
+        ))
 }
 
 #[cfg(test)]

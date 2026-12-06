@@ -49,7 +49,7 @@ A span can declare a **scope**: the tenant it works for and, within the tenant, 
 | `cufflink.version` | the deployment's version, as `v<n>` |
 | `cufflink.handler` | the handler's name |
 | `cufflink.kind` | `route`, `crud`, `hook`, `subscription`, `schedule`, `job`, `worker_route`, `sse_reducer`, `on_migrate` or `child` |
-| `request.id` | the id of the request the work serves: a request's `X-Request-Id`, recorded on its `request` span |
+| `request.id` | the id of the request the work serves, set where the work starts ([the request id](#the-request-id)) |
 
 A scope may name less than all six: one that names a tenant alone carries `cufflink.tenant` only. `request.id` is inherited and stamped like the other five, but it is not a scope of its own: a span or record that carries it and no tenant is still the binary's own, so a request that resolves no service still carries its id.
 
@@ -75,7 +75,7 @@ A scope may name less than all six: one that names a tenant alone carries `cuffl
 
 The Span column is the span's name on stdout (`span.name`). Tempo and the span metrics show its exported name: a request's [route name](#span-and-route-names); `{tenant}/{service}/{handler}` for a subscription message, a schedule fire and a reduced event-stream message; and `worker/sync`, `worker/async` or `worker/long` for a worker's job, whose handler is in `cufflink.handler`. The other spans are exported under the name in the table.
 
-Everything a handler does (its queries, fetches, publishes, service and extension calls) and every line it logs, the guest's `[wasm]` lines included, is under one of these spans and so carries its scope. A service call another service's guest makes is its callee's from the callee's `request` span on, in the caller's trace: the call carries the caller's `traceparent`, over HTTP and in process alike, and a `traceparent` or `tracestate` a guest sets on a call itself is dropped.
+Everything a handler does (its queries, fetches, publishes, service and extension calls) and every line it logs, the guest's `[wasm]` lines included, is under one of these spans and so carries its scope. A service call another service's guest makes is its callee's from the callee's `request` span on, in the caller's trace and under its request id: the call carries the caller's `traceparent` and `X-Request-Id`, over HTTP and in process alike, and a `traceparent`, `tracestate` or `X-Request-Id` a guest sets on a call itself is dropped.
 
 **A scope is recorded only once it is resolved.** A request takes its scope where the registry answers for its tenant and service, and a worker's job where what the job claims of itself matches the deployment the platform recorded. A request that resolves no service and a job that is refused carry no scope: they stay the platform's and the worker's own.
 
@@ -97,6 +97,38 @@ A log record exported over OTLP carries the trace id and the span id of the span
 ### One trace per message
 
 A subscription message, a schedule fire and a worker job each run under a span that continues the publisher's trace when the message carries one, and starts a trace of its own when it does not. Messages a pump handles are therefore separate traces, not one trace that lasts as long as the pump. A message an event stream's reducer handles always starts a trace of its own and links to the publisher's: every open stream reduces the same message, so continuing the publisher's trace would add a span to it for each stream. The `sse_event` span covers the reducer alone, not the events' delivery to the client, and a reducer that fails or answers a state over its limit marks it as an error. An event stream open for hours is not one trace either. A backup job and a pass of the outbox relay are traces of their own too, and a relay that finds nothing due exports no span.
+
+### The request id
+
+One id follows a request from the first hop to the last consumer: every span and log record under it carries it as `request.id`, so a consumer's lines name the request that caused them.
+
+**Inbound.** A request's id is its `X-Request-Id` when that is 1 to 64 bytes of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`; when several are sent, the first such one. Anything else, and a request without one, gets a new UUID. The chosen id replaces the request's own headers, so every reader sees one value, and the response echoes it. The id is correlation, not authority: nothing is granted or refused by it. An edge proxy in front of the platform that sets the header therefore makes its id the request's, and a value that is malformed, or too long to belong in a span, is never logged.
+
+`CUFFLINK_REQUEST_ID_INBOUND=mint` makes the platform mint an id for every request, for a platform that faces clients with no edge setting one. A well-formed id is still kept on a request whose service-identity header carries a token signed with one of the platform's `CUFFLINK_SERVICE_IDENTITY_KEYS` and not expired, so a service call made over HTTP keeps its caller's id. A forged, foreign or expired token keeps nothing: the request gets a new id.
+
+**Where each run's id comes from:**
+
+| Span | Its id |
+|------|--------|
+| `request` | the request's, as above |
+| `subscription` | the message's `X-Request-Id`, checked by the same rule; minted when it is absent or malformed |
+| `schedule` | minted for each fire |
+| `worker_job` | for a route's or an after-hook's job, the message's `X-Request-Id`, checked; for a long-running job, the id it was enqueued under; minted when either is absent or malformed |
+| `sse_event` | the message's `X-Request-Id`, checked; none when it is absent or malformed |
+| `wasm_handler` of `on_migrate` | the deploy request's |
+
+**Outbound.** Every hop the platform makes under a request id writes `X-Request-Id` beside `traceparent` and `tracestate`, a hop of a request that resolves no service included, and every reader matches the name without regard to case:
+
+| Hop | The id | An `X-Request-Id` the guest set |
+|-----|--------|----------------------------------|
+| A NATS publish or request | written | dropped |
+| An outbox row the platform writes (data events, audit records, webhooks) | stored with the row when it is written, and published with it by the relay | — |
+| An outbox row a guest enqueues in its own transaction | the headers the guest passed, as before | the guest's choice |
+| A worker's job, a long-running job, an extension call | written | — |
+| A service call, over HTTP and in process | written | dropped |
+| A fetch | written when the guest set none | kept |
+
+A fetch keeps the guest's own `X-Request-Id`, because third-party APIs give that header meanings of their own. On the platform's own hops the platform's id always wins, so a consumer's id is the one its publisher ran under. A message published by an older platform, or an outbox row written before the upgrade, carries no id, and its consumer takes the one the table above gives a message without one.
 
 ### Tasks that run as long as their binary
 
@@ -156,6 +188,7 @@ A Loki stream is therefore one service of one tenant as one kind of binary ran i
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | platform, worker, web-runner, ext-runner | the collector's OTLP/HTTP address, e.g. `http://otel-collector:4318` | unset: nothing is exported |
 | `OTEL_RESOURCE_ATTRIBUTES` | the same four | `key=value,…`; name the environment with `deployment.environment.name=<env>` | unset |
 | `RUST_LOG` | the same four | a `tracing` filter | `info,cufflink_<component>=debug` (`info,cufflink_platform=debug`, …) |
+| `CUFFLINK_REQUEST_ID_INBOUND` | platform | `keep`, `mint` ([the request id](#the-request-id)); read without regard to case or surrounding spaces, and any other value stops the platform at start | `keep` |
 | `LOKI_URL` | platform | the Loki that [`cufflink logs`](#logs-cufflink-logs) reads | unset: the command is refused |
 | `LOKI_LABEL_MODEL` | platform | `legacy`, `scoped` ([below](#loki_label_model)) | `legacy` |
 | `CUFFLINK_CHILD_TELEMETRY` | web-runner, ext-runner | `legacy`, `scoped` ([children's telemetry](deployment.md#childrens-telemetry)) | `legacy` |
