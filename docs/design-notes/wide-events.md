@@ -286,7 +286,7 @@ table below is that mapping.
 | `Outcome::Retry`, the guest answered 5xx or an unreadable answer | `failed` | the status, or `invalid_answer` | yes |
 | `HandlerFailure::Failed`: a trap, an out-of-memory, a timeout | `failed` | `ExecutionError::class`, the one classification every kind of run uses (2.7, #149) | yes |
 | a Rust panic in the run | `failed` | `internal` | yes (#149) |
-| `HandlerFailure::Settled` (undelivered with an answer) | by the settled outcome, as above | | yes |
+| `HandlerFailure::Settled` (undelivered with an answer) | `failed` | `runtime`, whatever its status does to the delivery (#149) | yes |
 | `HandlerFailure::Interrupted`, or `Outcome::Interrupted` (shutdown in the run) | `cancelled` | `interrupted` | yes |
 | `HandlerFailure::NotStarted`, `HandlerFailure::Deferred`, or `Outcome::NotStarted`, `Outcome::Deferred` (capacity) | — | — | **no**: the handler never ran, `cufflink_wasm_*` metrics count it, and the redelivery is its run |
 | A platform handler (`delete_cascade`, `update_field`, `webhook`) that returns an error | `failed` | `runtime` | yes |
@@ -308,12 +308,22 @@ PR 5).
 carries the same facts. Its `reason` could quote a guest's answer, which
 never enters a record (2.7).
 
-**Worker jobs**: by the job's result, as for subscriptions. A refused job
-identity is not a run of the guest: it stays the existing
+**Worker jobs**: by the job's result, as for subscriptions, with one
+difference (#149): a long-running job whose answer is not a valid envelope
+completes with that answer as its result, so its record is `ok`, where a
+subscription's or a sync or async job's is `failed` with `invalid_answer`.
+A refused job identity is not a run of the guest: it stays the existing
 `cufflink_worker_job_identity_mismatch_total` and warning.
 
-**Failed reductions**: `failed`, with `error.type` `reducer_failed` or
-`state_over_limit`.
+**Failed reductions**: a reduction its execution stopped ends as any run
+that execution stops (#149): `failed` with the execution's class (`trap`,
+`deadline_exceeded`, `internal` for a worker's failure, `503` for want of
+capacity), `cancelled` for a shutdown or a cancellation, and no record when
+it never started. One whose request the memory budget has no room for is
+refused before the reducer runs, as a request is: `503` while the budget is
+spent, `out_of_memory` when the request alone passes its service's share.
+One whose answer is not a reduction is `failed` with `reducer_failed`, and
+one that answered a state over its limit with `state_over_limit`.
 
 ### 2.4 How it is emitted
 

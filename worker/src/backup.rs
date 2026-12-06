@@ -3,7 +3,9 @@ use crate::jobs;
 use cufflink_platform::api::backup::{backup_source_service, export_key};
 use cufflink_platform::nats_manager::delivery::{decide, Decision, Outcome};
 use cufflink_platform::nats_manager::dlq::DeadLetter;
-use cufflink_platform::nats_manager::pump::{self, MessageMeta, PumpConfig, Work, WorkLabel};
+use cufflink_platform::nats_manager::pump::{
+    self, Handled, MessageMeta, PumpConfig, Work, WorkLabel,
+};
 use cufflink_platform::repo::backup_jobs::{self, BackupJob};
 use cufflink_platform::repo::services;
 use cufflink_platform::router::row_convert::{manifest_ident, row_to_json};
@@ -104,9 +106,14 @@ impl Work for BackupWork {
         &self,
         msg: Arc<async_nats::jetstream::Message>,
         meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let app_state = self.app_state.clone();
-        async move { run_backup_job(&app_state, &msg.payload, meta.delivered > 1).await }.boxed()
+        async move {
+            run_backup_job(&app_state, &msg.payload, meta.delivered > 1)
+                .await
+                .into()
+        }
+        .boxed()
     }
 
     fn decide(&self, outcome: &Outcome, meta: &MessageMeta) -> Decision {

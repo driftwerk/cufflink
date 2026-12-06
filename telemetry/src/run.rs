@@ -92,7 +92,7 @@ pub struct Failure {
 }
 
 /// How the handler of a message or job settled it, as the platform decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Settled {
     /// The handler answered and the delivery is settled as handled; the
     /// answered status still decides between `ok`, `refused` and `failed`.
@@ -100,7 +100,12 @@ pub enum Settled {
     /// The guest gave the message up or asked for it later, or its payload
     /// was not one the handler takes.
     Refused,
-    Failed(ErrorClass),
+    /// The handler could not do the work; `message` is the platform's own
+    /// text for the failure, when it has one.
+    Failed {
+        class: ErrorClass,
+        message: Option<String>,
+    },
     Interrupted,
 }
 
@@ -122,6 +127,9 @@ pub enum RunEnd {
     Enqueued {
         job_id: Uuid,
     },
+    /// An event-stream reduction that succeeded: its span is finished and
+    /// only a failed reduction is recorded.
+    Reduced,
     /// The handler never ran: nothing is recorded.
     NotStarted,
 }
@@ -160,7 +168,7 @@ impl Verdict {
 }
 
 impl Settled {
-    fn verdict(self, answered: Option<u16>) -> Verdict {
+    fn verdict(&self, answered: Option<u16>) -> Verdict {
         match (self, answered) {
             (Self::Handled, Some(400..=499)) | (Self::Refused, _) => {
                 Verdict::of(RunOutcome::Refused)
@@ -169,7 +177,7 @@ impl Settled {
                 Verdict::failed(ErrorClass::Status(status), None)
             }
             (Self::Handled, _) => Verdict::of(RunOutcome::Ok),
-            (Self::Failed(class), _) => Verdict::failed(class, None),
+            (Self::Failed { class, message }, _) => Verdict::failed(*class, message.as_deref()),
             (Self::Interrupted, _) => Verdict::cancelled(ErrorClass::Interrupted),
         }
     }
@@ -191,7 +199,7 @@ impl RunEnd {
             Self::Failed(Failure { class, message }) => {
                 Some(Verdict::failed(*class, Some(message)))
             }
-            Self::Enqueued { .. } => Some(Verdict::of(RunOutcome::Ok)),
+            Self::Enqueued { .. } | Self::Reduced => Some(Verdict::of(RunOutcome::Ok)),
             Self::NotStarted => None,
         }
     }
@@ -216,12 +224,15 @@ impl RunEnd {
             Self::Enqueued { job_id } => {
                 vec![KeyValue::new(attribute::JOB_ID, job_id.to_string())]
             }
-            Self::Cancelled | Self::Failed(_) | Self::NotStarted => Vec::new(),
+            Self::Cancelled | Self::Failed(_) | Self::Reduced | Self::NotStarted => Vec::new(),
         }
     }
 
     const fn records(&self) -> bool {
-        !matches!(self, Self::Enqueued { .. } | Self::NotStarted)
+        !matches!(
+            self,
+            Self::Enqueued { .. } | Self::Reduced | Self::NotStarted
+        )
     }
 }
 
@@ -263,6 +274,7 @@ struct RunFacts {
     waited: Duration,
     idle: bool,
     warned: bool,
+    ended: Option<Instant>,
     finished: bool,
 }
 
@@ -337,6 +349,7 @@ impl RunEvent {
                 waited: Duration::ZERO,
                 idle: false,
                 warned: false,
+                ended: None,
                 finished: false,
             })),
         }
@@ -387,6 +400,19 @@ impl RunEvent {
         }
     }
 
+    /// Marks the end of the run's work: its duration runs to the first mark,
+    /// or to [`RunEvent::finish`] when nothing marked it.
+    pub fn ended(&self) {
+        self.facts().ended.get_or_insert_with(Instant::now);
+    }
+
+    fn elapsed(&self, facts: &RunFacts) -> Duration {
+        facts
+            .ended
+            .unwrap_or_else(Instant::now)
+            .saturating_duration_since(self.started)
+    }
+
     pub fn finish(self, end: RunEnd) {
         let mut facts = self.facts();
         if std::mem::replace(&mut facts.finished, true) {
@@ -395,7 +421,7 @@ impl RunEvent {
         let Some(verdict) = end.verdict() else {
             return;
         };
-        let elapsed = self.started.elapsed();
+        let elapsed = self.elapsed(&facts);
         let attributes = facts.attributes(&verdict, &end, elapsed);
         let records = end.records()
             && !(self.scheduled

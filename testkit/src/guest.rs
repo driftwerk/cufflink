@@ -45,6 +45,10 @@ const STRINGS: &[(&str, &str)] = &[
         "UPSTREAM",
         r#"{\"__status\":503,\"__body\":{\"error\":\"upstream\"}}"#,
     ),
+    (
+        "FAILED",
+        r#"{\"__status\":500,\"__body\":{\"error\":\"failed\"}}"#,
+    ),
 ];
 
 pub const SAID: &str = "said by the guest";
@@ -254,6 +258,8 @@ $DATA
     (call $respond (i32.const $OK_OFF) (i32.const $OK_LEN)))
   (func (export "fail_always") (param i32 i32) (result i32)
     (call $respond (i32.const $UPSTREAM_OFF) (i32.const $UPSTREAM_LEN)))
+  (func (export "fail_500") (param i32 i32) (result i32)
+    (call $respond (i32.const $FAILED_OFF) (i32.const $FAILED_LEN)))
   (func (export "fail_first") (param $ptr i32) (param $len i32) (result i32)
     (if (result i32)
       (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 19))) (i32.const 49))

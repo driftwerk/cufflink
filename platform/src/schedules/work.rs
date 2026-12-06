@@ -1,15 +1,18 @@
 use crate::nats_manager::delivery::{decide, Decision, Outcome};
 use crate::nats_manager::dlq::{dlq_subject, DeadLetter, DlqKind};
-use crate::nats_manager::pump::{MessageMeta, PumpConfig, Work, WorkLabel};
+use crate::nats_manager::pump::{Handled, MessageMeta, PumpConfig, Work, WorkLabel};
 use crate::nats_manager::subscriptions::{answered, delivery_meta, run_handler, Run};
 use crate::registry::ServiceIdentity;
 use crate::repo::wasm_jobs;
 use crate::router::jobs::{enqueue_job, JobIdentity, JobRequest};
+use crate::runs::{record_commit, Ended, Running};
 use crate::AppState;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
+use cufflink_telemetry::run::{ErrorClass, RunEvent};
 use cufflink_telemetry::{scoped_span, Kind};
 use cufflink_types::backoff::Backoff;
+use cufflink_types::event::attribute;
 use cufflink_types::host::request::{GuestRequest, ScheduleFire, METHOD_SCHEDULE};
 use cufflink_types::{AckMode, JobConfig, Overlap, ScheduleDefinition};
 use futures_util::future::BoxFuture;
@@ -17,7 +20,7 @@ use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, Instrument};
+use tracing::Instrument;
 
 pub const MAX_DELIVER: i64 = 3;
 pub const OVERLAPPING: usize = 4;
@@ -106,7 +109,7 @@ impl Work for ScheduleWork {
         &self,
         msg: Arc<jetstream::Message>,
         meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let ctx = Arc::clone(&self.ctx);
         async move { handle_fire(&ctx, &msg, &meta).await }.boxed()
     }
@@ -227,10 +230,17 @@ fn retry(reason: String) -> Outcome {
     }
 }
 
-async fn run_inline(ctx: &ScheduleContext, request: &GuestRequest) -> Outcome {
+struct Fired {
+    outcome: Outcome,
+    ran: Option<Ran>,
+    ended: Ended,
+}
+
+async fn run_inline(ctx: &ScheduleContext, event: &RunEvent, request: &GuestRequest) -> Fired {
     let ran = run_handler(
         &ctx.state,
         Run {
+            event,
             identity: &ctx.identity,
             handler: &ctx.run.handler,
             request,
@@ -239,19 +249,33 @@ async fn run_inline(ctx: &ScheduleContext, request: &GuestRequest) -> Outcome {
         },
     )
     .await;
-    match ran {
-        Ok(response) => answered(&response),
-        Err(failure) => failure.outcome(),
+    let (outcome, ended) = match ran {
+        Ok(response) => (answered(&response), Ended::output(&response)),
+        Err(failure) => (failure.outcome(), failure.ended()),
+    };
+    Fired {
+        ran: Ran::of(&outcome),
+        outcome,
+        ended,
+    }
+}
+
+fn not_enqueued(message: &str, cause: impl std::fmt::Display) -> Fired {
+    tracing::error!(error = %cause, "A schedule fire was not enqueued: {message}");
+    Fired {
+        outcome: retry(format!("{message}: {cause}")),
+        ran: Some(Ran::Error),
+        ended: Ended::failed(ErrorClass::Enqueue, Some(message.to_owned())),
     }
 }
 
 async fn enqueue(
     ctx: &ScheduleContext,
+    event: &RunEvent,
     job: &JobConfig,
     request: &GuestRequest,
     at: DateTime<Utc>,
-) -> (Outcome, Option<Ran>) {
-    let failed = |reason: String| (retry(reason), Some(Ran::Error));
+) -> Fired {
     if ctx.run.overlap == Overlap::Skip {
         let unfinished = wasm_jobs::schedule_has_unfinished(
             &ctx.state.platform_db,
@@ -260,9 +284,15 @@ async fn enqueue(
         )
         .await;
         match unfinished {
-            Ok(true) => return (Outcome::Ok, Some(Ran::Coalesced)),
+            Ok(true) => {
+                return Fired {
+                    outcome: Outcome::Ok,
+                    ran: Some(Ran::Coalesced),
+                    ended: Ended::NotStarted,
+                }
+            }
             Ok(false) => {}
-            Err(e) => return failed(format!("the schedule's jobs cannot be read: {e}")),
+            Err(e) => return not_enqueued("the schedule's jobs cannot be read", e),
         }
     }
     let Some(service) = ctx
@@ -271,14 +301,15 @@ async fn enqueue(
         .get_by_slug(&ctx.identity.tenant_slug, &ctx.identity.service_name)
         .await
     else {
-        return failed(format!(
-            "Service '{}/{}' not found in registry",
-            ctx.identity.tenant_slug, ctx.identity.service_name
-        ));
+        return not_enqueued(
+            "the service is not in the registry",
+            format_args!("{}/{}", ctx.identity.tenant_slug, ctx.identity.service_name),
+        );
     };
+    record_commit(event, service.commit_hash.as_deref());
     let request_json = match request.to_value() {
         Ok(request_json) => request_json,
-        Err(e) => return failed(format!("the fire's request cannot be written: {e}")),
+        Err(e) => return not_enqueued("the fire's request cannot be written", e),
     };
     let key = super::job_key(&ctx.run.name, at);
     let enqueued = enqueue_job(
@@ -298,17 +329,12 @@ async fn enqueue(
     )
     .await;
     match enqueued {
-        Ok(job_id) => {
-            info!(
-                tenant = %ctx.identity.tenant_slug,
-                service = %ctx.identity.service_name,
-                schedule = %ctx.run.name,
-                %job_id,
-                "A fire's job is enqueued"
-            );
-            (Outcome::Ok, Some(Ran::Enqueued))
-        }
-        Err(e) => failed(format!("the fire's job was not enqueued: {e}")),
+        Ok(job_id) => Fired {
+            outcome: Outcome::Ok,
+            ran: Some(Ran::Enqueued),
+            ended: Ended::Enqueued { job_id },
+        },
+        Err(e) => not_enqueued("the fire's job was not enqueued", e),
     }
 }
 
@@ -330,21 +356,36 @@ fn fire_span(identity: &ServiceIdentity, run: &ScheduleRun) -> tracing::Span {
     )
 }
 
+fn fire_run(ctx: &ScheduleContext, fire: Option<&ScheduleFire>) -> (tracing::Span, Running) {
+    let span = fire_span(&ctx.identity, &ctx.run);
+    let event = RunEvent::scheduled(span.clone());
+    event.set(attribute::SCHEDULE_NAME, ctx.run.name.clone());
+    if let Some(fire) = fire {
+        event.set(attribute::SCHEDULE_FIRE_AT, fire.fire_at.clone());
+        event.set(attribute::SCHEDULE_CATCH_UP, fire.catch_up);
+    }
+    (span, Running::new(event))
+}
+
 async fn handle_fire(
     ctx: &ScheduleContext,
     msg: &jetstream::Message,
     meta: &MessageMeta,
-) -> Outcome {
+) -> Handled {
     let (fire, at) = match fire_of(&msg.payload) {
         Ok(fire) => fire,
         Err(reason) => {
             count(ctx, Ran::Error);
-            return Outcome::Invalid { reason };
+            let (_, running) = fire_run(ctx, None);
+            return Handled {
+                outcome: Outcome::Invalid { reason },
+                run: Some(running.ended(Ended::refused())),
+            };
         }
     };
     if superseded(ctx.run.overlap, &fire, meta) {
         count(ctx, Ran::Coalesced);
-        return Outcome::Ok;
+        return Outcome::Ok.into();
     }
     metrics::histogram!("cufflink_schedule_lag_seconds").record(
         (Utc::now() - at)
@@ -352,29 +393,27 @@ async fn handle_fire(
             .unwrap_or(Duration::ZERO)
             .as_secs_f64(),
     );
-    let span = fire_span(&ctx.identity, &ctx.run);
+    let (span, running) = fire_run(ctx, Some(&fire));
     let request = schedule_request(&ctx.identity, &ctx.run.handler, &fire, meta);
-    let (outcome, ran) = async {
+    let Fired {
+        outcome,
+        ran,
+        ended,
+    } = async {
         match &ctx.run.job {
-            Some(job) => enqueue(ctx, job, &request, at).await,
-            None => {
-                let outcome = run_inline(ctx, &request).await;
-                let ran = Ran::of(&outcome);
-                (outcome, ran)
-            }
+            Some(job) => enqueue(ctx, running.event(), job, &request, at).await,
+            None => run_inline(ctx, running.event(), &request).await,
         }
     }
-    .instrument(span.clone())
+    .instrument(span)
     .await;
-    if let Outcome::Retry { reason, .. } | Outcome::Terminal { reason } = &outcome {
-        crate::telemetry::failing(&span, || {
-            error!("Schedule '{}' failed: {}", ctx.run.name, reason)
-        });
-    }
     if let Some(ran) = ran {
         count(ctx, ran);
     }
-    outcome
+    Handled {
+        outcome,
+        run: Some(running.ended(ended)),
+    }
 }
 
 #[cfg(test)]
@@ -575,6 +614,34 @@ mod tests {
                 },
             })
         );
+    }
+
+    #[test]
+    fn a_fire_not_enqueued_logs_its_cause_beside_its_failed_end() {
+        use crate::telemetry::support::{exported_by, log_attribute, log_trace, span_trace};
+        let exported = exported_by(|| {
+            let _fire = tracing::info_span!("fire").entered();
+            let fired = not_enqueued(
+                "the fire's job was not enqueued",
+                "the jobs table is locked",
+            );
+            assert_eq!(
+                fired.ended,
+                Ended::failed(
+                    ErrorClass::Enqueue,
+                    Some("the fire's job was not enqueued".into())
+                )
+            );
+            assert_eq!(fired.ran, Some(Ran::Error));
+        });
+        let cause =
+            exported.log("A schedule fire was not enqueued: the fire's job was not enqueued");
+        assert_eq!(cause.severity_text(), Some("ERROR"));
+        assert_eq!(
+            log_attribute(cause, "error").as_deref(),
+            Some("the jobs table is locked")
+        );
+        assert_eq!(log_trace(cause), Some(span_trace(exported.span("fire"))));
     }
 
     #[test]

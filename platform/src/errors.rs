@@ -1,3 +1,4 @@
+use crate::wasm_runtime::ExecutionError;
 use axum::{
     http::{header::RETRY_AFTER, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -62,7 +63,11 @@ pub enum PlatformError {
     Internal(String),
 
     #[error("Internal error: {message}")]
-    Execution { class: ErrorClass, message: String },
+    Execution {
+        class: ErrorClass,
+        message: String,
+        unanswered: Option<Box<ExecutionError>>,
+    },
 
     #[error(transparent)]
     Database(#[from] tokio_postgres::Error),
@@ -91,58 +96,8 @@ impl From<cufflink_types::openapi::OpenApiError> for PlatformError {
 
 impl IntoResponse for PlatformError {
     fn into_response(self) -> Response {
-        let (status, message) = match &self {
-            PlatformError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
-            PlatformError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
-            PlatformError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
-            PlatformError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
-            PlatformError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
-            PlatformError::Validation(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
-            PlatformError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
-            PlatformError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
-            PlatformError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
-            PlatformError::RetryLater { message, .. } => {
-                (StatusCode::SERVICE_UNAVAILABLE, message.clone())
-            }
-            PlatformError::GatewayTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg.clone()),
-            PlatformError::SchemaMigration(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
-            PlatformError::DestructiveChanges(msg) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, msg.clone())
-            }
-            PlatformError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
-            PlatformError::Execution { message, .. } => {
-                (StatusCode::INTERNAL_SERVER_ERROR, message.clone())
-            }
-            PlatformError::Database(e) => {
-                tracing::error!("Database error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Internal database error".into(),
-                )
-            }
-            PlatformError::DatabaseOp { op, source } => {
-                let error = crate::db_error::from_pg(source);
-                let (status, message) = db_error_response(&error, *op);
-                metrics::counter!("cufflink_crud_db_errors_total", "kind" => error.kind.as_str(), "status" => status.as_str().to_string()).increment(1);
-                if status.is_server_error() {
-                    tracing::error!("Database error: {:?}", source);
-                }
-                (status, message)
-            }
-            PlatformError::Pool(e) => {
-                tracing::error!("Pool error: {:?}", e);
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Database pool error".into(),
-                )
-            }
-            PlatformError::SerdeJson(e) => (StatusCode::BAD_REQUEST, format!("JSON error: {}", e)),
-            PlatformError::Eyre(e) => {
-                tracing::error!("Internal error: {:?}", e);
-                (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into())
-            }
-        };
-
+        let (status, message) = self.answer();
+        self.report(status);
         let body = json!({ "error": message });
         let mut response = (status, Json(body)).into_response();
         if let PlatformError::RetryLater { after, .. } = &self {
@@ -164,6 +119,85 @@ impl IntoResponse for PlatformError {
 }
 
 impl PlatformError {
+    /// The execution error that stopped the run this error answers for.
+    pub fn unanswered(&self) -> Option<&ExecutionError> {
+        match self {
+            PlatformError::Execution { unanswered, .. } => unanswered.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// What a run answered with this error failed of: the class the error
+    /// names, or else its status, and the platform's words for it, never the
+    /// words of a refusal, which are its caller's or its guest's.
+    pub fn failure(&self) -> (ErrorClass, Option<String>) {
+        let (status, message) = self.answer();
+        match self.class(status) {
+            Some(class) => (class, Some(message)),
+            None => (
+                ErrorClass::Status(status.as_u16()),
+                status.is_server_error().then_some(message),
+            ),
+        }
+    }
+
+    fn answer(&self) -> (StatusCode, String) {
+        match self {
+            PlatformError::NotFound(msg) => (StatusCode::NOT_FOUND, msg.clone()),
+            PlatformError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg.clone()),
+            PlatformError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
+            PlatformError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg.clone()),
+            PlatformError::Conflict(msg) => (StatusCode::CONFLICT, msg.clone()),
+            PlatformError::Validation(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
+            PlatformError::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
+            PlatformError::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg.clone()),
+            PlatformError::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
+            PlatformError::RetryLater { message, .. } => {
+                (StatusCode::SERVICE_UNAVAILABLE, message.clone())
+            }
+            PlatformError::GatewayTimeout(msg) => (StatusCode::GATEWAY_TIMEOUT, msg.clone()),
+            PlatformError::SchemaMigration(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
+            PlatformError::DestructiveChanges(msg) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, msg.clone())
+            }
+            PlatformError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg.clone()),
+            PlatformError::Execution { message, .. } => {
+                (StatusCode::INTERNAL_SERVER_ERROR, message.clone())
+            }
+            PlatformError::Database(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal database error".into(),
+            ),
+            PlatformError::DatabaseOp { op, source } => {
+                db_error_response(&crate::db_error::from_pg(source), *op)
+            }
+            PlatformError::Pool(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database pool error".into(),
+            ),
+            PlatformError::SerdeJson(e) => (StatusCode::BAD_REQUEST, format!("JSON error: {}", e)),
+            PlatformError::Eyre(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal error".into()),
+        }
+    }
+
+    /// Logs the detail an answer leaves out, which can hold row values, and
+    /// counts a write's database errors.
+    fn report(&self, status: StatusCode) {
+        match self {
+            PlatformError::Database(e) => tracing::error!("Database error: {:?}", e),
+            PlatformError::DatabaseOp { source, .. } => {
+                let error = crate::db_error::from_pg(source);
+                metrics::counter!("cufflink_crud_db_errors_total", "kind" => error.kind.as_str(), "status" => status.as_str().to_string()).increment(1);
+                if status.is_server_error() {
+                    tracing::error!("Database error: {:?}", source);
+                }
+            }
+            PlatformError::Pool(e) => tracing::error!("Pool error: {:?}", e),
+            PlatformError::Eyre(e) => tracing::error!("Internal error: {:?}", e),
+            _ => {}
+        }
+    }
+
     fn class(&self, status: StatusCode) -> Option<ErrorClass> {
         match self {
             PlatformError::Execution { class, .. } => Some(*class),
@@ -329,6 +363,7 @@ mod tests {
             failure(PlatformError::Execution {
                 class: ErrorClass::Trap,
                 message: "WASM execution error: WASM trap: unreachable".into(),
+                unanswered: None,
             }),
             failed(
                 ErrorClass::Trap,
@@ -352,6 +387,7 @@ mod tests {
             PlatformError::Execution {
                 class: ErrorClass::DeadlineExceeded,
                 message: "WASM execution timed out after 30s".into(),
+                unanswered: None,
             }
             .to_string(),
             "Internal error: WASM execution timed out after 30s"

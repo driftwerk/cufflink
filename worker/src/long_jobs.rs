@@ -6,19 +6,22 @@ use cufflink_platform::nats_manager::delivery::{decide, Decision, Outcome, CAPAC
 use cufflink_platform::nats_manager::dlq::DeadLetter;
 use cufflink_platform::nats_manager::events::LONG_JOBS_STREAM;
 use cufflink_platform::nats_manager::pump::{
-    self, heartbeat_for, MessageMeta, PumpConfig, Work, WorkLabel,
+    self, heartbeat_for, Handled, MessageMeta, PumpConfig, Work, WorkLabel,
 };
 use cufflink_platform::repo::deployments::{execution_context, ExecutionContext};
 use cufflink_platform::repo::wasm_jobs::{self, Claim, Failure, Fence, Fenced, Requeue, WasmJob};
 use cufflink_platform::router::jobs::state::{
-    classify, decide_job, inspect, Attempt, Inspection, JobDecision, JobErrorClass,
+    classify, decide_job, inspect, Attempt, Classified, Inspection, JobDecision, JobErrorClass,
 };
 use cufflink_platform::router::jobs::{count_transition, dead_letter, fail_lost, JOB_RETENTION};
+use cufflink_platform::runs::{Ended, Ending, Running, Settlement};
 use cufflink_platform::wasm_runtime::budget::Hold;
 use cufflink_platform::wasm_runtime::{Class, Invocation, InvocationKind, WasmEngine};
 use cufflink_platform::AppState;
+use cufflink_telemetry::run::ErrorClass;
 use cufflink_telemetry::Kind;
 use cufflink_types::backoff::Backoff;
+use cufflink_types::event::attribute;
 use cufflink_types::host::request::JobMeta;
 use cufflink_types::AckMode;
 use eyre::Context;
@@ -177,11 +180,11 @@ impl Work for LongJobs {
         &self,
         msg: Arc<async_nats::jetstream::Message>,
         _meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let worker = self.clone();
         async move {
             let _in_flight = jobs::in_flight("long");
-            worker.run_job(&msg.payload).await
+            worker.run_job(&msg.payload).await.into()
         }
         .boxed()
     }
@@ -333,8 +336,16 @@ impl LongJobs {
                 );
                 let span = jobs::enqueued(&claim.job);
                 async {
-                    let (attempt, _response) = self.execute(&claim, claimed_at).await;
-                    self.conclude(&claim, attempt).await
+                    let Attempted {
+                        attempt,
+                        hold: _hold,
+                        run,
+                    } = self.execute(&claim, claimed_at).await;
+                    let (outcome, settlement) = self.conclude(&claim, attempt).await;
+                    if let Some(run) = run {
+                        run.finish(settlement);
+                    }
+                    outcome
                 }
                 .instrument(span)
                 .await
@@ -377,7 +388,7 @@ impl LongJobs {
         }
     }
 
-    async fn execute(&self, claim: &Claim, claimed_at: Instant) -> (Attempt, Hold) {
+    async fn execute(&self, claim: &Claim, claimed_at: Instant) -> Attempted {
         let lost = CancellationToken::new();
         let lease_lost = async {
             hold_lease(self.lease, claimed_at, || {
@@ -393,38 +404,49 @@ impl LongJobs {
             Either::Right(((), attempt)) => attempt.await,
         };
         if lost.is_cancelled() {
-            (Attempt::LeaseLost, Hold::none())
+            Attempted {
+                attempt: Attempt::LeaseLost,
+                hold: Hold::none(),
+                ..attempt
+            }
         } else {
             attempt
         }
     }
 
-    async fn attempt(&self, job: &WasmJob, lost: &CancellationToken) -> (Attempt, Hold) {
+    async fn attempt(&self, job: &WasmJob, lost: &CancellationToken) -> Attempted {
         let (service_id, version) = (job.service_id, job.service_version);
         let lookup = execution_context(self.pool(), service_id, version).await;
         let context = match job_context(lookup, job) {
             Ok(context) => context,
-            Err(attempt) => return (attempt, Hold::none()),
+            Err(attempt) => {
+                return Attempted {
+                    attempt,
+                    hold: Hold::none(),
+                    run: None,
+                }
+            }
         };
+        let root = tracing::Span::current();
         context
             .identity()
             .scope(version)
             .running(Kind::Job, job.handler.as_str())
-            .record_on(&tracing::Span::current());
+            .record_on(&root);
+        let running = job_run(root, job, &context);
         let Some(compiled) = self
             .wasm_engine
             .get_module(service_id, version, context.wasm_hash.as_deref())
             .await
         else {
-            return (
-                Attempt::failed(
-                    JobErrorClass::HandlerError,
-                    format!(
-                        "WASM module for service {service_id} v{version} not loaded on this worker"
-                    ),
-                ),
-                Hold::none(),
+            let error = format!(
+                "WASM module for service {service_id} v{version} not loaded on this worker"
             );
+            return Attempted {
+                attempt: Attempt::failed(JobErrorClass::HandlerError, error.clone()),
+                hold: Hold::none(),
+                run: Some(running.ended(Ended::failed(ErrorClass::Internal, Some(error)))),
+            };
         };
         let run = self
             .wasm_engine
@@ -448,15 +470,25 @@ impl LongJobs {
                 },
             )
             .await;
-        classify(
+        let Classified {
+            attempt,
+            hold,
+            ended,
+        } = classify(
             run,
             job,
             self.app_state.shutdown.hard_deadline_reached(),
             self.wasm_engine.capacity_deferrals_allowed(),
-        )
+            |refused| self.wasm_engine.refusal(refused, true),
+        );
+        Attempted {
+            attempt,
+            hold,
+            run: Some(running.ended(ended)),
+        }
     }
 
-    async fn conclude(&self, claim: &Claim, attempt: Attempt) -> Outcome {
+    async fn conclude(&self, claim: &Claim, attempt: Attempt) -> (Outcome, Settlement) {
         let Claim { job, fence } = claim;
         let written = match &attempt {
             Attempt::Completed(result) => {
@@ -487,19 +519,20 @@ impl LongJobs {
             }
             Attempt::LeaseLost => Ok((Transition::Executed, Fenced::Lost, Outcome::Ok)),
         };
+        let settled = |transition| settlement(&attempt, transition);
         match written {
             Ok((transition, Fenced::Held, outcome)) => {
                 transition.count();
-                outcome
+                (outcome, settled(Some(transition)))
             }
             Ok((transition, Fenced::Lost, _)) => {
                 fence_lost(transition.op(), fence);
                 jobs::record("long", "lease_lost");
-                Outcome::Ok
+                (Outcome::Ok, settled(None))
             }
             Err(e) => {
                 error!("Failed to record how job {} ended: {}", job.id, e);
-                retry_in(STORE_RETRY, e.to_string())
+                (retry_in(STORE_RETRY, e.to_string()), settled(None))
             }
         }
     }
@@ -552,21 +585,45 @@ impl LongJobs {
             }
             JobDecision::Fail => {
                 let failed = wasm_jobs::fail(self.pool(), fence, failure, JOB_RETENTION).await?;
-                if let Some(failed) = &failed {
-                    dead_letter::file(&self.app_state, failed).await;
-                }
+                let filed = match &failed {
+                    Some(failed) => dead_letter::file(&self.app_state, failed).await,
+                    None => false,
+                };
                 let fenced = failed.map_or(Fenced::Lost, |_| Fenced::Held);
-                Ok((Transition::Failed, fenced, Outcome::Ok))
+                Ok((Transition::Failed { filed }, fenced, Outcome::Ok))
             }
         }
     }
+}
+
+fn settlement(attempt: &Attempt, transition: Option<Transition>) -> Settlement {
+    match (attempt, transition) {
+        (Attempt::Deferred(_), _) => Settlement::Deferred,
+        (_, Some(Transition::Failed { filed: true })) => Settlement::DeadLettered,
+        _ => Settlement::Settled,
+    }
+}
+
+struct Attempted {
+    attempt: Attempt,
+    hold: Hold,
+    run: Option<Ending>,
+}
+
+fn job_run(root: tracing::Span, job: &WasmJob, context: &ExecutionContext) -> Running {
+    let running = jobs::started(root, "long", context, job.schedule_name.as_deref());
+    running.event().set(attribute::JOB_ID, job.id.to_string());
+    if let Some(user) = &job.auth_subject {
+        running.event().set(attribute::USER_ID, user.clone());
+    }
+    running
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Transition {
     Completed,
     Retried { crashed: bool },
-    Failed,
+    Failed { filed: bool },
     Released,
     Deferred,
     Executed,
@@ -577,7 +634,7 @@ impl Transition {
         match self {
             Transition::Completed => "complete",
             Transition::Retried { .. } => "retry",
-            Transition::Failed => "fail",
+            Transition::Failed { .. } => "fail",
             Transition::Released => "release",
             Transition::Deferred => "defer",
             Transition::Executed => "execute",
@@ -589,7 +646,7 @@ impl Transition {
             Transition::Completed => Some(("completed", "ok")),
             Transition::Retried { crashed: true } => Some(("retry", "crashed")),
             Transition::Retried { crashed: false } => Some(("retry", "retry")),
-            Transition::Failed => Some(("failed", "failed")),
+            Transition::Failed { .. } => Some(("failed", "failed")),
             Transition::Released => Some(("released", "interrupted")),
             Transition::Deferred => Some(("deferred", "deferred")),
             Transition::Executed => None,
@@ -768,6 +825,7 @@ mod tests {
             service_name: "stock-service".to_string(),
             schema: "stock_service".to_string(),
             wasm_hash: None,
+            commit_hash: None,
             publishes: None,
             extensions: Vec::new(),
         };
@@ -993,12 +1051,47 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_settled_as_its_attempt_was() {
+        let failed = || Attempt::failed(JobErrorClass::Capacity, "capacity");
+        for (attempt, transition, settled) in [
+            (
+                Attempt::Deferred(Duration::from_secs(1)),
+                Some(Transition::Deferred),
+                Settlement::Deferred,
+            ),
+            (
+                Attempt::Deferred(Duration::from_secs(1)),
+                None,
+                Settlement::Deferred,
+            ),
+            (
+                failed(),
+                Some(Transition::Retried { crashed: false }),
+                Settlement::Settled,
+            ),
+            (
+                failed(),
+                Some(Transition::Failed { filed: true }),
+                Settlement::DeadLettered,
+            ),
+            (
+                failed(),
+                Some(Transition::Failed { filed: false }),
+                Settlement::Settled,
+            ),
+            (failed(), None, Settlement::Settled),
+        ] {
+            assert_eq!(settlement(&attempt, transition), settled, "{transition:?}");
+        }
+    }
+
+    #[test]
     fn every_transition_is_counted_under_its_own_labels() {
         let transitions = [
             Transition::Completed,
             Transition::Retried { crashed: true },
             Transition::Retried { crashed: false },
-            Transition::Failed,
+            Transition::Failed { filed: true },
             Transition::Released,
         ];
         assert_eq!(

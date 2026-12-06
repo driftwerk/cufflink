@@ -11,7 +11,7 @@ use cufflink_platform::nats_manager::dlq::{
 };
 use cufflink_platform::nats_manager::events;
 use cufflink_platform::nats_manager::pump::{
-    self, MessageMeta, PumpConfig, PumpExit, Work, WorkLabel,
+    self, Handled, MessageMeta, PumpConfig, PumpExit, Work, WorkLabel,
 };
 use cufflink_platform::shutdown::Shutdown;
 use cufflink_types::backoff::Backoff;
@@ -84,12 +84,12 @@ impl Work for Slow {
         &self,
         _msg: Arc<jetstream::Message>,
         _meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let (takes, deliveries) = (self.takes, Arc::clone(&self.deliveries));
         async move {
             deliveries.fetch_add(1, Ordering::SeqCst);
             tokio::time::sleep(takes).await;
-            Outcome::Ok
+            Outcome::Ok.into()
         }
         .boxed()
     }
@@ -126,12 +126,12 @@ impl Work for Cut {
         &self,
         _msg: Arc<jetstream::Message>,
         _meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let (shutdown, deliveries) = (self.shutdown.clone(), Arc::clone(&self.deliveries));
         async move {
             deliveries.fetch_add(1, Ordering::SeqCst);
             shutdown.cancelled().await;
-            Outcome::Interrupted
+            Outcome::Interrupted.into()
         }
         .boxed()
     }

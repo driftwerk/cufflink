@@ -160,6 +160,7 @@ pub async fn execute_on_worker(
     .map_err(|_| PlatformError::Execution {
         class: cufflink_telemetry::run::ErrorClass::DeadlineExceeded,
         message: "WASM worker execution timed out".into(),
+        unanswered: None,
     })?
     .map_err(|e| PlatformError::Internal(format!("NATS request failed: {}", e)))?;
 
@@ -242,6 +243,7 @@ mod tests {
             service_name: "stock-service".into(),
             schema: "stock_service".into(),
             wasm_hash: None,
+            commit_hash: None,
             publishes: Some(vec![]),
             extensions: Vec::new(),
         }

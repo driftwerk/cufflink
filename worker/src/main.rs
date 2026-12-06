@@ -17,10 +17,13 @@ use cufflink_platform::nats_manager::bootstrap::spawn_ensure_dead_letter_stream;
 use cufflink_platform::nats_manager::delivery::{decide, Decision, Outcome};
 use cufflink_platform::nats_manager::dlq::{dlq_subject, DeadLetter, DlqKind, UNOWNED_TENANT};
 use cufflink_platform::nats_manager::events;
-use cufflink_platform::nats_manager::pump::{self, MessageMeta, PumpConfig, Work, WorkLabel};
+use cufflink_platform::nats_manager::pump::{
+    self, Handled, MessageMeta, PumpConfig, Work, WorkLabel,
+};
 use cufflink_platform::nats_manager::subjects::{patterns_overlap, PLATFORM_INBOX_PREFIX};
 use cufflink_platform::redis_conn::RedisHandle;
 use cufflink_platform::repo::deployments::{execution_context, ExecutionContext};
+use cufflink_platform::runs::{Ended, Ending, Settlement};
 use cufflink_platform::shutdown::{self, Shutdown, DEPENDENCY_FLUSH_CAP};
 use cufflink_platform::storage::S3Storage;
 use cufflink_platform::tenant_db::TenantPoolManager;
@@ -30,6 +33,7 @@ use cufflink_platform::wasm_runtime::{
 };
 use cufflink_platform::worker_dispatch::{requested_budget, WasmJob, WasmJobResult};
 use cufflink_platform::{AppState, Assembly};
+use cufflink_telemetry::run::ErrorClass;
 use cufflink_telemetry::Kind;
 use cufflink_types::backoff::Backoff as RetryDelays;
 use cufflink_types::AckMode;
@@ -378,16 +382,22 @@ async fn reply_to_sync_job(
     let _in_flight = jobs::in_flight("sync");
     let budget =
         requested_budget(msg.headers.as_ref(), MAX_ROUTE_BUDGET).unwrap_or(WORKER_ROUTE_BUDGET);
-    let outcome = process_job(
+    let Processed {
+        result: outcome,
+        run,
+    } = process_job(
         app_state,
         wasm_engine,
         &msg.payload,
         budget,
-        Kind::WorkerRoute,
+        (Kind::WorkerRoute, "sync"),
         Class::Interactive,
     )
     .instrument(jobs::span("sync", msg.headers.as_ref()))
     .await;
+    if let Some(run) = run {
+        run.finish(Settlement::Settled);
+    }
     jobs::record("sync", if outcome.is_ok() { "ok" } else { "error" });
 
     let (result, mut hold) = match outcome {
@@ -479,35 +489,80 @@ fn class_of(class: Class, nested: bool) -> Class {
     }
 }
 
+fn job_ended(result: &Result<GuestOutput, JobError>, at_hard_deadline: bool) -> Ended {
+    match result {
+        Ok(output) => Ended::output(output),
+        Err(JobError::Execution(error)) => Ended::unanswered(error, at_hard_deadline),
+        Err(error @ JobError::ModuleMissing { .. }) => {
+            Ended::failed(ErrorClass::Internal, Some(error.to_string()))
+        }
+        Err(
+            JobError::InvalidPayload(_)
+            | JobError::DeploymentLookup(_)
+            | JobError::UnknownDeployment
+            | JobError::IdentityMismatch { .. },
+        ) => Ended::NotStarted,
+    }
+}
+
+struct Processed {
+    result: Result<GuestOutput, JobError>,
+    run: Option<Ending>,
+}
+
 async fn process_job(
     app_state: &Arc<AppState>,
     wasm_engine: &WasmEngine,
     payload: &[u8],
     budget: Duration,
-    kind: Kind,
+    (kind, job_kind): (Kind, &'static str),
     class: Class,
-) -> Result<GuestOutput, JobError> {
-    let (job, context) = resolve_job(app_state, payload).await.inspect_err(|e| {
-        if let JobError::IdentityMismatch {
-            claimed_tenant,
-            tenant,
-        } = e
-        {
-            metrics::counter!("cufflink_worker_job_identity_mismatch_total").increment(1);
-            warn!(
-                claimed_tenant = %claimed_tenant,
-                tenant = %tenant,
-                "Rejected a WASM job whose identity does not match its deployment"
-            );
+) -> Processed {
+    let (job, context) = match resolve_job(app_state, payload).await {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            if let JobError::IdentityMismatch {
+                claimed_tenant,
+                tenant,
+            } = &error
+            {
+                metrics::counter!("cufflink_worker_job_identity_mismatch_total").increment(1);
+                warn!(
+                    claimed_tenant = %claimed_tenant,
+                    tenant = %tenant,
+                    "Rejected a WASM job whose identity does not match its deployment"
+                );
+            }
+            return Processed {
+                result: Err(error),
+                run: None,
+            };
         }
-    })?;
-
+    };
+    let root = tracing::Span::current();
     context
         .identity()
         .scope(job.version)
         .running(kind, job.handler.as_str())
-        .record_on(&tracing::Span::current());
+        .record_on(&root);
+    let running = jobs::started(root, job_kind, &context, None);
+    let result = execute_job(app_state, wasm_engine, &job, &context, budget, kind, class).await;
+    let ended = job_ended(&result, app_state.shutdown.hard_deadline_reached());
+    Processed {
+        result,
+        run: Some(running.ended(ended)),
+    }
+}
 
+async fn execute_job(
+    app_state: &Arc<AppState>,
+    wasm_engine: &WasmEngine,
+    job: &WasmJob,
+    context: &ExecutionContext,
+    budget: Duration,
+    kind: Kind,
+    class: Class,
+) -> Result<GuestOutput, JobError> {
     tracing::debug!(
         "Processing WASM job: handler='{}' service_id={} v{}",
         job.handler,
@@ -670,16 +725,16 @@ impl Work for AfterHookWork {
         &self,
         msg: Arc<async_nats::jetstream::Message>,
         _meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let (app_state, wasm_engine) = (self.app_state.clone(), self.wasm_engine.clone());
         async move {
             let _in_flight = jobs::in_flight("async");
-            let result = process_job(
+            let Processed { result, run } = process_job(
                 &app_state,
                 &wasm_engine,
                 &msg.payload,
                 WORKER_ROUTE_BUDGET,
-                Kind::Hook,
+                (Kind::Hook, "async"),
                 Class::Background,
             )
             .instrument(jobs::span("async", msg.headers.as_ref()))
@@ -700,7 +755,10 @@ impl Work for AfterHookWork {
                     warn!("Async WASM job failed: {}", e);
                 }
             }
-            after_hook_outcome(result, app_state.shutdown.hard_deadline_reached())
+            Handled {
+                outcome: after_hook_outcome(result, app_state.shutdown.hard_deadline_reached()),
+                run,
+            }
         }
         .boxed()
     }
@@ -843,6 +901,45 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn only_a_job_that_reached_its_handler_is_a_run() {
+        let invalid = serde_json::from_slice::<WasmJob>(b"{").expect_err("invalid");
+        for unresolved in [
+            JobError::InvalidPayload(invalid),
+            JobError::UnknownDeployment,
+            mismatch(),
+        ] {
+            assert_eq!(job_ended(&Err(unresolved), false), Ended::NotStarted);
+        }
+        let missing = JobError::ModuleMissing {
+            service_id: Uuid::nil(),
+            version: 3,
+        };
+        assert_eq!(
+            job_ended(&Err(missing), false),
+            Ended::failed(
+                ErrorClass::Internal,
+                Some(format!(
+                    "No WASM module found for service {} v3",
+                    Uuid::nil()
+                ))
+            )
+        );
+        let shutting_down = || Err(JobError::Execution(ExecutionError::ShuttingDown));
+        assert_eq!(job_ended(&shutting_down(), false), Ended::interrupted());
+        let answered = Ok(GuestOutput {
+            text: r#"{"__status":500,"__body":{}}"#.into(),
+            hold: Hold::none(),
+        });
+        assert_eq!(
+            job_ended(&answered, false),
+            Ended::Ran {
+                settled: cufflink_telemetry::run::Settled::Handled,
+                answered: Some(500),
+            }
+        );
+    }
+
     fn mismatch() -> JobError {
         JobError::IdentityMismatch {
             claimed_tenant: "victim".into(),
@@ -872,6 +969,7 @@ mod tests {
                 service_name: "stock-service".into(),
                 schema: "stock_service".into(),
                 wasm_hash: None,
+                commit_hash: None,
                 publishes: None,
                 extensions: Vec::new(),
             },

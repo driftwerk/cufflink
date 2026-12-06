@@ -1,15 +1,17 @@
 use crate::errors::{PlatformError, PlatformResult};
 use crate::nats_manager::subjects::{resolve_subject, subject_covers};
 use crate::registry::{RegisteredService, ServiceIdentity};
-use crate::router::charged_guest_text;
 use crate::router::custom::{execute, Execution};
 use crate::router::sse::SseSlot;
+use crate::router::{charged_guest_text, request_refused};
+use crate::runs::{Ended, Running, Settlement};
 use crate::wasm_runtime::budget::{ChargedJson, Hold, STEP};
 use crate::wasm_runtime::{Class, CompiledModule, GuestOutput, InvocationKind};
 use crate::AppState;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use cufflink_telemetry::{scoped_span, Kind, Scope};
+use cufflink_telemetry::run::{ErrorClass, Failure, RunEnd, RunEvent};
+use cufflink_telemetry::{scoped_span, Kind};
 use cufflink_types::host::request::GuestRequest;
 use cufflink_types::SseRouteDef;
 use futures_util::{FutureExt, StreamExt};
@@ -308,7 +310,7 @@ impl Reducer {
         identity: &ServiceIdentity,
         state: &Value,
         message: &async_nats::Message,
-    ) -> Result<(Reduction, Hold), String> {
+    ) -> Result<(Reduction, Hold), Unreduced> {
         let mut held = self
             .state
             .wasm_engine
@@ -321,13 +323,13 @@ impl Reducer {
                     InvocationKind::SseReducer,
                 )
             });
-        let request = charged_guest_text(
+        let request = request_text(
+            &self.state,
             &self
                 .context
                 .request(identity, &self.handler, state, message_json(message)),
             &mut held,
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
         let output = execute(
             &self.state,
             Execution {
@@ -342,9 +344,48 @@ impl Reducer {
             },
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|error| Unreduced::stopped(&error, self.state.shutdown.hard_deadline_reached()))?;
         drop(held);
-        Reduction::read(output)
+        Reduction::read(output).map_err(Unreduced::Failed)
+    }
+}
+
+/// Why a reduction left no state: the platform stopped it, or it failed.
+#[derive(Debug)]
+enum Unreduced {
+    Stopped { ended: Ended, reason: String },
+    Failed(String),
+}
+
+impl Unreduced {
+    fn stopped(error: &PlatformError, at_hard_deadline: bool) -> Self {
+        Self::Stopped {
+            ended: Ended::errored(error, at_hard_deadline),
+            reason: error.to_string(),
+        }
+    }
+}
+
+/// A reducer's request, charged to its hold: one the budget has no room for
+/// is refused as a guest's request is, before the reducer runs.
+fn request_text(
+    state: &AppState,
+    request: &GuestRequest,
+    held: &mut Hold,
+) -> Result<String, Unreduced> {
+    charged_guest_text(request, held).map_err(|error| {
+        Unreduced::stopped(
+            &request_refused(state, "WASM", error),
+            state.shutdown.hard_deadline_reached(),
+        )
+    })
+}
+
+impl std::fmt::Display for Unreduced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped { reason, .. } | Self::Failed(reason) => f.write_str(reason),
+        }
     }
 }
 
@@ -556,6 +597,7 @@ impl Delivery {
         };
         let identity = reducer.service.identity();
         let span = reduction_span(&identity, &reducer.handler, message);
+        let run = reduction_run(&span);
         let reduction = reducer
             .reduce(&identity, &self.state, message)
             .instrument(span.clone())
@@ -564,7 +606,7 @@ impl Delivery {
             events,
             hold,
             closed,
-        } = settled(&reducer.handler, &span, &mut self.state, reduction)?;
+        } = settled(&reducer.handler, &span, run, &mut self.state, reduction)?;
         drop(span);
         if !send_all(tx, &events, &Arc::new(hold)).await {
             return Some(Closed::Client);
@@ -582,11 +624,12 @@ fn reduction_span(
         scoped_span!(
             parent: None,
             "sse_event",
-            Scope {
-                request_id: crate::middleware::request_id::of_message(message.headers.as_ref())
-                    .map(Into::into),
-                ..identity.scope(None).running(Kind::SseReducer, handler)
-            },
+            identity
+                .scope(None)
+                .running(Kind::SseReducer, handler)
+                .with_request_id(crate::middleware::request_id::of_message_or_minted(
+                    message.headers.as_ref()
+                )),
             otel.name = %format!("{}/{}/{}", identity.tenant_slug, identity.service_name, handler),
             otel.kind = "consumer",
             otel.status_code = tracing::field::Empty,
@@ -596,17 +639,26 @@ fn reduction_span(
     )
 }
 
+fn reduction_run(span: &tracing::Span) -> Running {
+    Running::abandoned_as(RunEvent::new(span.clone()), RunEnd::Reduced)
+}
+
 struct Reduced {
     events: Vec<SseEvent>,
     hold: Hold,
     closed: Option<Closed>,
 }
 
+fn failed(run: Running, class: ErrorClass, message: String) {
+    run.finish(RunEnd::Failed(Failure { class, message }));
+}
+
 fn settled(
     handler: &str,
     span: &tracing::Span,
+    run: Running,
     state: &mut Value,
-    reduction: Result<(Reduction, Hold), String>,
+    reduction: Result<(Reduction, Hold), Unreduced>,
 ) -> Option<Reduced> {
     match reduction {
         Ok((
@@ -619,15 +671,21 @@ fn settled(
         )) => {
             counted("reduced");
             let closed = if state_fits(&next) {
+                run.finish(RunEnd::Reduced);
                 *state = next;
                 close.then_some(Closed::Reducer)
             } else {
-                crate::telemetry::failing(span, || {
+                span.in_scope(|| {
                     tracing::warn!(
                         handler,
                         "Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"
                     )
                 });
+                failed(
+                    run,
+                    ErrorClass::StateOverLimit,
+                    format!("the reducer's state is over {MAX_STATE_BYTES} bytes"),
+                );
                 Some(Closed::Reducer)
             };
             Some(Reduced {
@@ -638,10 +696,19 @@ fn settled(
         }
         Err(error) => {
             counted("reducer_error");
-            crate::telemetry::failing(
-                span,
+            span.in_scope(
                 || tracing::warn!(handler, %error, "Event-stream reducer failed; message dropped"),
             );
+            match error {
+                Unreduced::Stopped { ended, .. } => {
+                    run.finish(ended.end(Settlement::Settled));
+                }
+                Unreduced::Failed(_) => failed(
+                    run,
+                    ErrorClass::ReducerFailed,
+                    "the reducer failed; its message is dropped".to_owned(),
+                ),
+            }
             None
         }
     }
@@ -877,6 +944,7 @@ mod tests {
         let exported =
             reduced_under_a_request(&message, &mut state, Ok(reduction(json!({"seen": 1}))));
         assert_eq!(state, json!({"seen": 1}));
+        assert!(exported.runs().is_empty());
         let event = exported.span("acme/receipts/on_progress");
         assert_eq!(event.parent_span_id, opentelemetry::trace::SpanId::INVALID);
         assert_ne!(event.span_context.trace_id().to_string(), trace);
@@ -892,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reduction_carries_the_well_formed_request_id_of_its_message() {
+    fn a_reduction_carries_the_well_formed_request_id_of_its_message_or_mints_one() {
         use crate::telemetry::support::span_attribute;
         let carried = |id: Option<&str>| {
             let mut message = message("{}");
@@ -912,19 +980,20 @@ mod tests {
                 cufflink_telemetry::scope::REQUEST_ID,
             )
         };
+        let minted = |id: Option<String>| id.is_some_and(|id| uuid::Uuid::parse_str(&id).is_ok());
         assert_eq!(carried(Some("req-1")).as_deref(), Some("req-1"));
-        assert_eq!(carried(Some("req 1")), None);
-        assert_eq!(carried(None), None);
+        assert!(minted(carried(Some("req 1"))));
+        assert!(minted(carried(None)));
     }
 
     #[test]
     fn a_failed_or_oversized_reduction_marks_its_message_as_an_error() {
-        use crate::telemetry::support::{log_trace, span_trace};
+        use crate::telemetry::support::{log_attribute, log_trace, span_trace};
         let mut state = json!({"seen": 0});
         let failed = reduced_under_a_request(
             &message("{}"),
             &mut state,
-            Err("the reducer answered 500".into()),
+            Err(Unreduced::Failed("the reducer answered 500".into())),
         );
         let oversized = reduced_under_a_request(
             &message("{}"),
@@ -932,14 +1001,16 @@ mod tests {
             Ok(reduction(json!("x".repeat(MAX_STATE_BYTES)))),
         );
         assert_eq!(state, json!({"seen": 0}));
-        for (exported, line) in [
+        for (exported, line, class) in [
             (
                 &failed,
                 "Event-stream reducer failed; message dropped".to_string(),
+                "reducer_failed",
             ),
             (
                 &oversized,
                 format!("Event stream closed: the reducer's state is over {MAX_STATE_BYTES} bytes"),
+                "state_over_limit",
             ),
         ] {
             let event = exported.span("acme/receipts/on_progress");
@@ -948,7 +1019,113 @@ mod tests {
                 opentelemetry::trace::Status::Error { .. }
             ));
             assert_eq!(log_trace(exported.log(&line)), Some(span_trace(event)));
+            let run = exported.run();
+            assert_eq!(log_trace(run), Some(span_trace(event)));
+            assert_eq!(log_attribute(run, "error.type").as_deref(), Some(class));
+            assert_eq!(
+                log_attribute(run, "cufflink.outcome").as_deref(),
+                Some("failed")
+            );
         }
+    }
+
+    #[test]
+    fn a_reduction_the_platform_stopped_ends_as_any_run_it_stops() {
+        use crate::router::map_execution_error;
+        use crate::telemetry::support::log_attribute;
+        use crate::wasm_runtime::ExecutionError;
+        let deadline = || ExecutionError::DeadlineExceeded {
+            budget: Duration::from_secs(5),
+        };
+        let stopped = |error, at_hard_deadline| {
+            let mut state = json!({"seen": 0});
+            let exported = reduced_under_a_request(
+                &message("{}"),
+                &mut state,
+                Err(Unreduced::stopped(
+                    &map_execution_error("WASM", error),
+                    at_hard_deadline,
+                )),
+            );
+            assert_eq!(state, json!({"seen": 0}));
+            exported
+        };
+        assert!(stopped(ExecutionError::NotStarted, false).runs().is_empty());
+        for (error, at_hard_deadline, outcome, error_type, severity) in [
+            (
+                ExecutionError::ShuttingDown,
+                false,
+                "cancelled",
+                "interrupted",
+                "INFO",
+            ),
+            (
+                ExecutionError::Cancelled,
+                false,
+                "cancelled",
+                "cancelled",
+                "INFO",
+            ),
+            (deadline(), true, "cancelled", "interrupted", "INFO"),
+            (deadline(), false, "failed", "deadline_exceeded", "ERROR"),
+            (
+                ExecutionError::Trap("unreachable".into()),
+                false,
+                "failed",
+                "trap",
+                "ERROR",
+            ),
+        ] {
+            let exported = stopped(error, at_hard_deadline);
+            let run = exported.run();
+            assert_eq!(run.severity_text(), Some(severity), "{error_type}");
+            assert_eq!(
+                log_attribute(run, "cufflink.outcome").as_deref(),
+                Some(outcome),
+                "{error_type}"
+            );
+            assert_eq!(
+                log_attribute(run, "error.type").as_deref(),
+                Some(error_type)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_budget_has_no_room_for_is_refused_for_capacity() {
+        use crate::telemetry::support::log_attribute;
+        let state = AppState::minimal(crate::wasm_runtime::tests::budgeted("enforce", "64")).await;
+        let engine = state.wasm_engine.as_ref().expect("an engine");
+        let identity = crate::schedules::tests::identity("acme", "receipts");
+        let hold = || {
+            engine.hold(
+                &identity,
+                Class::Interactive,
+                "on_progress",
+                InvocationKind::SseReducer,
+            )
+        };
+        let mut filled = hold();
+        filled.grow(60 * MIB).expect("the budget");
+        let request = GuestRequest {
+            body: json!("x".repeat(8 * MIB)),
+            ..GuestRequest::default()
+        };
+        let refused = request_text(&state, &request, &mut hold());
+        assert!(matches!(refused, Err(Unreduced::Stopped { .. })));
+        let mut seen = json!({"seen": 0});
+        let exported = reduced_under_a_request(
+            &message("{}"),
+            &mut seen,
+            refused.map(|_| reduction(json!({}))),
+        );
+        let run = exported.run();
+        assert_eq!(
+            log_attribute(run, "cufflink.outcome").as_deref(),
+            Some("failed")
+        );
+        assert_eq!(log_attribute(run, "error.type").as_deref(), Some("503"));
+        drop(filled);
     }
 
     #[test]
@@ -991,13 +1168,19 @@ mod tests {
     fn reduced_under_a_request(
         message: &async_nats::Message,
         state: &mut Value,
-        reduction: Result<(Reduction, Hold), String>,
+        reduction: Result<(Reduction, Hold), Unreduced>,
     ) -> crate::telemetry::support::Exported {
         let identity = crate::schedules::tests::identity("acme", "receipts");
         crate::telemetry::support::exported_by(|| {
             let _request = tracing::info_span!("request").entered();
             let span = reduction_span(&identity, "on_progress", message);
-            drop(settled("on_progress", &span, state, reduction));
+            drop(settled(
+                "on_progress",
+                &span,
+                reduction_run(&span),
+                state,
+                reduction,
+            ));
         })
     }
 

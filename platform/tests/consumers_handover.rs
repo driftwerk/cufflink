@@ -12,7 +12,7 @@ use cufflink_platform::nats_manager::delivery::{Decision, Outcome};
 use cufflink_platform::nats_manager::dlq::DeadLetter;
 use cufflink_platform::nats_manager::events;
 use cufflink_platform::nats_manager::pump::{
-    self, MessageMeta, PumpConfig, PumpExit, Work, WorkLabel,
+    self, Handled, MessageMeta, PumpConfig, PumpExit, Work, WorkLabel,
 };
 use cufflink_platform::nats_manager::stream_index::StreamSnapshot;
 use cufflink_platform::registry::ServiceIdentity;
@@ -176,14 +176,14 @@ impl Work for Recorder {
         &self,
         _msg: Arc<jetstream::Message>,
         meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let (seen, takes) = (Arc::clone(&self.seen), self.takes);
         async move {
             tokio::time::sleep(takes).await;
             seen.lock()
                 .expect("seen")
                 .push((meta.consumer, meta.stream_sequence));
-            Outcome::Ok
+            Outcome::Ok.into()
         }
         .boxed()
     }

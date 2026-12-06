@@ -1,6 +1,7 @@
 use crate::repo::wasm_jobs::{JobStatus, WasmJob};
 use crate::router::guest_response::{answer, parse_output, Answer};
-use crate::wasm_runtime::budget::Hold;
+use crate::runs::Ended;
+use crate::wasm_runtime::budget::{Hold, Refused};
 use crate::wasm_runtime::ExecutionError;
 use crate::wasm_runtime::GuestOutput;
 use chrono::{DateTime, Utc};
@@ -159,15 +160,40 @@ fn finished_unread(reason: impl std::fmt::Display) -> Attempt {
     )
 }
 
-fn answered(response: GuestOutput, job: &WasmJob) -> (Attempt, Hold) {
-    match answer(&response)
-        .ok()
-        .and_then(|answer| failed_by(answer, job))
-    {
-        Some(failed) => (failed, Hold::none()),
+/// What became of a job's attempt, and how its run ended, read together so
+/// the two never disagree.
+#[derive(Debug)]
+pub struct Classified {
+    pub attempt: Attempt,
+    pub hold: Hold,
+    pub ended: Ended,
+}
+
+fn answered(
+    response: GuestOutput,
+    job: &WasmJob,
+    at_hard_deadline: bool,
+    refusal: impl FnOnce(Refused) -> ExecutionError,
+) -> Classified {
+    let answer = answer(&response).ok();
+    let ended = answer.as_ref().map_or_else(Ended::handled, Ended::answered);
+    match answer.and_then(|answer| failed_by(answer, job)) {
+        Some(attempt) => Classified {
+            attempt,
+            hold: Hold::none(),
+            ended,
+        },
         None => match parse_output(response) {
-            Ok((value, hold)) => (Attempt::Completed(value), hold),
-            Err(refused) => (finished_unread(refused), Hold::none()),
+            Ok((value, hold)) => Classified {
+                attempt: Attempt::Completed(value),
+                hold,
+                ended,
+            },
+            Err(refused) => Classified {
+                attempt: finished_unread(refused),
+                hold: Hold::none(),
+                ended: Ended::unanswered(&refusal(refused), at_hard_deadline),
+            },
         },
     }
 }
@@ -177,13 +203,15 @@ pub fn classify(
     job: &WasmJob,
     at_hard_deadline: bool,
     deferrals_allowed: u32,
-) -> (Attempt, Hold) {
+    refusal: impl FnOnce(Refused) -> ExecutionError,
+) -> Classified {
     match run {
-        Ok(response) => answered(response, job),
-        Err(error) => (
-            unanswered(error, job, at_hard_deadline, deferrals_allowed),
-            Hold::none(),
-        ),
+        Ok(response) => answered(response, job, at_hard_deadline, refusal),
+        Err(error) => Classified {
+            ended: Ended::unanswered(&error, at_hard_deadline),
+            attempt: unanswered(error, job, at_hard_deadline, deferrals_allowed),
+            hold: Hold::none(),
+        },
     }
 }
 
@@ -198,7 +226,19 @@ pub(crate) fn classified(
         text,
         hold: Hold::none(),
     });
-    classify(run, job, at_hard_deadline, deferrals_allowed).0
+    classify(
+        run,
+        job,
+        at_hard_deadline,
+        deferrals_allowed,
+        refused_answer,
+    )
+    .attempt
+}
+
+#[cfg(test)]
+pub(crate) fn refused_answer(refused: Refused) -> ExecutionError {
+    ExecutionError::Response(refused.to_string())
 }
 
 fn unanswered(
@@ -246,6 +286,8 @@ fn unanswered(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use cufflink_telemetry::run::{ErrorClass, Settled};
+    use serde_json::json;
     use uuid::Uuid;
 
     pub(crate) fn job(status: JobStatus, attempts: i32, max_attempts: i32) -> WasmJob {
@@ -581,25 +623,44 @@ pub(crate) mod tests {
         }
     }
 
-    fn too_large(text: &str) -> (Attempt, Hold) {
+    fn too_large(text: &str) -> Classified {
         use crate::wasm_runtime::budget::testing;
         let (_ledger, base) = testing::hold(4 * testing::MIB);
         let output = GuestOutput {
             text: text.to_string(),
             hold: base.delivering(),
         };
-        classify(Ok(output), &retrying(&[RetryOn::Error]), false, 10)
+        classify(
+            Ok(output),
+            &retrying(&[RetryOn::Error]),
+            false,
+            10,
+            refused_answer,
+        )
     }
 
     #[test]
     fn a_finished_job_too_large_to_read_ends_and_is_not_run_again() {
         let text = format!("\"{}\"", "x".repeat(5 * 1024 * 1024));
-        let (attempt, _) = too_large(&text);
+        let Classified { attempt, ended, .. } = too_large(&text);
         let Attempt::Failed { class, error } = attempt else {
             panic!("expected a failure, got {attempt:?}");
         };
         assert!(matches!(class, JobErrorClass::Terminal { .. }));
         assert!(error.contains("finished"), "{error}");
+        assert!(
+            matches!(
+                &ended,
+                Ended::Ran {
+                    settled: Settled::Failed {
+                        class: ErrorClass::InvalidAnswer,
+                        message: Some(message),
+                    },
+                    answered: None,
+                } if message.starts_with("WASM execution error: WASM guest returned an invalid response: ")
+            ),
+            "{ended:?}"
+        );
         assert!(matches!(
             decide(&class, 1, &[RetryOn::Error]),
             JobDecision::Fail
@@ -609,7 +670,15 @@ pub(crate) mod tests {
     #[test]
     fn a_failed_job_too_large_to_read_is_still_its_handlers_failure() {
         let pad = "x".repeat(5 * 1024 * 1024);
-        let (attempt, _) = too_large(&format!(r#"{{"__status":500,"__body":"{pad}"}}"#));
+        let Classified { attempt, ended, .. } =
+            too_large(&format!(r#"{{"__status":500,"__body":"{pad}"}}"#));
+        assert_eq!(
+            ended,
+            Ended::Ran {
+                settled: Settled::Handled,
+                answered: Some(500)
+            }
+        );
         assert!(matches!(
             attempt,
             Attempt::Failed {
@@ -662,6 +731,58 @@ pub(crate) mod tests {
                 }
             ),
             "an invalid envelope from a job that finished does not run it again"
+        );
+    }
+
+    #[test]
+    fn a_job_ended_by_what_became_of_it_is_never_recorded_otherwise() {
+        let ended = |run: Result<&str, ExecutionError>| {
+            let run = run.map(|text| GuestOutput {
+                text: text.to_owned(),
+                hold: Hold::none(),
+            });
+            let Classified { attempt, ended, .. } =
+                classify(run, &retrying(&[RetryOn::Error]), false, 10, refused_answer);
+            (attempt, ended)
+        };
+        let undelivered = ended(Err(ExecutionError::Undelivered {
+            reason: "past the cap".into(),
+            answer: Some(Answer {
+                status: axum::http::StatusCode::OK,
+                delivery: None,
+            }),
+        }));
+        assert!(matches!(
+            undelivered.0,
+            Attempt::Failed {
+                class: JobErrorClass::Terminal { .. },
+                ..
+            }
+        ));
+        assert_eq!(
+            undelivered.1,
+            Ended::failed(
+                ErrorClass::Runtime,
+                Some("WASM execution error: past the cap".into())
+            )
+        );
+        let invalid = r#"{"__v":2,"__status":200,"__body_b64":"%%%"}"#;
+        assert_eq!(
+            ended(Ok(invalid)),
+            (
+                Attempt::Completed(serde_json::from_str(invalid).expect("json")),
+                Ended::handled()
+            )
+        );
+        assert_eq!(
+            ended(Ok(r#"{"ok":true}"#)),
+            (
+                Attempt::Completed(json!({"ok": true})),
+                Ended::Ran {
+                    settled: Settled::Handled,
+                    answered: Some(200)
+                }
+            )
         );
     }
 

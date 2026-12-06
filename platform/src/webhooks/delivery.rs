@@ -4,7 +4,9 @@ use crate::nats_conn::Backoff as ErrorBackoff;
 use crate::nats_manager::delivery::{decide, Decision, Outcome};
 use crate::nats_manager::dlq::{dlq_subject, DeadLetter, DlqKind};
 use crate::nats_manager::events::webhooks_stream;
-use crate::nats_manager::pump::{self, MessageMeta, PumpConfig, PumpExit, Work, WorkLabel};
+use crate::nats_manager::pump::{
+    self, Handled, MessageMeta, PumpConfig, PumpExit, Work, WorkLabel,
+};
 use crate::outbox::route::{WEBHOOKS_STREAM, WEBHOOK_SUBJECT_PREFIX};
 use crate::repo::webhook_deliveries::{self, Attempt, DeliveryStatus, Recorded};
 use crate::repo::webhooks::{self, WebhookRecord};
@@ -377,9 +379,9 @@ impl Work for WebhookDeliveryWork {
         &self,
         msg: Arc<jetstream::Message>,
         meta: MessageMeta,
-    ) -> BoxFuture<'static, Outcome> {
+    ) -> BoxFuture<'static, Handled> {
         let state = Arc::clone(&self.state);
-        async move { deliver(&state, &msg.payload, &meta).await }.boxed()
+        async move { deliver(&state, &msg.payload, &meta).await.into() }.boxed()
     }
 
     fn decide(&self, outcome: &Outcome, meta: &MessageMeta) -> Decision {
