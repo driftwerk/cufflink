@@ -22,6 +22,13 @@ cufflink_fn::handler!(ok, |_req: Request| {
     }
 });
 
+cufflink_fn::handler!(lookup, |_req: Request| {
+    match sql::query("SELECT id FROM no_such_table", &[]) {
+        Ok(_) => Response::json(&json!({"ok": true})),
+        Err(error) => Response::error_message(500, &error.message),
+    }
+});
+
 cufflink_fn::handler!(refused, |_req: Request| {
     event::error_code("order_closed");
     Response::error_message(422, "order closed")

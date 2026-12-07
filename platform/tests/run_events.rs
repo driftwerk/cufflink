@@ -64,6 +64,7 @@ fn events_routes() -> Vec<Value> {
         ("publish", "publish"),
         ("enqueue", "enqueue"),
         ("gather", "gather"),
+        ("lookup", "lookup"),
     ])
     .into_iter()
     .chain([route(
@@ -363,6 +364,23 @@ async fn an_answered_request_leaves_one_record_carried_by_its_request_span() {
     assert_eq!(span.status, "UNSET");
     assert_fields(&span, &fields);
 
+    let query = w
+        .capture
+        .span("the guest's query", |query| {
+            query.text == "db.v2.query" && query.trace_id == record.trace_id
+        })
+        .await
+        .expect("exported");
+    assert_fields(
+        &query,
+        &[
+            ("db.system.name", "postgresql"),
+            ("db.operation.name", "query"),
+            ("db.response.returned_rows", "1"),
+        ],
+    );
+    assert_absent(&query, &[attribute::ERROR_TYPE]);
+
     let line = w
         .capture
         .log("the guest's line", |record| {
@@ -457,6 +475,38 @@ async fn a_failed_request_names_its_class_keeps_the_guests_fields_and_marks_its_
     let span = w.span_of(&record).await;
     assert_eq!(span.status, "ERROR");
     assert_eq!(span.attribute(attribute::ERROR_TYPE), Some("trap"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_query_names_its_error_type_on_its_span() {
+    let Some(wasm) = events_guest() else {
+        return;
+    };
+    let Some(w) = World::start().await else {
+        return;
+    };
+    w.deploy(&orders(events_routes(), Vec::new(), Vec::new()), &wasm)
+        .await;
+    assert_eq!(w.post("/orders/7/lookup", &w.key()).await.status(), 500);
+
+    let record = w.record("lookup").await;
+    assert_fields(&record, &[(attribute::DB_CALLS, "1")]);
+    let query = w
+        .capture
+        .span("the guest's failing query", |query| {
+            query.text == "db.v2.query" && query.trace_id == record.trace_id
+        })
+        .await
+        .expect("exported");
+    assert_fields(
+        &query,
+        &[
+            ("db.system.name", "postgresql"),
+            ("db.operation.name", "query"),
+            (attribute::ERROR_TYPE, "undefined_table"),
+        ],
+    );
+    assert_absent(&query, &["db.response.returned_rows"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
