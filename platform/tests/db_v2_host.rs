@@ -9,8 +9,16 @@ use cufflink_platform::wasm_runtime::host::{db_v2_call, AbandonReason, DbSession
 use cufflink_types::db::{DbErrorKind, DbRequest, DbResponse, Isolation, Param, RowMap};
 use deadpool_postgres::Pool;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::Subscriber;
+use tracing_subscriber::layer::{Context, SubscriberExt as _};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::Layer;
 
 struct Fixture {
     _db: common::TestDb,
@@ -157,6 +165,67 @@ fn query(sql: &str, params: Vec<Param>, tx: Option<u32>) -> DbRequest {
         sql: sql.into(),
         params,
         tx,
+    }
+}
+
+#[derive(Default)]
+struct SpanFields(BTreeMap<String, String>);
+
+impl Visit for SpanFields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+    }
+}
+
+/// The fields of each `db` span, as they stood when it closed.
+#[derive(Clone, Default)]
+struct DbSpans(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+impl DbSpans {
+    fn last(&self) -> BTreeMap<String, String> {
+        self.0
+            .lock()
+            .expect("db spans")
+            .last()
+            .cloned()
+            .expect("a closed db span")
+    }
+}
+
+impl<S> Layer<S> for DbSpans
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+{
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        if attrs.metadata().name() != "db" {
+            return;
+        }
+        let mut fields = SpanFields::default();
+        attrs.record(&mut fields);
+        if let Some(span) = ctx.span(id) {
+            span.extensions_mut().insert(fields);
+        }
+    }
+
+    fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
+        if let Some(span) = ctx.span(id) {
+            if let Some(fields) = span.extensions_mut().get_mut::<SpanFields>() {
+                values.record(fields);
+            }
+        }
+    }
+
+    fn on_close(&self, id: Id, ctx: Context<'_, S>) {
+        let closed = ctx
+            .span(&id)
+            .and_then(|span| span.extensions_mut().remove::<SpanFields>());
+        if let Some(SpanFields(fields)) = closed {
+            self.0.lock().expect("db spans").push(fields);
+        }
     }
 }
 
@@ -1342,4 +1411,52 @@ async fn db_v2_a_result_past_the_response_cap_is_too_large_and_ends_its_transact
         DbResponse::Failed(error) => assert_eq!(error.kind, DbErrorKind::TransactionNotFound),
         other => panic!("the transaction was abandoned: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn db_v2_a_query_whose_answer_fails_after_its_rows_are_read_marks_its_span() {
+    let Some(fixture) = Fixture::new("v2_answer", "CREATE TABLE t (id int)").await else {
+        return;
+    };
+    let spans = DbSpans::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(spans.clone()));
+    let mut client = fixture.session();
+    let failed = |spans: &DbSpans, kind: &str| {
+        let fields = spans.last();
+        assert_eq!(
+            fields.get("error.type").map(String::as_str),
+            Some(kind),
+            "{fields:?}"
+        );
+        assert_eq!(fields.get("db.response.returned_rows"), None, "{fields:?}");
+    };
+
+    assert_eq!(client.query("SELECT 1 AS one", vec![]).await.len(), 1);
+    let fields = spans.last();
+    assert_eq!(
+        fields.get("db.response.returned_rows").map(String::as_str),
+        Some("1"),
+        "{fields:?}"
+    );
+    assert_eq!(fields.get("error.type"), None, "{fields:?}");
+
+    let grid = client
+        .failure(query("SELECT ARRAY[[1, 2], [3, 4]] AS grid", vec![], None))
+        .await;
+    assert_eq!(grid.kind, DbErrorKind::UnsupportedType, "{grid}");
+    failed(&spans, "unsupported_type");
+
+    client.caps = HostCaps {
+        mode: cufflink_platform::policy::PolicyMode::Enforce,
+        response: 100,
+        ..HostCaps::default()
+    };
+    let columns: Vec<String> = (1..=5)
+        .map(|n| format!("{n} AS c{n}_{}", "x".repeat(56)))
+        .collect();
+    let wide = format!("SELECT {} WHERE false", columns.join(", "));
+    let closing = client.failure(query(&wide, vec![], None)).await;
+    assert_eq!(closing.kind, DbErrorKind::TooLarge, "{closing}");
+    failed(&spans, "too_large");
 }
