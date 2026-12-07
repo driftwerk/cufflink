@@ -37,6 +37,20 @@ cufflink_fn::handler!(slow, |_req: Request| {
     Response::json(&json!({"ok": true}))
 });
 
+cufflink_fn::handler!(gather, |req: Request| {
+    let url = req.body()["url"].as_str().unwrap_or_default().to_string();
+    let request = http::FetchRequest {
+        method: "GET",
+        url: &url,
+        headers: &[],
+        body: None,
+    };
+    let fetched = http::fetch_many(&[request.clone(), request]);
+    Response::json(&json!({
+        "fetched": fetched.iter().filter(|fetched| fetched.is_ok()).count()
+    }))
+});
+
 cufflink_fn::handler!(publish, |_req: Request| {
     match nats::publish(&subject("placed"), "{}") {
         true => Response::json(&json!({"published": true})),

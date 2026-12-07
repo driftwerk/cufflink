@@ -63,6 +63,7 @@ fn events_routes() -> Vec<Value> {
         ("flood", "flood"),
         ("publish", "publish"),
         ("enqueue", "enqueue"),
+        ("gather", "gather"),
     ])
     .into_iter()
     .chain([route(
@@ -875,6 +876,51 @@ async fn an_idle_fire_that_ends_well_leaves_no_record_and_a_failing_one_does() {
         0,
         "{:?}",
         w.runs()
+    );
+}
+
+async fn upstream() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let app = axum::Router::new().route("/stock", axum::routing::get(|| async { "7" }));
+        let _ = axum::serve(listener, app).await;
+    });
+    base
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_tallies_each_fetch_of_a_batch() {
+    let Some(wasm) = events_guest() else {
+        return;
+    };
+    let Some(w) = World::start().await else {
+        return;
+    };
+    w.deploy(&orders(events_routes(), Vec::new(), Vec::new()), &wasm)
+        .await;
+    let url = format!("{}/stock", upstream().await);
+    let gathered = w
+        .request(Method::POST, &w.svc("/orders/7/gather"))
+        .header("authorization", w.key())
+        .json(&json!({"url": url}))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(gathered.status(), 200);
+    let body: Value = gathered.json().await.expect("json");
+    assert_eq!(body["fetched"], 2, "{body}");
+
+    let record = w.record("gather").await;
+    assert_fields(&record, &[(attribute::HTTP_CALLS, "2")]);
+    assert!(
+        record
+            .attribute(attribute::HTTP_DURATION_MS)
+            .and_then(|ms| ms.parse::<f64>().ok())
+            .is_some(),
+        "{record:?}"
     );
 }
 

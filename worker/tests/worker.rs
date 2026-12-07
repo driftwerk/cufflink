@@ -3180,20 +3180,26 @@ async fn an_idle_scheduled_job_that_ends_well_leaves_no_run_record() {
     };
     scheduled(&jobs, "sweep_job", "req-sweep-1").await;
     scheduled(&jobs, "sweep_job", "req-sweep-2").await;
-    cufflink_testkit::until("both jobs' spans", Duration::from_secs(30), async || {
-        capture
-            .spans()
-            .iter()
-            .filter(|span| span.text == "worker/long")
-            .count()
-            == 2
-    })
-    .await
-    .expect("exported");
+    let marker = jobs.enqueue(&job("consume", 60, 1)).await;
+    let row = jobs
+        .until(marker, "ended", |row| row.status.is_terminal())
+        .await;
+    assert_eq!(row.status, JobStatus::Completed, "{row:?}");
+    let id = marker.to_string();
+    capture
+        .log("the run record of the job enqueued after them", |record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.job.id") == Some(id.as_str())
+        })
+        .await
+        .expect("exported");
     let records: Vec<_> = capture
         .logs()
         .into_iter()
-        .filter(|record| record.attribute("cufflink.event") == Some("run"))
+        .filter(|record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.job.id") != Some(id.as_str())
+        })
         .collect();
     assert_eq!(records, [], "an idle fire that ended well leaves no record");
 }
