@@ -1,5 +1,6 @@
 use super::{read_guest_bytes, wrap, GuestReadError, HostState};
 use crate::telemetry::{inject_current_context, GuestId, PROPAGATED_HEADERS};
+use cufflink_telemetry::run::RunEvent;
 use cufflink_types::event::{unrun_count, Dropped, Fields, MAX_BODY_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wasmtime::{Caller, Linker};
@@ -54,8 +55,11 @@ pub(super) fn counted(state: &HostState, dropped: &[Dropped]) -> i32 {
 }
 
 /// The run's propagation headers, as `[name, value]` pairs in the order of
-/// [`PROPAGATED_HEADERS`].
-fn run_headers() -> Vec<(String, String)> {
+/// [`PROPAGATED_HEADERS`]; none off a run.
+fn run_headers(event: Option<&RunEvent>) -> Vec<(String, String)> {
+    if event.is_none() {
+        return Vec::new();
+    }
     let mut carrier = HashMap::new();
     inject_current_context(&mut carrier, GuestId::Replace);
     PROPAGATED_HEADERS
@@ -105,7 +109,7 @@ pub(super) fn register(
         names,
         "cufflink_run_headers",
         |mut caller: Caller<'_, HostState>| -> i32 {
-            let Ok(text) = serde_json::to_string(&run_headers()) else {
+            let Ok(text) = serde_json::to_string(&run_headers(caller.data().event())) else {
                 return -1;
             };
             let len = i32::try_from(text.len()).unwrap_or(i32::MAX);
@@ -146,20 +150,23 @@ mod tests {
     }
 
     #[test]
-    fn the_run_headers_are_the_trace_and_the_request_id_in_the_propagated_order() {
+    fn the_run_headers_are_the_trace_and_the_request_id_in_order_and_none_off_a_run() {
         opentelemetry::global::set_text_map_propagator(
             opentelemetry_sdk::propagation::TraceContextPropagator::new(),
         );
-        let mut headers = Vec::new();
+        let (mut headers, mut unrun) = (Vec::new(), Vec::new());
         crate::telemetry::support::exported_by(|| {
             let span = cufflink_telemetry::scoped_span!(
                 "request",
                 cufflink_telemetry::Scope::service("acme", "orders", 1).with_request_id("req-9")
             );
-            headers = span.in_scope(run_headers);
+            let event = RunEvent::new(span.clone());
+            headers = span.in_scope(|| run_headers(Some(&event)));
+            unrun = span.in_scope(|| run_headers(None));
         });
         let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["traceparent", "tracestate", "X-Request-Id"]);
         assert_eq!(headers[2].1, "req-9");
+        assert!(unrun.is_empty(), "{unrun:?}");
     }
 }
