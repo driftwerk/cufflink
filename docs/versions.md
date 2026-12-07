@@ -369,7 +369,7 @@ Migration `V8__tenant_buckets.sql` adds the `tenant_buckets` table.
 |---------|-------------|----------|
 | `db_role_declarations` | a `Cufflink.toml` declares `[environments.<env>.db_role]`; never demanded by a manifest | a deploy that carries the service's own database role and its password, and binds it under the deploy lock once the tenant's `declared_roles` admits it and the role passes the declaration checks ([declaring a role](db-roles-and-secrets.md#declaring-a-role-with-the-service), [design](design-notes/declared-db-role-bindings.md)) |
 
-## Features added in the next release
+## Features added in v0.42.0
 
 | Feature | Needed when | Provides |
 |---------|-------------|----------|
@@ -618,17 +618,17 @@ Rolling a platform back from v0.41.3 to v0.41.2:
 | `WASM_WAIT_RELEASE` | Nothing: v0.41.2 reads the same values |
 | The database | Nothing: v0.41.3 has no migration |
 
-Rolling a platform back from the next release to v0.41.3:
+Rolling a platform back from v0.42.0 to v0.41.3:
 
-| What the next release changed | Before rolling the platform back |
-|-------------------------------|----------------------------------|
+| What v0.42.0 changed | Before rolling the platform back |
+|----------------------|----------------------------------|
 | Services that enable `cufflink-fn/wide-events` (`cufflink services list --features` names them, as `wide_events`) | **Roll each back first, to a version without it.** v0.41.3 has none of the host functions such a module imports, so it cannot instantiate it. Such a service cannot be deployed there (422, naming the feature) |
 | Run records and the removed lines | Nothing to undo: v0.41.3 writes no run records and logs the five removed lines, and tower-http's `response failed` line under `/svc`, again. Keep the queries and alerts of both kinds while replicas of both releases run |
 | `RUST_LOG` directives naming `cufflink::guest` | Name `cufflink_platform::wasm_runtime::host::log` beside it: v0.41.3 logs a guest's lines under that target again |
 | `CUFFLINK_REQUEST_ID_INBOUND` | Nothing: v0.41.3 ignores it and keeps any incoming `X-Request-Id` |
 | Messages and outbox rows that carry `X-Request-Id` | Nothing: v0.41.3 ignores the header, and its relay publishes a stored row's headers as they are |
 | Manifests that name `observability.claims` | Nothing must be done first: v0.41.3 drops the key it does not know and records no claims. Redeploy such a service once the platform is back, if it was deployed or had its module re-uploaded on v0.41.3, which stores the version without the key |
-| The database | Nothing: the next release has no migration |
+| The database | Nothing: v0.42.0 has no migration |
 
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
@@ -1524,7 +1524,7 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
 
-## Changes in the next release
+## Changes in v0.42.0
 
 Every run of a handler leaves one structured record, its run event, with
 the same fields on its root span, and one request id follows a request
@@ -1532,7 +1532,7 @@ from its first hop to its last consumer ([run events](observability.md#run-event
 [the request id](observability.md#the-request-id)). A guest built with
 `cufflink-fn`'s `wide-events` feature adds fields of its own, on a platform
 that advertises `wide_events`
-([features](#features-added-in-the-next-release), [wide events](wasm-guide.md#wide-events)).
+([features](#features-added-in-v0420), [wide events](wasm-guide.md#wide-events)).
 Neither the platform database nor a tenant's gains a migration. Every
 metric keeps its name, labels and values, and one counter is added,
 `cufflink_guest_event_fields_dropped_total`.
@@ -1630,7 +1630,29 @@ from `span.http.method` to `span.http.request.method` before the minor
 release after this one removes it; the `http.fetch` spans of a guest's
 fetches keep `http.method`.
 
-Rolling a platform back from the next release to v0.41.3 needs every
+**Security.**
+
+- The lockfile takes rand 0.8.6 and 0.9.3, patched for
+  GHSA-cq8v-f236-94qc (low severity). No workspace crate depends on rand
+  directly: 0.8 reaches it through async-nats (`nkeys`, `nuid`,
+  `tokio-websockets`) and `sqlx-postgres`, 0.9 through `governor`,
+  `metrics-util`, `opentelemetry_sdk` and `rav1e`.
+
+Crates: a minor release for the new feature, so the crate set moves minor
+as it did at v0.41.0. cufflink-types 0.26.0, which gains the `event`
+module, `features::WIDE_EVENTS` and the manifest's `observability`, with
+cufflink-migrate, cufflink-pgcodec, cufflink-sdk-macros (whose `service!`
+accepts `observability`) and cufflink at 0.26.0 beside it; cufflink-fn
+0.42.0, which gains `wide-events`; cufflink-cli 0.33.0, whose `cufflink dev
+up` stack keeps a guest's debug lines under `cufflink::guest`;
+cufflink-native 0.14.0 and cufflink-sql-parse 0.6.0, unchanged but
+exposing cufflink-types items in their public API; cufflink-nats 0.9.16
+and cufflink-model 0.1.18, unchanged. `cufflink init` scaffolds `cufflink
+= "0.26"` and `cufflink-fn = "0.42"`. A CLI of an earlier release deploys
+a manifest naming `observability` as well: it sends the manifest as the
+service emits it.
+
+Rolling a platform back from v0.42.0 to v0.41.3 needs every
 service built with `wide-events` rolled back first
 ([rolling a platform back](#rolling-a-platform-back)).
 
