@@ -3,7 +3,7 @@
 
 use crate::host::event::EventHost;
 use crate::log::Level;
-use cufflink_types::event::{entries, Allowance, Fields};
+use cufflink_types::event::{unrun_count, Allowance, Fields};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -121,7 +121,7 @@ impl EventRecorder {
 impl EventHost for EventRecorder {
     fn set(&self, body: &[u8]) -> usize {
         self.with_run(|run| run.fields.apply(body).len())
-            .unwrap_or_else(|| entries(body).map_or(1, |entries| entries.len()))
+            .unwrap_or_else(|| unrun_count(body))
     }
 
     fn idle(&self) {
@@ -207,6 +207,11 @@ mod tests {
             event::set("order.id", "o-0");
             assert!(event::run_headers().is_empty());
         });
+        assert_eq!(
+            recorder.set(br#"{"order.id":"o-0","order.total":1}"#),
+            2,
+            "a call outside any run drops each entry"
+        );
         let first = {
             let _run = recorder.begin();
             installed(&recorder, || {

@@ -365,3 +365,15 @@ fn a_body_of_exactly_the_limit_is_read() {
     assert_eq!(fields.apply(&exact), []);
     assert_eq!(fields.truncated(), 1);
 }
+
+#[test]
+fn a_call_outside_any_run_drops_each_entry_or_the_body_as_one() {
+    assert_eq!(
+        unrun_count(&body(json!({"order.id": "o-1", "order.total": 2.5}))),
+        2
+    );
+    assert_eq!(unrun_count(&body(json!({}))), 0);
+    assert_eq!(unrun_count(b"not json"), 1);
+    assert_eq!(unrun_count(&body(json!(["order.id"]))), 1);
+    assert_eq!(unrun_count(&vec![b' '; MAX_BODY_BYTES + 1]), 1);
+}

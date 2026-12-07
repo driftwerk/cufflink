@@ -1,6 +1,6 @@
 use super::{read_guest_bytes, wrap, GuestReadError, HostState};
 use crate::telemetry::{inject_current_context, GuestId, PROPAGATED_HEADERS};
-use cufflink_types::event::{entries, Dropped, Fields, MAX_BODY_BYTES};
+use cufflink_types::event::{unrun_count, Dropped, Fields, MAX_BODY_BYTES};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use wasmtime::{Caller, Linker};
 
@@ -25,13 +25,10 @@ pub(super) fn refused_or_applied(fields: &mut Fields, body: Option<&[u8]>) -> Ve
     }
 }
 
-/// Everything a call outside any run carried: each entry of its body, or
-/// the body as one when it is not an object of entries.
+/// What a call outside any run drops; a body past the limit, never read,
+/// counts as one.
 fn unrun(body: Option<&[u8]>) -> Vec<Dropped> {
-    let count = body
-        .and_then(|body| entries(body).ok())
-        .map_or(1, |entries| entries.len());
-    vec![Dropped::NoRun; count]
+    vec![Dropped::NoRun; body.map_or(1, unrun_count)]
 }
 
 /// Counts `dropped` in `cufflink_guest_event_fields_dropped_total`, and

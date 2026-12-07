@@ -252,6 +252,12 @@ pub fn entries(body: &[u8]) -> Result<Entries, Dropped> {
     }
 }
 
+/// How many entries a call made outside any run drops: each entry of its
+/// body, or the body as one when it is not an object of entries.
+pub fn unrun_count(body: &[u8]) -> usize {
+    entries(body).map_or(1, |entries| entries.len())
+}
+
 /// The fields a guest set on one run or one line, and what was refused.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fields {
