@@ -56,10 +56,12 @@ impl Binary {
             .args(["-f", &self.path.to_string_lossy()])
             .output()
             .expect("pgrep runs");
-        String::from_utf8_lossy(&listed.stdout)
+        let mut pids: Vec<u32> = String::from_utf8_lossy(&listed.stdout)
             .lines()
             .filter_map(|pid| pid.trim().parse().ok())
-            .collect()
+            .collect();
+        pids.sort_unstable();
+        pids
     }
 }
 
@@ -732,25 +734,33 @@ async fn a_replacement_that_does_not_start_leaves_every_process_serving() {
     };
     let parser = SqlParser::new(settings(path.clone(), 2));
     assert!(parser.start().await);
-    wait_for(|| binary.processes().len() == 2).await;
     let (acme, globex, harbor) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
     let sql = "SELECT 1";
-    for tenant in [acme, globex] {
-        assert_eq!(tree_within(&parser, tenant, sql, WITHIN).await, own(sql));
-    }
-    let mut serving = binary.processes();
-    serving.sort_unstable();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let serving = loop {
+        let before = binary.processes();
+        for tenant in [acme, globex] {
+            assert_eq!(tree_within(&parser, tenant, sql, WITHIN).await, own(sql));
+        }
+        let after = binary.processes();
+        if after.len() == 2 && after == before {
+            break after;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "acme and globex were never served each by a process of its own: {before:?}, then {after:?}"
+        );
+    };
     point(std::path::Path::new("/usr/bin/false"));
     for _ in 0..3 {
-        assert!(matches!(
+        assert_eq!(
             tree_within(&parser, harbor, sql, WITHIN).await,
-            Err(ParseError::Unavailable(_))
-        ));
+            Err(ParseError::unavailable())
+        );
     }
-    let mut still = binary.processes();
-    still.sort_unstable();
     assert_eq!(
-        still, serving,
+        binary.processes(),
+        serving,
         "no process was killed for a start that failed"
     );
     assert!(parser.is_ready());
