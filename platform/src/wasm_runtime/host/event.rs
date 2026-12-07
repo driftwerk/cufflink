@@ -126,6 +126,7 @@ pub(super) fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cufflink_telemetry::run::RunEnd;
 
     #[test]
     fn a_call_outside_any_run_drops_each_entry_it_carried() {
@@ -163,6 +164,7 @@ mod tests {
             let event = RunEvent::new(span.clone());
             headers = span.in_scope(|| run_headers(Some(&event)));
             unrun = span.in_scope(|| run_headers(None));
+            event.finish(RunEnd::Reduced);
         });
         let names: Vec<&str> = headers.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["traceparent", "tracestate", "X-Request-Id"]);
