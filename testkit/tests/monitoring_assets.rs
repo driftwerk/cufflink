@@ -14,6 +14,8 @@ const LOKI: &[&str] = &[
     "cufflink_kind",
     "trace_id",
     "span_id",
+    "cufflink_event",
+    "cufflink_outcome",
 ];
 const TEMPO: &[&str] = &[
     "resource.service.namespace",
@@ -325,4 +327,10 @@ fn a_query_without_the_tenant_is_found() {
         mixed.metrics(),
         BTreeSet::from(["traces_spanmetrics_latency"])
     );
+    let runs = query(
+        Source::Loki,
+        r#"sum by (service_name) (rate({service_namespace="$tenant"} | cufflink_event="run" [5m]))"#,
+    );
+    assert!(names_the_tenant(&runs));
+    assert_eq!(runs.metrics(), BTreeSet::new());
 }

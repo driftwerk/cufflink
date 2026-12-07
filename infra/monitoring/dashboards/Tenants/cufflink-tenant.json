@@ -472,6 +472,60 @@
       ]
     },
     {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Runs",
+      "description": "Failed and refused runs a second, by service and outcome, from the run events (`cufflink_event=\"run\"`)",
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 9
+      },
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "sum by (service_name, cufflink_outcome) (rate({service_namespace=\"$tenant\", service_name=~\"$service\"} | cufflink_event=\"run\" | cufflink_outcome=~\"failed|refused\" [$__auto]))",
+          "editorMode": "code",
+          "queryType": "range",
+          "legendFormat": "{{service_name}} {{cufflink_outcome}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "auto",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      }
+    },
+    {
       "id": 2,
       "type": "row",
       "title": "$service",
@@ -480,7 +534,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 9
+        "y": 17
       },
       "panels": [
         {
@@ -491,7 +545,7 @@
             "h": 8,
             "w": 8,
             "x": 0,
-            "y": 10
+            "y": 18
           },
           "datasource": {
             "type": "prometheus",
@@ -544,7 +598,7 @@
             "h": 8,
             "w": 8,
             "x": 8,
-            "y": 10
+            "y": 18
           },
           "datasource": {
             "type": "prometheus",
@@ -597,7 +651,7 @@
             "h": 8,
             "w": 8,
             "x": 16,
-            "y": 10
+            "y": 18
           },
           "datasource": {
             "type": "prometheus",
@@ -652,7 +706,7 @@
             "h": 10,
             "w": 12,
             "x": 0,
-            "y": 18
+            "y": 26
           },
           "datasource": {
             "type": "loki",
@@ -693,7 +747,7 @@
             "h": 10,
             "w": 12,
             "x": 12,
-            "y": 18
+            "y": 26
           },
           "datasource": {
             "type": "loki",
@@ -734,7 +788,7 @@
             "h": 9,
             "w": 24,
             "x": 0,
-            "y": 28
+            "y": 36
           },
           "datasource": {
             "type": "tempo",

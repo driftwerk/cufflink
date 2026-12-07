@@ -458,7 +458,7 @@ The spans a service is entered by are those of kind `SPAN_KIND_SERVER` (a reques
 
 | Dashboard | uid | Folder | Shows |
 |-----------|-----|--------|-------|
-| Tenant services | `cufflink-tenant` | Tenants | One row for each service of the chosen tenant: version and commit, requests a second, error ratio, p95, error logs, dead-lettered subscription messages and consumer lag, with links to its logs, its traces and its own dashboard; below it a row for each service with its requests, logs and traces |
+| Tenant services | `cufflink-tenant` | Tenants | One row for each service of the chosen tenant: version and commit, requests a second, error ratio, p95, error logs, dead-lettered subscription messages and consumer lag, with links to its logs, its traces and its own dashboard; under it the panel "Runs", the tenant's failed and refused [runs](#run-events) a second by service and outcome; below them a row for each service with its requests, logs and traces |
 | Service | `cufflink-service` | Tenants | One service: requests, errors and latency by handler, executions by kind, what Cufflink reports of its subscriptions, consumers and schedules, the tenant's whole dead-letter queue and outbox, deploys as annotations, logs and traces |
 | Cufflink platform | `cufflink-platform` | Platform | The binaries themselves: readiness, HTTP, WASM slots, database pools, registry, deploys, policy violations, messaging as the binaries count it, the worker, the runners, shutdown, and the logs outside any service |
 

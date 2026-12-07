@@ -1,7 +1,8 @@
 # Wide events: one structured event per handler run
 
-Accepted. Issue #140. PRs 1–5 of section 13 are merged (#145, #142, #147,
-#148, #149); this note describes what they built, and the rest as designed.
+Accepted. Issue #140. PRs 1–6 of section 13 are merged (#145, #142, #147,
+#148, #149, #157); this note describes what they built, and the rest as
+designed.
 
 A handler run leaves no single record of what happened today. The status
 and the duration exist only as metrics. A guest can log only prose. The
@@ -1428,24 +1429,26 @@ the removed lines move to the new records.
     the contract table, the section "The request id" and the setting
     `CUFFLINK_REQUEST_ID_INBOUND` (done in PRs 1 and 3; PR 5 made the
     `sse_event` row mint and named the `on_migrate` root);
-  - the metrics reference gains the counter of 5.5;
+  - the metrics reference gains the counter of 5.5 (done in PR 6);
   - "stdout" describes `cufflink.attributes` (done in PR 4).
 - `docs/service-calls.md`: what becomes of a guest-set `X-Request-Id` on a
   call (done in PR 3).
-- `docs/wasm-guide.md`:
+- `docs/wasm-guide.md` (done in PR 6, the fetch in PR 3):
   - the `event` API and `log::*_with`;
   - the key rules and limits;
   - `idle()` and what it means;
   - the test host's `events`;
   - `event::run_headers()` for outbox rows a guest enqueues itself;
-  - what becomes of a guest-set `X-Request-Id` on a fetch (done in PR 3).
-- `docs/versions.md`: `wide_events` and `wide-events`.
+  - what becomes of a guest-set `X-Request-Id` on a fetch.
+- `docs/versions.md`: `wide_events` and `wide-events` (done in PR 6).
 - `docs/building-on-cufflink.md`: the manifest's `observability.claims` and
   the PII stance (done in PR 4).
 - The canonical dashboards (`infra/monitoring/`) move their TraceQL to
   `http.request.method` and gain a "Runs" panel. It shows failed and refused
-  runs by service, from `cufflink_event="run"`.
-- Release notes:
+  runs by service, from `cufflink_event="run"` (done in PR 7: the panel is
+  on Tenant services, and no query of the dashboards named `http.method`,
+  so none had to move).
+- Release notes (done in PR 7, in `docs/versions.md`):
   - the removed lines and their replacements;
   - the `RUST_LOG` target change;
   - the deprecation of `http.method` on spans;
@@ -1468,8 +1471,8 @@ its own tests and docs.
 | 3. `platform: request id end to end` | `request_id::accept` and its service-call rule under `mint`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context` with `Carrier` and `GuestId`, the fetch exception, `PROPAGATED_HEADERS` and `x-request-id` in `RESERVED_HEADERS`, extraction in consumers, jobs and the worker. Integration tests 8 (without the guest-enqueued row, the worker and event parts) and 9 | 1 | merged, #147 |
 | 4. `platform: HTTP run events` | `middleware::run` (`http`, `serve`, `emits`, `Caller`) replacing `http_metrics`, `RUN` and `telemetry::running` replacing `RESOLVED`, `resolve(Resolved { scope, leaf, route, commit })` at every resolve site, the in-process path folded in, the caller and `observability.claims` with the `service!` macro's and the deploy validator's checks, `ExecutionError::class`, `PlatformError::Execution` and the `Failure` extension, the tenant session's statement tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span, and `http.response.status_code` left to `finish` or `record_response` (8). Integration tests 1–3 (without the guest fields), 10 and 11, in `platform/tests/run_events_http.rs` | 1, 3 | merged, #148 |
 | 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed or stopped reductions and `on_migrate`; `runs::Ended` and `Settlement`, the mapping of `HandlerOutcome` and `HandlerFailure` to them with no wildcard arm, tested with the outcome of both ack modes; the one classification of an execution error for every kind of run (`Ended::unanswered`, `Ended::errored`); one guard, `runs::Running`, that finishes every run a Rust panic drops `failed` with `error.type=internal`, held by HTTP's `Finishing` too; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines, and the error-level cause lines of a platform handler and a failed enqueue. Integration tests 4 and 12 (without the guest fields) in `platform/tests/run_events_messages.rs`, and the jobs' records in `worker/tests/worker.rs` | 1, 3 | merged, #149 |
-| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | this PR, #157 |
-| 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 | |
+| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | merged, #157 |
+| 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 | this PR, #164 |
 
 Each of PRs 1–6 updates the pages of section 12 for what it ships, as the
 rule above it says; PR 7 holds only what describes the release as a whole.

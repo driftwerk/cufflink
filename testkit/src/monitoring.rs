@@ -89,16 +89,23 @@ impl Query {
             .collect()
     }
 
+    fn promql(&self) -> Option<&str> {
+        (self.source == Source::Prometheus).then_some(self.text.as_str())
+    }
+
     pub fn reads_a_bare_metric(&self) -> bool {
-        let read = GROUPING.replace_all(&self.text, "");
-        METRIC
-            .find_iter(&read)
-            .any(|metric| !read[metric.end()..].starts_with('{'))
+        self.promql().is_some_and(|text| {
+            let read = GROUPING.replace_all(text, "");
+            METRIC
+                .find_iter(&read)
+                .any(|metric| !read[metric.end()..].starts_with('{'))
+        })
     }
 
     pub fn metrics(&self) -> BTreeSet<&str> {
-        METRIC
-            .find_iter(&self.text)
+        self.promql()
+            .into_iter()
+            .flat_map(|text| METRIC.find_iter(text))
             .map(|found| found.as_str())
             .map(|name| {
                 ["_bucket", "_count", "_sum"]
