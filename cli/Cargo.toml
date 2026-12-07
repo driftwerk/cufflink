@@ -40,7 +40,7 @@ shellexpand = "3.1.2"
 chrono.workspace = true
 serde_yaml = "0.9"
 glob-match = "0.2"
-notify = "8"
+notify = "9.0.0"
 
 [dev-dependencies]
 cufflink-testkit = { workspace = true }
