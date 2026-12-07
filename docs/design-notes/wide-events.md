@@ -25,11 +25,11 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
 
 - **One record per run.** Every run that table 2.1 says emits (an HTTP
   request under `/svc/`, a NATS message, a schedule fire, a worker job, a
-  failed event-stream reduction and an `on_migrate` run) ends in one OTLP
-  log record, `cufflink.event=run`. The exceptions are the ones table 2.1
-  and section 2.3 list: `_meta/health` and everything outside `/svc/`, a
-  passed-over fire, a delivery that never started or was deferred, and an
-  idle schedule run. It carries:
+  failed or stopped event-stream reduction and an `on_migrate` run) ends in
+  one OTLP log record, `cufflink.event=run`. The exceptions are the ones
+  table 2.1 and section 2.3 list: `_meta/health` and everything outside
+  `/svc/`, a passed-over fire, a delivery that never started or was
+  deferred, and an idle schedule run. It carries:
   - the scope (tenant, service, version, handler, kind);
   - the route, the method and the status, or the subject, the consumer and
     the delivery attempt;
@@ -71,7 +71,7 @@ paths do the same thing today, they become one (sections 4.3 and 7.3).
 
 ## 1. What the platform does today
 
-Line numbers are those of `main` once PRs 1–4 merged. Where those PRs
+Line numbers are those of `main` once PRs 1–5 merged. Where those PRs
 changed a fact, the row says what the code does now.
 
 | Fact | Where |
@@ -115,13 +115,13 @@ emitted by the binary that did the work, when the work ends.
 | `_meta/health` | `request` | **no** | a probe: gateways and monitors poll it every few seconds for each service. It stays a metric |
 | Anything outside `/svc/`: `/health`, `/ready`, `/metrics`, the management and runner APIs (`/api/*`), and unknown paths | `request` | **no** | these are not runs of a tenant's handler. Runners poll the runner API every few seconds, and a deploy is logged by the deployer. They stay metrics |
 | An in-process service call | the callee's `request` | yes, the callee's event | as a request (section 4.3) |
-| A subscription message, to a guest handler or to one of the platform's own (`delete_cascade`, `update_field`, `webhook`) | `subscription` | yes | when the handler answers or fails |
-| A schedule fire run inline | `schedule` | yes, unless the run is idle (section 6.2) | when the handler answers or fails |
-| A schedule fire enqueued as a job | `schedule` | only when the enqueue fails (`failed`, `error.type=enqueue`) | the job is the fire's unit of work: its record, on the worker, carries `cufflink.schedule.*` and `cufflink.job.id`, and an idle job emits none (section 6.2) |
+| A subscription message, to a guest handler or to one of the platform's own (`delete_cascade`, `update_field`, `webhook`) | `subscription` | yes | once its delivery is settled, which alone knows whether it was deferred or dead-lettered; its duration stops when the handler answers or fails (2.2) |
+| A schedule fire run inline | `schedule` | yes, unless the run is idle (section 6.2) | as a subscription message |
+| A schedule fire enqueued as a job | `schedule` | only when the enqueue fails (`failed`, `error.type=enqueue`) | the job is the fire's unit of work: its record, on the worker, carries `cufflink.schedule.name` and `cufflink.job.id` (not `fire_at` or `catch_up`), and an idle job emits none (section 6.2) |
 | A schedule fire passed over (`superseded`, `Coalesced`) | `schedule` | no | the handler did not run; `cufflink_schedule_runs_total` counts it |
-| A worker job (`worker_route`, `hook`, `job`) | `worker_job` | yes, on the worker | when the job ends |
-| An event-stream reduction | `sse_event` | only when it fails | a reducer runs once per open stream per message: success stays a span |
-| `on_migrate` | `wasm_handler` under the deploy | yes | when the handler ends |
+| A worker job (`worker_route`, `hook`, `job`) | `worker_job` | yes, on the worker | when the job ends: as a subscription message for an async or long job, at once for a sync job |
+| An event-stream reduction | `sse_event` | only when it fails or is stopped | a reducer runs once per open stream per message: success stays a span (2.3) |
+| `on_migrate` | `on_migrate`, under the deploy | yes | when the handler ends |
 | A before or after hook run in the request | inside `request` | no record of its own | its fields and tallies go on the request's event |
 | An outbox relay pass, a backup job, a reconcile, a deploy | their own spans | no | they are not handler runs; their logging is unchanged |
 
@@ -184,7 +184,7 @@ request span keeps the `url.path` it exports today (section 8).
 | `cufflink.schedule.name` | string | the schedule |
 | `cufflink.schedule.fire_at` | string | the fire's instant, RFC 3339 |
 | `cufflink.schedule.catch_up` | bool | whether the fire was caught up |
-| `cufflink.job.id` | string | the job a fire enqueued, or the job a worker ran |
+| `cufflink.job.id` | string | the job a fire enqueued, on the fire's span, or the long-running job a worker ran |
 | `cufflink.job.kind` | string | `sync`, `async` or `long` (worker) |
 
 **Caller** (section 2.5)
@@ -212,7 +212,7 @@ request span keeps the `url.path` it exports today (section 8).
 | `cufflink.event.truncated` | int | guest string values cut to the limit (5.3); absent when none |
 | `cufflink.idle` | bool | the guest called `idle()` on a run whose record is still emitted (6.2) |
 | `cufflink.answered.status` | int | the status a subscription's guest answered, when it answered one |
-| `cufflink.delivery.dead_lettered` | bool | the message was dead-lettered (2.3) |
+| `cufflink.delivery.dead_lettered` | bool | the run's message or job was dead-lettered and its dead letter filed (2.3) |
 
 A tally is present only when non-zero, so a run that queried nothing has no
 `cufflink.db.calls`.
@@ -271,10 +271,14 @@ stays `Ack`. The answered status is `cufflink.answered.status`.
 
 `RunEnd` speaks telemetry's own words, because `cufflink-telemetry` cannot
 depend on the platform crate that defines `Outcome`, `Decision` and
-`HandlerFailure`. The root maps each of them to a `Settled`: `Handled`
-(the answered status still decides), `Refused`, `Failed(ErrorClass)` or
-`Interrupted`; a run that never started ends `RunEnd::NotStarted`. The
-table below is that mapping.
+`HandlerFailure`. The platform reads what the handler did as a
+`runs::Ended` (`Ran { settled, answered }`, `Overloaded`, `Cancelled`,
+`NotStarted` or `Enqueued`), where `Settled` is `Handled` (the answered
+status still decides), `Refused`, `Failed { class, message }` or
+`Interrupted`. Once the delivery is settled, `Ended::end(Settlement)` turns
+it into the `RunEnd`: the `Settlement` (`Deferred`, `Settled` or
+`DeadLettered`) is what decides whether a run refused for capacity is a run
+at all, and whether it was dead-lettered. The table below is that mapping.
 
 | What happened | Outcome | `error.type` | Record |
 |---------------|---------|--------------|--------|
@@ -284,46 +288,104 @@ table below is that mapping.
 | `Outcome::Invalid` (the payload is not JSON or not a fire) | `refused` | — | yes |
 | `Outcome::Retry` from `DeliveryControl::RetryAfter` (the guest asked) | `refused` | — | yes. The guest chose to wait, so it is not a fault |
 | `Outcome::Retry`, the guest answered 5xx or an unreadable answer | `failed` | the status, or `invalid_answer` | yes |
-| `HandlerFailure::Failed`: a trap, an out-of-memory, a timeout | `failed` | `ExecutionError::class`, the one classification every kind of run uses (2.7, #149) | yes |
-| a Rust panic in the run | `failed` | `internal` | yes (#149) |
-| `HandlerFailure::Settled` (undelivered with an answer) | `failed` | `runtime`, whatever its status does to the delivery (#149) | yes |
+| `HandlerFailure::Failed`: a trap, an out-of-memory, a timeout, or a fault of the platform's before the guest ran (a module not loaded) | `failed` | `ExecutionError::class` through `Ended::unanswered`, the one classification every kind of run uses (2.7); `internal` for the platform's fault | yes |
+| a Rust panic in the run, before its handler ended | `failed` | `internal` | yes |
+| `HandlerFailure::Settled` (undelivered with an answer) | `failed` | `runtime`, whatever its status does to the delivery | yes |
 | `HandlerFailure::Interrupted`, or `Outcome::Interrupted` (shutdown in the run) | `cancelled` | `interrupted` | yes |
-| `HandlerFailure::NotStarted`, `HandlerFailure::Deferred`, or `Outcome::NotStarted`, `Outcome::Deferred` (capacity) | — | — | **no**: the handler never ran, `cufflink_wasm_*` metrics count it, and the redelivery is its run |
-| A platform handler (`delete_cascade`, `update_field`, `webhook`) that returns an error | `failed` | `runtime` | yes |
+| `HandlerFailure::NotStarted`, or `Outcome::NotStarted` (the binary was stopping before the handler started) | — | — | **no**: the handler never ran, and the redelivery is its run |
+| `HandlerFailure::Deferred`, `Outcome::Deferred` (capacity), put off within the deferral limit (`Decision::Nak`, `Settlement::Deferred`) | — | — | **no**: `cufflink_wasm_*` metrics count it, and the redelivery is its run |
+| `HandlerFailure::Deferred`, `Outcome::Deferred`, given up once its deliveries run out (`Settlement::Settled`, or `DeadLettered` when its dead letter is filed) | `failed` | `503` | yes |
+| A platform handler (`delete_cascade`, `update_field`, `webhook`) that returns an error | `failed` | `runtime`, with no `cufflink.error.message` | yes |
 
-The platform's match of `Outcome` and `HandlerFailure` to `Settled` is
-exhaustive, with no wildcard arm, so a variant added later fails to compile
-until it is mapped. It is tested under both ack modes.
+Capacity ends a run of any kind the same way: `failed` with
+`error.type=503`, unless its delivery is deferred. `Ended::unanswered`
+reads an `ExecutionError::Overloaded` as `Ended::Overloaded` with class
+`503` and `execution_message`'s text for it, whether the guest had started
+(`ran: true`) or not. `Ended::end` then makes it no record when the
+delivery is deferred and a `failed` run with `error.type=503` otherwise,
+with `cufflink.delivery.dead_lettered=true` when its dead letter is filed.
+Where the deferral limit lies is the delivery's: a message, an inline fire
+and an async job are given up once JetStream's deliveries run out
+(`delivery::decide`); a long-running job once it has used the capacity
+deferrals it is allowed (`capacity_deferrals_allowed`), after which each
+overload spends an attempt. A sync job, a reduction and an `on_migrate`
+run are never deferred, so an overload always records `failed` with `503`.
+The last two reach it through `Ended::errored`: the overload has already
+become `PlatformError::RetryLater`, so the record's message is its text
+(`guest capacity exhausted; the request was not run`, or `… while the
+request ran; it may have been partly applied`).
 
-A dead-lettered message is a `refused` or `failed` run whose `Decision` adds
-`cufflink.delivery.dead_lettered=true`. A schedule fire whose job cannot be
-enqueued is `failed` with `error.type=enqueue`. The cause of a platform
-handler's failure or of a failed enqueue is logged as a separate error-level
-line inside the run's span, beside its record, as the `Database error`
-lines are (2.7); the record carries only the platform's own text (#149,
-PR 5).
+The mapping from what the handler did to `Ended` (`HandlerOutcome::ended`,
+`HandlerFailure::ended`) and `Ended::end` have no wildcard arm, so a
+variant added later fails to compile until it is mapped. The readings of
+an `ExecutionError` and the settlement rules do end in a catch-all, by
+design: `Ended::stopped` reads every execution error it does not name as a
+failure of its own class; `HandlerFailure::unanswered` makes every one it
+does not name `HandlerFailure::Failed`; a long-running job's `unanswered`
+(`router/jobs/state.rs`) fails the attempt of every one it does not name
+as a handler error; and `pump::settlement` and `long_jobs::settlement`
+count every delivery that was neither deferred nor dead-lettered as
+`Settled`. The ack mode never enters the mapping, and the
+mapping is tested with the outcome each ack mode gives.
 
-`Subscription handler error for <subject>: <reason>`
-(`subscriptions.rs:641-645`) goes: the run's `failed` record, at error,
-carries the same facts. Its `reason` could quote a guest's answer, which
-never enters a record (2.7).
+A dead-lettered message or job is a `refused` or `failed` run with
+`cufflink.delivery.dead_lettered=true`, set only once its dead letter is
+filed: the pump sets it when the dead letter is published, and not when
+there is no dead-letter queue or its publish fails (the message is then
+terminated, or redelivered, and the record does not carry the attribute,
+which is present only when `true`); a long-running
+job sets it only when `dead_letter::file` filed one. A schedule fire whose
+job cannot be enqueued is `failed` with `error.type=enqueue`. The cause of
+a platform handler's failure or of a failed enqueue is logged as a separate
+error-level line inside the run's span, beside its record, as the
+`Database error` lines are (2.7, 6.2). The enqueue's record carries only
+the platform's own text, and the platform handler's none.
+
+`Subscription handler error for <subject>: <reason>` is gone (6.2): the
+run's `failed` record, at error, carries the same facts. Its `reason` could
+quote a guest's answer, which never enters a record (2.7).
 
 **Worker jobs**: by the job's result, as for subscriptions, with one
-difference (#149): a long-running job whose answer is not a valid envelope
+difference: a long-running job whose answer is not a valid envelope
 completes with that answer as its result, so its record is `ok`, where a
 subscription's or a sync or async job's is `failed` with `invalid_answer`.
-A refused job identity is not a run of the guest: it stays the existing
+A long-running job whose result is too large to read fails, and its record
+is read by `Ended::unanswered` from the refusal: `503` or `out_of_memory`
+for the memory budget, `invalid_answer` past the answer's cap. A job whose
+module is not loaded is `failed` with `internal`. A job whose payload does
+not parse, whose deployment cannot be read or is unknown, or whose identity
+does not match its deployment is not a run of the guest and leaves no
+record; a refused identity stays the existing
 `cufflink_worker_job_identity_mismatch_total` and warning.
 
+**`on_migrate`**: its execution error reaches the run as a
+`PlatformError`, so `Ended::errored` reads it. One its execution stopped
+ends as any run that execution stops, in a hook's words (`Hook execution
+error: WASM trap: unreachable`); one refused for capacity is `failed` with
+`503` and `retry_later`'s text; a fault of the platform's is `failed` with
+`internal`; and one the guest answered with anything but a 2xx, or with a
+2xx whose body carries a string `error`, is `failed`, not `refused`, with
+the status the deploy answers for it (`401`, `403`, `404`, `422`, and `400`
+for any other status, a 5xx included) as its `error.type` and no message,
+since the words are the guest's: such a hook fails its deploy.
+
 **Failed reductions**: a reduction its execution stopped ends as any run
-that execution stops (#149): `failed` with the execution's class (`trap`,
-`deadline_exceeded`, `internal` for a worker's failure, `503` for want of
-capacity), `cancelled` for a shutdown or a cancellation, and no record when
-it never started. One whose request the memory budget has no room for is
-refused before the reducer runs, as a request is: `503` while the budget is
-spent, `out_of_memory` when the request alone passes its service's share.
-One whose answer is not a reduction is `failed` with `reducer_failed`, and
-one that answered a state over its limit with `state_over_limit`.
+that execution stops: `failed` with the execution's class (`trap`,
+`deadline_exceeded`, `internal` for a failure a worker answered and
+`deadline_exceeded` for a worker that timed out, `503` for want of
+capacity), `cancelled` with `error.type=interrupted` for a shutdown and
+with `cancelled` for a cancellation, and no record when the
+binary was stopping before it started. One whose request the memory budget
+has no room for is `failed` before the reducer runs, as a request is
+(`request_text`, through `router::request_refused`): `503` while the budget
+is spent, `out_of_memory` when the request alone passes its service's
+share, and `internal` when the request cannot be written for any other
+reason. One whose answer is not a reduction is `failed` with
+`reducer_failed`, and one that answered a state over its limit with
+`state_over_limit`. A reduction that succeeds finishes `RunEnd::Reduced`,
+which records nothing, and so does one whose future is dropped before it
+ends (`Running::abandoned_as(…, RunEnd::Reduced)`), unless a panic dropped
+it.
 
 ### 2.4 How it is emitted
 
@@ -367,19 +429,31 @@ pub enum RunEnd {
     Delivery { settled: Settled, answered: Option<u16>, dead_lettered: bool },
     Failed(Failure),
     Enqueued { job_id: Uuid },
+    Reduced,
     NotStarted,
 }
 
 pub struct Failure { pub class: ErrorClass, pub message: String }
 
-pub enum Settled { Handled, Refused, Failed(ErrorClass), Interrupted }
+pub enum Settled {
+    Handled,
+    Refused,
+    Failed { class: ErrorClass, message: Option<String> },
+    Interrupted,
+}
 ```
 
 - `Http`'s `failure` is the `ErrorClass` the response carries (2.7) and the
   message the client received.
 - `Enqueued` sets the root span's attributes and emits no record: the job's
   own record is the fire's (table 2.1).
+- `Reduced`, an event-stream reduction that succeeded, sets the root
+  span's attributes and emits no record (table 2.1).
 - `NotStarted` records nothing: the handler never ran (2.3).
+- `Settled::Failed`'s `message` is the platform's own text for the failure,
+  when it has one (2.7).
+- `RunEvent::ended()` marks where the run's work ended: the duration runs
+  to the first mark, or to `finish` when nothing marked it (2.2).
 - **The record** is one `tracing` event, target `cufflink::run`, at `INFO` or
   `ERROR`, emitted inside the root span. Its message is the body. It has one
   field, `cufflink.attributes`, which holds the attributes as a JSON object
@@ -399,10 +473,22 @@ pub enum Settled { Handled, Refused, Failed(ErrorClass), Interrupted }
   `bool` or string values). Its status becomes an error for `failed`, as
   `record_response` and `failing` already do.
 - A `RunEvent` dropped without `finish` emits nothing and is a bug; a debug
-  assertion catches it in tests. The HTTP path calls `finish` from a guard's
-  `Drop` when the request future is dropped, which is the `cancelled` row of
-  2.3. A drop while a Rust panic unwinds is the run's failure instead,
-  `failed` with `error.type=internal`, on every kind of run (#149, PR 5).
+  assertion catches it in tests.
+- **One guard, every kind of run.** The platform's roots hold the event in
+  a `runs::Running`, whose `Drop` finishes a run dropped before it ended:
+  as its root said when it began (`Running::new`: `cancelled`, the
+  `cancelled` row of 2.3; a reduction's `Running::abandoned_as(…,
+  RunEnd::Reduced)`: no record), or, when `std::thread::panicking()`,
+  `failed` with `error.type=internal` and `cufflink.error.message` "the
+  platform panicked during the run". HTTP's `Finishing` holds a
+  `Running`, so a request, a message, a fire, a job, a reduction and an
+  `on_migrate` run (held across the hook's await; the deploy job's
+  `catch_unwind` (`deployer/job.rs`) catches the panic only after
+  `Running`'s `Drop` has recorded it) all take this one path. `Running::ended(Ended)` marks the end of the
+  handler's work and hands over to an `Ending`, which the delivery's
+  settlement finishes; an `Ending` dropped first, a panic's drop included,
+  is finished as `Settlement::Settled`, since its handler had already
+  ended.
 
 `RUST_LOG` filters `cufflink::run` like any target. The default filter
 `info,cufflink_<component>=debug` passes it. An operator who sets
@@ -504,24 +590,40 @@ platform cannot tell them apart from the parameters.
 
 | Class | From |
 |-------|------|
-| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered |
-| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime`, `invalid_answer`, `interrupted`, `cancelled`, `503` | `ExecutionError::class`: a trap; the memory limit or an answer too large; the deadline; a handler not found, undelivered or a runtime fault; an unreadable answer; a shutdown or a run not started; a cancellation; an overload |
+| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered; for an `on_migrate` hook the guest answered with anything but a 2xx, or with a 2xx whose body carries a string `error`, the status the deploy answers for it (`401`, `403`, `404`, `422`, and `400` for any other status, a 5xx included; 2.3) |
+| `trap`, `out_of_memory`, `deadline_exceeded`, `runtime`, `invalid_answer`, `interrupted`, `cancelled`, `503` | `ExecutionError::class`: a trap; the memory limit or an answer too large; the deadline; a handler not found, undelivered or a runtime fault; an unreadable answer; a shutdown (a run not started has this class too, but records nothing); a cancellation; an overload, whether the guest had started or not, which is recorded only when its delivery is not deferred (2.3) |
+| `runtime` | also a platform handler's failure (`delete_cascade`, `update_field`, `webhook`), recorded with no message |
 | `fuel_exhausted` | reserved in `ErrorClass` for a fuel limit; nothing produces it yet |
 | `database`, `pool` | `PlatformError::Database`, `DatabaseOp` at 5xx, `Pool` |
-| `internal` | `PlatformError::Internal`, `SchemaMigration`, `Eyre`, and a failure a WASM worker answered (its wire carries no class; only the worker's own timeout is `deadline_exceeded`) |
+| `internal` | `PlatformError::Internal`, `SchemaMigration`, `Eyre`, a module not loaded, a failure a WASM worker answered (its wire carries no class; only the worker's own timeout is `deadline_exceeded`), and a Rust panic in the run (2.4) |
 | `enqueue`, `reducer_failed`, `state_over_limit` | as in 2.3 |
 
-- `PlatformError::Execution { class, message }` carries an execution
-  error's class to the response; its wire body is that of `Internal`.
+- `PlatformError::Execution { class, message, unanswered }` carries an
+  execution error's class to the response; its wire body is that of
+  `Internal`. `unanswered` keeps the `ExecutionError` itself, so a run
+  that is not a request (a reduction, `on_migrate`) reads it as
+  `Ended::unanswered` does (`Ended::errored`); a worker's failure carries
+  none.
 - `PlatformError::into_response` inserts a `Failure { class, message }`
   extension on the response for every class above, which the HTTP path
   passes to `finish` as `RunEnd::Http`'s `failure`.
 - `cufflink.error.message` is only ever text the platform wrote: the message
-  the client received (`"Internal database error"`) or the `ExecutionError`'s
-  display (`"WASM execution timed out after 30s"`).
+  the client received (`"Internal database error"`). An execution error is
+  read in the words `router::execution_message` gives a client, whatever
+  kind of run it stopped: `WASM …` for a message, a fire, a job and a
+  reduction (`"WASM execution timed out after 30s"`, `"WASM execution
+  error: WASM trap: unreachable"`), and `Hook …` for `on_migrate`; an
+  overload that reached a reduction or `on_migrate` as
+  `PlatformError::RetryLater` keeps `retry_later`'s text (2.3). A
+  worker's failure, which carries no execution error, keeps the platform's
+  text for it (`"WASM worker error: …"`, or `"WASM worker execution timed
+  out"` when the worker did not answer in time). A 5xx the guest
+  answered, an answer the platform cannot read as an answer, and a
+  platform handler's failure carry no message.
 - It is never a `Debug` of a driver error, and never a guest's body.
-- The detailed `Database error: {:?}` lines of `errors.rs:114-143` stay as
-  they are: error-level diagnostic lines in the request span. They now
+- The detailed `Database error: {:?}` lines of `errors.rs:185-198`
+  (`PlatformError::report`) stay as they are: error-level diagnostic lines
+  in the request span. They now
   carry `request.id` (section 7.2), so they sit beside their event. Their
   text can hold row values, so it never moves into the event.
 
@@ -648,9 +750,10 @@ where F: Future<Output = Response>
 The caller opens the request span and passes it as `root`: `TraceLayer`
 on the HTTP path, and `service_call.rs:374-381` in process. `serve` opens
 the event when the path emits one, runs `inner` under `RUN`, and finishes
-the event with the answer, or `cancelled` from a guard's `Drop` when the
-future is dropped first (`failed`, `internal` when a panic dropped it,
-#149). It answers the route name the handler resolved,
+the event with the answer. `Finishing` holds the run's `runs::Running`
+(2.4), so a future dropped first finishes `cancelled`, or `failed` with
+`internal` when a panic dropped it. It answers the route name the handler
+resolved,
 which `run::http` labels its histogram with. An in-process call therefore
 emits its callee's event exactly as an HTTP call to the callee does.
 
@@ -856,17 +959,41 @@ shows up here without reading a single record.
 
 ### 6.2 Removed lines and idle runs
 
-**Removed:**
-- `Executing WASM handler '<h>'` of a custom route (removed in PR 4);
+**Removed** (PR 4 the first, PR 5 the other four):
+- `Executing WASM handler '<h>'` of a custom route;
 - `Executing WASM <kind> handler '<h>'` and `WASM <kind> handler '<h>'
-  completed: <preview>` (`subscriptions.rs:806-810`, `873-880`), and
+  completed: <preview>` of a subscription message and an inline fire, and
   `response_preview` with them;
-- `Schedule '<name>' failed: <reason>` (`work.rs:369-372`). The run's
-  `failed` event, at error, says the same thing with its fields;
-- `Subscription handler error for <subject>: <reason>`
-  (`subscriptions.rs:641-645`), for the same reason (2.3);
-- `A fire's job is enqueued` (`work.rs:302`): the job's event carries
+- `Schedule '<name>' failed: <reason>`. The run's `failed` event, at
+  error, says the same thing with its fields;
+- `Subscription handler error for <subject>: <reason>`, for the same
+  reason (2.3);
+- `A fire's job is enqueued`: the job's event carries
   `cufflink.schedule.name` and `cufflink.job.id`.
+
+**Kept.** All but the worker's warning are logged in the run's span, so
+they carry its `request.id`:
+- `A platform handler failed`, at error, with the fields `handler_type`
+  and `error`: the cause of a platform handler's failure, whose record
+  carries no message (2.3);
+- `A schedule fire was not enqueued: <message>`, at error, with the field
+  `error`: the cause of a failed enqueue, whose record carries only
+  `<message>`;
+- `Async WASM job failed: <error>`, at warn, on the worker, for an async
+  job (an after-hook) that ended in an error, with the job error's text.
+  For a job whose payload does not parse or whose deployment cannot be read
+  or is unknown, it is the only line, since such a job leaves no record; a
+  job whose identity does not match also logs the mismatch warning. For
+  any other job it repeats what its record says, except one put off for
+  capacity, which leaves no record until its deliveries run out. A job a
+  shutdown stops logs `Async WASM job interrupted by shutdown (<error>);
+  handing it back` at info instead;
+- `Invalid JSON in event: <error>`, at warn, beside the `refused` record
+  of a message whose payload is not JSON;
+- `Event-stream reducer failed; message dropped` and `Event stream closed:
+  the reducer's state is over <n> bytes`, at warn, beside the reduction's
+  record. They no longer mark the `sse_event` span as an error themselves:
+  the record's `finish` does.
 
 **Idle.** A schedule run, inline or the job a fire enqueued, is idle when its handler found nothing to do: no
 candidate rows, the feature switched off, nothing due. It is not idle when
@@ -955,8 +1082,8 @@ The consequences:
 | `subscription` | the message's `X-Request-Id` header, checked by the same rule (`request_id::of_message_or_minted`); minted when absent or malformed |
 | `schedule` | minted per fire |
 | `worker_job` | for a sync or async job, the job message's header, checked; for a long job, the id stored with the job (`enqueued_request_id`); minted when either is absent or malformed |
-| `sse_event` | the message's header, checked; none when absent or malformed |
-| `on_migrate` | the deploy request's id, which its `wasm_handler` span inherits |
+| `sse_event` | the message's header, checked (`request_id::of_message_or_minted`); minted when absent or malformed |
+| `on_migrate` | the deploy request's id, which its `on_migrate` span inherits |
 
 ### 7.3 Outbound
 
@@ -1095,7 +1222,7 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
 - **`cufflink_telemetry::run`**:
   - `finish` maps every `RunEnd` and `Settled` to its outcome, level,
     `error.type` and body: every row of the HTTP and delivery tables in
-    2.3, plus cancelled, failed, enqueued and not started.
+    2.3, plus cancelled, failed, enqueued, reduced and not started.
   - The widest record of each kind stays within Loki's 128 entries (3).
   - Tallies sum.
   - An idle mark is ignored for each condition of 6.2.
@@ -1104,12 +1231,30 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
   - The exported `SdkLogRecord` holds typed attributes and no
     `cufflink.attributes` string.
   - The root span holds the same attributes.
-- **The platform's delivery mapping** (PR 5): every variant of `Outcome`
-  and `HandlerFailure` maps to its `Settled`, under both ack modes.
-- **The HTTP guard** (PR 4): a dropped request future finishes `cancelled`.
-- **A panic** (PR 5): a Rust panic in a run, the HTTP guard's and a
-  message's, schedule's and job's alike, finishes it `failed` with
-  `error.type=internal`, never `cancelled`.
+- **The platform's delivery mapping** (PR 5):
+  - `platform/src/runs.rs`: an answer, an unreadable answer, every
+    execution error (an overload with `ran` true and false alike), and a
+    platform error carrying one, read as `Ended`; a run refused for
+    capacity is a run only once its delivery is not deferred; only a run
+    that ran carries `dead_lettered`.
+  - `nats_manager/subscriptions.rs`: every `HandlerOutcome` and
+    `HandlerFailure` read as `Ended`, beside the `Outcome` each ack mode
+    gives it.
+  - `nats_manager/pump.rs`, `worker/src/long_jobs.rs`: each settlement
+    rule, and the record each settlement leaves.
+  - `worker/src/main.rs`: only a job that reached its handler is a run.
+  - `router/sse_bridge.rs`: a reduction the platform stopped ends as any
+    run it stops, and one whose request the budget has no room for is
+    failed for capacity.
+  - `deployer/schema.rs`: an `on_migrate` hook that failed names what
+    stopped it, never the guest's words.
+- **The HTTP guard** (PR 4): a dropped request future finishes `cancelled`
+  (`middleware/run.rs`).
+- **A panic** (PR 5): the one guard, `Running`, finishes a run a panic
+  drops `failed` with `error.type=internal`, never `cancelled`, and a run
+  a panic unwinds through while its caller catches the panic, as
+  `on_migrate`'s, too (`platform/src/runs.rs`); an HTTP request a panic
+  drops does the same (`middleware/run.rs`).
 - **`request_id::accept`**:
   - It keeps a well-formed id, and of several the first well-formed one.
   - It mints for each malformed shape: empty, 65 bytes, a space, a
@@ -1203,12 +1348,26 @@ list:
        `cufflink.delivery.attempt=1`;
      - `cufflink.outcome=ok` and `order.id`.
    - No `completed:` line is written.
+   - PR 5 holds this test without the guest's `publish` and `order.id`:
+     `a_consumed_message_leaves_one_run_record_under_its_publishers_request_id`
+     publishes the message itself under an `X-Request-Id`, and
+     `a_platform_handler_that_fails_logs_its_cause_beside_its_failed_record`
+     covers a platform handler's `failed` record and its cause line. PR 6
+     adds the guest's half.
 5. **Scheduled no-op.** `sweep` fires twice and leaves no `cufflink::run`
    record. The schedule's span is exported, and
    `cufflink_schedule_runs_total{result="ok"}` counts 2. `sweep_job` fires
    twice and leaves no record either, on the platform or on the worker; its
    worker half runs in `worker/tests/worker.rs`, which already drives a
-   worker under `cufflink_testkit::otlp::Capture`.
+   worker under `cufflink_testkit::otlp::Capture`. `idle()` comes with
+   PR 6, so this test is PR 6's. PR 5 tests the records a fire leaves
+   without it: `an_inline_fire_leaves_a_record_and_a_fire_run_as_a_job_leaves_its_span`
+   (`platform/tests/run_events_messages.rs`), and on the worker
+   `cf3_each_worker_job_exports_its_scope` (a sync, an async and a
+   long-running job's records),
+   `a_scheduled_job_a_user_enqueued_names_both_in_its_run_record` and
+   `a_dead_lettered_job_says_so_in_its_run_record`
+   (`worker/tests/worker.rs`).
 6. **Idle never hides a fault.** `sweep_failing` leaves a `failed` record at
    error despite `idle()`.
 7. **Limits.** `flood`'s record holds:
@@ -1240,7 +1399,10 @@ list:
 11. **Cancelled.** A client that drops the connection before a slow
     handler answers leaves `cufflink.outcome=cancelled` at info.
 12. **Ack always.** `consume_always`'s delivery is acknowledged, and its
-    record is `failed` at error with `cufflink.answered.status=500`.
+    record is `failed` at error with `cufflink.answered.status=500`
+    (PR 5:
+    `an_answer_that_failed_under_ack_always_is_acknowledged_and_recorded_failed`
+    in `platform/tests/run_events_messages.rs`).
 13. **Old guests.**
     - A module built without `wide-events` emits events with every platform
       field, and imports none of 5.1's functions.
@@ -1258,11 +1420,15 @@ the removed lines move to the new records.
 - `docs/observability.md`:
   - a section "Run events", holding the tables of 2.1–2.3 and 2.7, the
     Loki names, and example LogQL. PR 4 wrote it with "HTTP requests",
-    "Outcome and level", "Errors" and "Querying"; PR 5 adds messages,
-    schedules and jobs;
+    "Outcome and level", "Errors" and "Querying"; PR 5 added "Messages,
+    schedules and jobs" (subscriptions, schedules, worker jobs, event
+    streams and `on_migrate`), the classes `enqueue`, `reducer_failed` and
+    `state_over_limit` and a panic's `internal` under "Errors", and the
+    kept cause lines (done in PRs 4 and 5);
   - the scope table's `request.id`, the "Instance" and "Request" rows of
     the contract table, the section "The request id" and the setting
-    `CUFFLINK_REQUEST_ID_INBOUND` (done in PRs 1 and 3);
+    `CUFFLINK_REQUEST_ID_INBOUND` (done in PRs 1 and 3; PR 5 made the
+    `sse_event` row mint and named the `on_migrate` root);
   - the metrics reference gains the counter of 5.5;
   - "stdout" describes `cufflink.attributes` (done in PR 4).
 - `docs/service-calls.md`: what becomes of a guest-set `X-Request-Id` on a
@@ -1345,7 +1511,7 @@ together. Publishing needs the owner's yes.
 | A schedule fire with `overlap=skip` is superseded | No record; the metric counts it, as today |
 | The OTLP exporter is down | The batch processor drops records as it does today; stdout still has every run |
 | The platform shuts down in a request | The guard finishes it `cancelled`; the batch processor flushes on shutdown as today |
-| A Rust panic in a run, HTTP included | `failed`, `error.type=internal`, never `cancelled` (#149, PR 5) |
+| A Rust panic in a run, HTTP and `on_migrate` included | `failed`, `error.type=internal`, never `cancelled`, through `Running`'s `Drop` (2.4). A panic after the handler's work ended, while its delivery is settled, records the handler's own end |
 | A claim the manifest names is an object | Not recorded |
 | A path segment is a secret (a link token) | It is never on the event, which holds the route template. The request span keeps `url.path` (8, Q3), so Tempo holds it for its retention, behind the operator's access to Tempo |
 | A guest enqueues outbox rows without `event::run_headers()` | They are relayed as today; their consumers mint ids and start traces of their own |
