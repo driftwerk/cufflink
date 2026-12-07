@@ -1,7 +1,8 @@
 # Wide events: one structured event per handler run
 
-Accepted. Issue #140. PRs 1–4 of section 13 are merged (#145, #142, #147,
-#148); this note describes what they built, and the rest as designed.
+Accepted. Issue #140. PRs 1–4 and 6 of section 13 are merged (#145, #142,
+#147, #148, #157); this note describes what they built, and the rest as
+designed.
 
 A handler run leaves no single record of what happened today. The status
 and the duration exist only as metrics. A guest can log only prose. The
@@ -1300,7 +1301,7 @@ its own tests and docs.
 | 3. `platform: request id end to end` | `request_id::accept` and its service-call rule under `mint`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context` with `Carrier` and `GuestId`, the fetch exception, `PROPAGATED_HEADERS` and `x-request-id` in `RESERVED_HEADERS`, extraction in consumers, jobs and the worker. Integration tests 8 (without the guest-enqueued row, the worker and event parts) and 9 | 1 | merged, #147 |
 | 4. `platform: HTTP run events` | `middleware::run` (`http`, `serve`, `emits`, `Caller`) replacing `http_metrics`, `RUN` and `telemetry::running` replacing `RESOLVED`, `resolve(Resolved { scope, leaf, route, commit })` at every resolve site, the in-process path folded in, the caller and `observability.claims` with the `service!` macro's and the deploy validator's checks, `ExecutionError::class`, `PlatformError::Execution` and the `Failure` extension, the tenant session's statement tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span, and `http.response.status_code` left to `finish` or `record_response` (8). Integration tests 1–3 (without the guest fields), 10 and 11, in `platform/tests/run_events_http.rs` | 1, 3 | merged, #148 |
 | 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed reductions and `on_migrate`; the exhaustive mapping of `Outcome` and `HandlerFailure` to `Settled`, tested under both ack modes; the one classification of an execution error for every kind of run; a Rust panic finishing every run `failed` with `error.type=internal`, the HTTP guard's (`Finishing::drop`, which finishes `cancelled` today) included; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines. Integration tests 4 and 12 (without the guest fields) | 1, 3 | |
-| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | |
+| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | merged, #157 |
 | 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 | |
 
 Each of PRs 1–6 updates the pages of section 12 for what it ships, as the
