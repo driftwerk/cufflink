@@ -5,6 +5,20 @@
 extern "C" {
     #[link_name = "cufflink_log"]
     pub(crate) fn cufflink_log(level: i32, msg_ptr: i32, msg_len: i32);
+    #[cfg(feature = "wide-events")]
+    pub(crate) fn cufflink_log_fields(
+        level: i32,
+        msg_ptr: i32,
+        msg_len: i32,
+        fields_ptr: i32,
+        fields_len: i32,
+    );
+    #[cfg(feature = "wide-events")]
+    pub(crate) fn cufflink_event_set(fields_ptr: i32, fields_len: i32) -> i32;
+    #[cfg(feature = "wide-events")]
+    pub(crate) fn cufflink_event_idle() -> i32;
+    #[cfg(feature = "wide-events")]
+    pub(crate) fn cufflink_run_headers() -> i32;
     pub(crate) fn db_query(sql_ptr: i32, sql_len: i32) -> i32;
     pub(crate) fn db_execute(sql_ptr: i32, sql_len: i32) -> i32;
     pub(crate) fn db_execute_all(items_ptr: i32, items_len: i32) -> i32;

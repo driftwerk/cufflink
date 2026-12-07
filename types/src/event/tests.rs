@@ -240,6 +240,15 @@ fn a_body_that_is_not_an_object_or_is_too_long_is_dropped_whole() {
 }
 
 #[test]
+fn a_refused_call_counts_once_and_sets_nothing() {
+    let mut fields = run();
+    fields.set("order.id", Value::I64(7)).expect("set");
+    assert_eq!(fields.refuse(Dropped::Bytes), [Dropped::Bytes]);
+    assert_eq!(fields.dropped(), 1);
+    assert_eq!(set_keys(&fields), ["order.id"]);
+}
+
+#[test]
 fn one_call_reports_each_dropped_entry_by_reason() {
     let mut fields = run();
     let dropped = fields.apply(&body(json!({

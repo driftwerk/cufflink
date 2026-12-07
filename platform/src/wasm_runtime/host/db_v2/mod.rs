@@ -19,6 +19,7 @@ use cufflink_pgcodec::tx::{
     savepoint_sql, savepoints_after, transaction_control_refused, unknown_savepoint,
     valid_savepoint, Next, Outcome, Phase, SavepointOp, SlotOp,
 };
+use cufflink_telemetry::run::Call;
 use cufflink_types::db::{DbError, DbErrorKind, DbRequest, DbResponse, Isolation, Param};
 use session::{TxEnd, TxSlot};
 use std::collections::HashSet;
@@ -73,7 +74,11 @@ fn handle(state: &mut HostState, request: DbRequest) -> i32 {
         deadline: state.deadline,
         cancel: &state.cancel,
     };
-    let reply = block_on(call_into(&mut state.db, &target, request, &rows));
+    let reply = block_on(crate::telemetry::tallied_on(
+        state.event.as_ref(),
+        Call::Db,
+        call_into(&mut state.db, &target, request, &rows),
+    ));
     let finished = match reply {
         Reply::Response(response) => Err(response),
         Reply::Rendered => rows.finish().map_err(|stopped| {
@@ -165,14 +170,29 @@ async fn call_into(
     rows: &RowText<'_>,
 ) -> Reply {
     let op = request.op();
+    let reads = matches!(request, DbRequest::Query { .. });
     let started = Instant::now();
+    let span = tracing::info_span!(
+        "db",
+        otel.name = %format!("db.v2.{op}"),
+        otel.kind = "client",
+        db.system.name = "postgresql",
+        db.operation.name = op,
+        db.response.returned_rows = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    );
     let result = dispatch(session, target, request, rows)
-        .instrument(tracing::info_span!(
-            "db",
-            otel.name = %format!("db.v2.{op}"),
-            otel.kind = "client",
-        ))
+        .instrument(span.clone())
         .await;
+    match &result {
+        Ok(Reply::Rendered) if reads => {
+            span.record("db.response.returned_rows", rows.returned());
+        }
+        Err(error) => {
+            span.record("error.type", error.kind.as_str());
+        }
+        Ok(_) => {}
+    }
     record(op, started, result.as_ref().err().map(|e| e.kind));
     result.unwrap_or_else(|error| Reply::Response(DbResponse::Failed(error)))
 }

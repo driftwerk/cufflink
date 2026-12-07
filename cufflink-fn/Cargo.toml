@@ -25,6 +25,7 @@ storage-acl = ["storage-v2"]
 util-v2 = []
 ext-call = []
 sql-parse = ["db-v2", "dep:cufflink-sql-parse"]
+wide-events = []
 test-host = [
     "dep:postgres",
     "dep:postgresql_embedded",

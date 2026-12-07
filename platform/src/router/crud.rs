@@ -312,6 +312,7 @@ async fn run_hook(
                     cancel: None,
                     class,
                     admission: None,
+                    event: crate::telemetry::run_event(),
                 },
             )
             .await

@@ -33,7 +33,7 @@ use cufflink_platform::wasm_runtime::{
 };
 use cufflink_platform::worker_dispatch::{requested_budget, WasmJob, WasmJobResult};
 use cufflink_platform::{AppState, Assembly};
-use cufflink_telemetry::run::ErrorClass;
+use cufflink_telemetry::run::{ErrorClass, RunEvent};
 use cufflink_telemetry::Kind;
 use cufflink_types::backoff::Backoff as RetryDelays;
 use cufflink_types::AckMode;
@@ -546,7 +546,19 @@ async fn process_job(
         .running(kind, job.handler.as_str())
         .record_on(&root);
     let running = jobs::started(root, job_kind, &context, None);
-    let result = execute_job(app_state, wasm_engine, &job, &context, budget, kind, class).await;
+    let result = execute_job(
+        app_state,
+        wasm_engine,
+        &job,
+        &context,
+        Dispatched {
+            budget,
+            kind,
+            class,
+            event: running.event(),
+        },
+    )
+    .await;
     let ended = job_ended(&result, app_state.shutdown.hard_deadline_reached());
     Processed {
         result,
@@ -554,15 +566,28 @@ async fn process_job(
     }
 }
 
+/// How a job is run: its budget, its scope's kind, its class, and the run
+/// its guest adds to.
+struct Dispatched<'a> {
+    budget: Duration,
+    kind: Kind,
+    class: Class,
+    event: &'a RunEvent,
+}
+
 async fn execute_job(
     app_state: &Arc<AppState>,
     wasm_engine: &WasmEngine,
     job: &WasmJob,
     context: &ExecutionContext,
-    budget: Duration,
-    kind: Kind,
-    class: Class,
+    dispatched: Dispatched<'_>,
 ) -> Result<GuestOutput, JobError> {
+    let Dispatched {
+        budget,
+        kind,
+        class,
+        event,
+    } = dispatched;
     tracing::debug!(
         "Processing WASM job: handler='{}' service_id={} v{}",
         job.handler,
@@ -593,6 +618,7 @@ async fn execute_job(
         cancel: None,
         class,
         admission: None,
+        event: Some(event.clone()),
     };
     let run = match class {
         Class::Background => {

@@ -340,7 +340,7 @@ A setting that carries a secret can be given as a file instead: `<name>_FILE` na
 | `SHUTDOWN_GRACE_SECS` | `45` | Time from SIGTERM/SIGINT to exit: in-flight requests, tracked background tasks, NATS and telemetry flushes share it |
 | `SHUTDOWN_UNREADY_DELAY_SECS` | `0` | How long `/ready` answers 503 before the listener closes, for installs without a preStop hook |
 | `STARTUP_DEADLINE_SECS` | `0` (none) | How long startup may take to connect, migrate and load the registry before the process exits with an error. A failure no retry can fix (rejected credentials, a missing database or privilege, applied migrations this binary contradicts) exits at once whatever the deadline; a transient one (the database or NATS not up yet) is retried until the deadline |
-| `RUST_LOG` | `info,cufflink_platform=debug` | Log filter (`telemetry/src/lib.rs`) |
+| `RUST_LOG` | `info,cufflink_platform=debug,cufflink::guest=debug` | Log filter (`telemetry/src/lib.rs`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | *(unset)* | OTLP/HTTP endpoint; set to export traces and logs (e.g. `http://localhost:4318`) |
 
 Any variable set to a value that does not parse (including `WORKER_ROUTES` that is not valid JSON) is a startup error rather than a silent fallback to the default.

@@ -7,6 +7,7 @@ pub mod cache;
 pub mod clock;
 pub mod config;
 pub mod db;
+pub mod event;
 pub mod ext;
 pub mod http;
 pub mod image;
@@ -37,6 +38,8 @@ pub struct HostSet {
     pub ext: Option<Rc<dyn ext::ExtHost>>,
     #[cfg_attr(not(feature = "sql-parse"), allow(dead_code))]
     pub sql_parse: Option<Rc<dyn sql_parse::SqlParseHost>>,
+    #[cfg_attr(not(feature = "wide-events"), allow(dead_code))]
+    pub event: Option<Rc<dyn event::EventHost>>,
     /// What `context::tenant()` answers.
     pub tenant: String,
 }
@@ -104,6 +107,11 @@ pub(crate) fn ext() -> Option<Rc<dyn ext::ExtHost>> {
 #[cfg(feature = "sql-parse")]
 pub(crate) fn sql_parse() -> Option<Rc<dyn sql_parse::SqlParseHost>> {
     current().and_then(|hosts| hosts.sql_parse.clone())
+}
+
+#[cfg(feature = "wide-events")]
+pub(crate) fn event() -> Option<Rc<dyn event::EventHost>> {
+    current().and_then(|hosts| hosts.event.clone())
 }
 
 pub(crate) fn tenant() -> Option<String> {

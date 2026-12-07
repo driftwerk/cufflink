@@ -247,9 +247,15 @@ pub struct Admission {
     seat: Seat,
     charge: Option<Charge>,
     budget_from: Option<Instant>,
+    waited: Duration,
 }
 
 impl Admission {
+    /// How long the run waited to be admitted.
+    pub(crate) fn waited(&self) -> Duration {
+        self.waited
+    }
+
     pub(crate) fn counting_from(self, started: Instant) -> Self {
         Self {
             budget_from: Some(started),
@@ -496,6 +502,7 @@ impl Budget {
         let started = Instant::now();
         let until = self.admission_deadline(&ticket);
         let admitted = self.take(&ticket, global, until).await;
+        let waited = started.elapsed();
         let result = match &admitted {
             Ok(_) => "admitted",
             Err(_) => "refused",
@@ -505,10 +512,13 @@ impl Budget {
             "class" => ticket.class.label(),
             "result" => result,
         )
-        .record(started.elapsed().as_secs_f64());
+        .record(waited.as_secs_f64());
         metrics::histogram!("cufflink_wasm_queue_wait_seconds", "kind" => ticket.kind.label())
-            .record(started.elapsed().as_secs_f64());
-        admitted
+            .record(waited.as_secs_f64());
+        admitted.map(|admission| Admission {
+            waited,
+            ..admission
+        })
     }
 
     fn refuse(&self, ticket: &Ticket<'_>, reason: Reason, mode: PolicyMode) {
@@ -681,6 +691,7 @@ impl Budget {
             ),
             charge,
             budget_from: None,
+            waited: Duration::ZERO,
         })
     }
 

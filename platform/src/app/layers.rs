@@ -1,5 +1,6 @@
 use crate::errors::PlatformError;
 use crate::{middleware, AppState};
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -9,8 +10,12 @@ use eyre::{eyre, Result, WrapErr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tower_http::classify::{
+    ClassifiedResponse, ClassifyResponse, MakeClassifier, NeverClassifyEos, ServerErrorsAsFailures,
+    ServerErrorsFailureClass,
+};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tower_http::trace::TraceLayer;
+use tower_http::trace::{DefaultOnRequest, MakeSpan, TraceLayer};
 use tracing::info;
 
 pub(crate) const ARTIFACT_BODY_LIMIT: usize = 250 * 1024 * 1024;
@@ -241,13 +246,7 @@ pub(super) fn outer(routes: Router<Arc<AppState>>, state: &AppState) -> Router<A
             crate::router::public_docs::cors::layer,
         ))
         .layer(axum::middleware::from_fn(middleware::run::http))
-        .layer(
-            TraceLayer::new_for_http()
-                .make_span_with(|req: &axum::http::Request<_>| {
-                    crate::telemetry::request_span(req.method(), req.uri().path(), req.headers())
-                })
-                .on_response(()),
-        )
+        .layer(traced())
         .layer(middleware::request_id::propagate_layer())
         .layer(axum::middleware::from_fn_with_state(
             middleware::request_id::Accepting {
@@ -258,10 +257,118 @@ pub(super) fn outer(routes: Router<Arc<AppState>>, state: &AppState) -> Router<A
         ))
 }
 
+/// Opens each request's span. Its `response failed` line is written for a
+/// 5xx only where no run record carries the failure (`run::emits`).
+fn traced() -> TraceLayer<Unrecorded, impl MakeSpan<Body> + Clone, DefaultOnRequest, ()> {
+    TraceLayer::new(Unrecorded)
+        .make_span_with(|req: &Request| {
+            crate::telemetry::request_span(req.method(), req.uri().path(), req.headers())
+        })
+        .on_response(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Unrecorded;
+
+impl MakeClassifier for Unrecorded {
+    type Classifier = Failures;
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn make_classifier<B>(&self, req: &axum::http::Request<B>) -> Failures {
+        Failures {
+            recorded: middleware::run::emits(req.uri().path()),
+        }
+    }
+}
+
+/// tower-http's classification of server errors, but for a 5xx answered to
+/// a request whose run record already carries it.
+#[derive(Debug, Clone, Copy)]
+struct Failures {
+    recorded: bool,
+}
+
+impl ClassifyResponse for Failures {
+    type FailureClass = ServerErrorsFailureClass;
+    type ClassifyEos = NeverClassifyEos<ServerErrorsFailureClass>;
+
+    fn classify_response<B>(
+        self,
+        res: &axum::http::Response<B>,
+    ) -> ClassifiedResponse<ServerErrorsFailureClass, Self::ClassifyEos> {
+        match self.recorded {
+            true => ClassifiedResponse::Ready(Ok(())),
+            false => ServerErrorsAsFailures::new().classify_response(res),
+        }
+    }
+
+    fn classify_error<E>(self, error: &E) -> ServerErrorsFailureClass
+    where
+        E: std::fmt::Display + 'static,
+    {
+        ServerErrorsAsFailures::new().classify_error(error)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn a_5xx_logs_response_failed_only_where_no_run_record_carries_it() {
+        use crate::telemetry::support::{log_trace, span_attribute, span_trace};
+        async fn failing(status: u16) -> StatusCode {
+            StatusCode::from_u16(status).expect("a status")
+        }
+        let routes: Router = Router::new()
+            .route("/svc/acme/orders/fail", axum::routing::get(|| failing(500)))
+            .route(
+                "/svc/acme/orders/_meta/health",
+                axum::routing::get(|| failing(503)),
+            )
+            .route("/api/version", axum::routing::get(|| failing(500)))
+            .route("/health", axum::routing::get(|| failing(503)))
+            .layer(traced());
+        let exported = crate::telemetry::support::exported_by(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            [
+                "/svc/acme/orders/fail",
+                "/svc/acme/orders/_meta/health",
+                "/api/version",
+                "/health",
+            ]
+            .into_iter()
+            .for_each(|path| {
+                let request = axum::http::Request::get(path)
+                    .body(Body::empty())
+                    .expect("request");
+                let response = runtime
+                    .block_on(tower::ServiceExt::oneshot(routes.clone(), request))
+                    .expect("answered");
+                assert!(response.status().is_server_error(), "{path}");
+            });
+        });
+        let failed: Vec<String> = exported
+            .logs("response failed")
+            .into_iter()
+            .filter_map(|record| {
+                exported
+                    .spans
+                    .iter()
+                    .find(|span| Some(span_trace(span)) == log_trace(record))
+                    .and_then(|span| span_attribute(span, "url.path"))
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            ["/svc/acme/orders/_meta/health", "/api/version", "/health"]
+        );
+    }
 
     fn limits(vars: &[(&str, &str)]) -> Result<HttpLimits> {
         let vars: HashMap<String, String> = vars

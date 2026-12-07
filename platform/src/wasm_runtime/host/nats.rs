@@ -259,6 +259,7 @@ fn publish_v2(
         state.app_state.nats.server_info().max_payload,
     )?;
     let payload = bytes::Bytes::from(request.payload);
+    state.published();
     let timeout = clamp_to_budget(
         request
             .timeout_ms
@@ -382,6 +383,7 @@ pub(super) fn register(
             )
             .entered();
             let nats_headers = crate::telemetry::traced_nats_headers();
+            caller.data().published();
 
             let result = block_on(crate::nats_conn::publish_bounded(
                 &nats,
@@ -445,6 +447,7 @@ pub(super) fn register(
                 outbound_http_timeout(),
                 caller.data().remaining_budget(),
             );
+            caller.data().published();
             let result = block_on(async {
                 let inbox = nats.new_inbox();
                 let mut inbox_sub = tokio::time::timeout(

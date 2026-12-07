@@ -287,11 +287,15 @@ impl Fields {
                     self.tally(admitted).err()
                 })
                 .collect(),
-            Err(dropped) => {
-                self.dropped += 1;
-                vec![dropped]
-            }
+            Err(dropped) => self.refuse(dropped),
         }
+    }
+
+    /// Drops a call's body whole, as one entry, for `reason`: what a body
+    /// the host would not read is.
+    pub fn refuse(&mut self, reason: Dropped) -> Vec<Dropped> {
+        self.dropped += 1;
+        vec![reason]
     }
 
     pub fn set(&mut self, key: &str, value: Value) -> Result<(), Dropped> {

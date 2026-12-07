@@ -4,6 +4,7 @@ use cufflink_platform::nats_manager::events::{
 };
 use cufflink_platform::repo::wasm_jobs::{self, JobStatus, NewJob};
 use cufflink_platform::tenant_db::TenantPoolManager;
+use cufflink_test_guests::Profile;
 use cufflink_testkit::infra::ChildProcess;
 use cufflink_testkit::otlp::{Capture, Signal};
 use cufflink_testkit::service_identity::KEYS;
@@ -532,6 +533,10 @@ impl JobService {
     }
 
     async fn start_beside(worker_env: &[(&str, &str)], upgraded: bool) -> Option<Self> {
+        Self::serving(guest::module_bytes(), worker_env, upgraded).await
+    }
+
+    async fn serving(module: Vec<u8>, worker_env: &[(&str, &str)], upgraded: bool) -> Option<Self> {
         let infra = infra::infra().await?;
         let nats_url: &'static str = infra.require_nats()?;
         let mut db = infra.create_migrated_database().await;
@@ -550,7 +555,6 @@ impl JobService {
         let service = cufflink_testkit::active_service(&pool, tenant.id, "spin-svc", "spin_svc")
             .await
             .expect("service");
-        let module = guest::module_bytes();
         record_deployment(&pool, &service, &module).await;
 
         let worker = Worker::start(&db, nats_url, worker_env).await;
@@ -3127,6 +3131,71 @@ async fn a_scheduled_job_a_user_enqueued_names_both_in_its_run_record() {
     ] {
         assert_eq!(record.attribute(name), Some(value.as_str()), "{name}");
     }
+}
+
+async fn scheduled(jobs: &JobService, handler: &'static str, request_id: &str) -> Uuid {
+    let job_id = jobs.record(&job(handler, 60, 1)).await;
+    jobs.pool
+        .get()
+        .await
+        .expect("checkout")
+        .execute(
+            "UPDATE wasm_jobs SET schedule_name = $2, trace_context = $3 WHERE id = $1",
+            &[&job_id, &handler, &json!({"X-Request-Id": request_id})],
+        )
+        .await
+        .expect("a scheduled job");
+    jobs.publish(job_id).await;
+    wasm_jobs::set_published(&jobs.pool, job_id, true)
+        .await
+        .expect("published");
+    let row = jobs
+        .until(job_id, "ended", |row| row.status.is_terminal())
+        .await;
+    assert_eq!(row.status, JobStatus::Completed, "{row:?}");
+    job_id
+}
+
+#[tokio::test]
+async fn a_job_runs_under_the_request_id_it_was_enqueued_under() {
+    let capture = Capture::start().await.expect("capture");
+    let Some(jobs) = JobService::start(&capture.env()).await else {
+        return;
+    };
+    scheduled(&jobs, "say", "req-job-1").await;
+    let (_, _, ran) = said_as(&capture, "job").await;
+    let record = run_of(&capture, &ran).await;
+    assert_ran(&record, "long");
+    assert_eq!(record.attribute("request.id"), Some("req-job-1"));
+}
+
+#[tokio::test]
+async fn an_idle_scheduled_job_that_ends_well_leaves_no_run_record() {
+    let Some(events) = cufflink_testkit::sdk::sdk_guest("events", Profile::Debug) else {
+        return;
+    };
+    let capture = Capture::start().await.expect("capture");
+    let Some(jobs) = JobService::serving(events, &capture.env(), false).await else {
+        return;
+    };
+    scheduled(&jobs, "sweep_job", "req-sweep-1").await;
+    scheduled(&jobs, "sweep_job", "req-sweep-2").await;
+    cufflink_testkit::until("both jobs' spans", Duration::from_secs(30), async || {
+        capture
+            .spans()
+            .iter()
+            .filter(|span| span.text == "worker/long")
+            .count()
+            == 2
+    })
+    .await
+    .expect("exported");
+    let records: Vec<_> = capture
+        .logs()
+        .into_iter()
+        .filter(|record| record.attribute("cufflink.event") == Some("run"))
+        .collect();
+    assert_eq!(records, [], "an idle fire that ended well leaves no record");
 }
 
 #[tokio::test]

@@ -232,6 +232,22 @@ async fn an_in_process_service_call_carries_its_callers_request_id_over_a_guests
     assert_eq!(caller.attribute(REQUEST_ID), Some("test-req-2"));
     assert_eq!(callee.attribute(REQUEST_ID), Some("test-req-2"));
     assert_eq!(callee.trace_id, caller.trace_id);
+
+    let record = w
+        .capture
+        .log("the callee's run record", |record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.service") == Some("target-svc")
+        })
+        .await
+        .expect("exported");
+    assert_eq!(record.attribute(REQUEST_ID), Some("test-req-2"));
+    assert_eq!(record.attribute("cufflink.handler"), Some("echo"));
+    assert_eq!(
+        record.attribute("cufflink.caller.service"),
+        Some("caller-svc")
+    );
+    assert_eq!(record.span_id, callee.span_id, "the callee's own record");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

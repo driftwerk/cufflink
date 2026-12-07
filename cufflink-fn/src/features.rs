@@ -44,6 +44,7 @@ declare_features! {
     "ext-call" => EXT_CALL = b"ext_call\n",
     "guest-statement-timeout" => GUEST_STATEMENT_TIMEOUT = b"guest_statement_timeout\n",
     "sql-parse" => SQL_PARSE = b"sql_parse\n",
+    "wide-events" => WIDE_EVENTS = b"wide_events\n",
 }
 
 #[cfg(test)]
@@ -129,6 +130,7 @@ mod tests {
             features::EXT_CALL,
             features::GUEST_STATEMENT_TIMEOUT,
             features::SQL_PARSE,
+            features::WIDE_EVENTS,
         ];
         assert_eq!(MARKERS.len(), expected.len());
         for ((cargo_feature, marker), feature) in MARKERS.iter().zip(expected) {

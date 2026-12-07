@@ -64,8 +64,9 @@ tokio::task_local! {
     static RUN: Run;
 }
 
-/// Serves `request` as a run, of which `event` holds the facts when it is
-/// one that leaves a record, and answers the route name its handler resolved.
+/// Runs `request`, the work of a run, of which `event` holds the facts when
+/// it is one that leaves a record: the handlers it invokes add to it. Answers
+/// the route name a request's handler resolved.
 pub(crate) async fn running<T>(
     event: Option<RunEvent>,
     request: impl Future<Output = T>,
@@ -83,7 +84,7 @@ pub(crate) async fn running<T>(
     .await
 }
 
-/// The current request's run event, when it is one that leaves a record.
+/// The current task's run event, when it is one that leaves a record.
 pub(crate) fn run_event() -> Option<RunEvent> {
     RUN.try_with(|run| run.event.clone()).ok().flatten()
 }
@@ -91,7 +92,17 @@ pub(crate) fn run_event() -> Option<RunEvent> {
 /// Awaits `work`, one of the current run's `call`s, and adds its time to the
 /// run's tally.
 pub(crate) async fn tallied<T>(call: Call, work: impl Future<Output = T>) -> T {
-    match run_event() {
+    tallied_on(run_event().as_ref(), call, work).await
+}
+
+/// Awaits `work`, one of `event`'s `call`s, and adds its time to the run's
+/// tally.
+pub(crate) async fn tallied_on<T>(
+    event: Option<&RunEvent>,
+    call: Call,
+    work: impl Future<Output = T>,
+) -> T {
+    match event {
         Some(event) => {
             let started = Instant::now();
             let answer = work.await;

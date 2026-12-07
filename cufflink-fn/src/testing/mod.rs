@@ -24,6 +24,8 @@ pub mod clock;
 pub mod config;
 pub mod db;
 pub mod error;
+#[cfg(feature = "wide-events")]
+pub mod event;
 #[cfg(feature = "ext-call")]
 pub mod ext;
 pub mod host;
@@ -49,6 +51,8 @@ pub use db::{
     CloneStrategy, PgHost, PgOptions, PgRole, ServiceRole, TemplateDb, TestDb, TestTemplate,
 };
 pub use error::TestHostError;
+#[cfg(feature = "wide-events")]
+pub use event::{EventRecorder, RecordedLine, RecordedRun, RecordedValue};
 #[cfg(feature = "ext-call")]
 pub use ext::{ExpectingExt, MockExtensions};
 pub use host::{TestHost, TestHostBuilder};

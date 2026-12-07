@@ -9,6 +9,7 @@ use crate::registry::ServiceIdentity;
 use crate::router::jobs::AuthSnapshot;
 use crate::shutdown::Shutdown;
 use crate::AppState;
+use cufflink_telemetry::run::{Call, RunEvent};
 use cufflink_types::host::wait::Wait;
 use std::collections::HashSet;
 use std::future::Future;
@@ -45,6 +46,7 @@ macro_rules! host_try {
 mod cache;
 mod db;
 mod db_v2;
+mod event;
 mod ext;
 mod http;
 mod image;
@@ -327,6 +329,7 @@ pub(crate) struct HostStateInit {
     pub policies: Arc<PolicySet>,
     pub seat: Seat,
     pub shutdown: Shutdown,
+    pub event: Option<RunEvent>,
 }
 
 pub struct HostState {
@@ -350,6 +353,7 @@ pub struct HostState {
     length_violation_logged: bool,
     seat: Seat,
     shutdown: Shutdown,
+    event: Option<RunEvent>,
 }
 
 impl HostState {
@@ -376,6 +380,23 @@ impl HostState {
             length_violation_logged: false,
             seat: init.seat,
             shutdown: init.shutdown,
+            event: init.event,
+        }
+    }
+
+    pub(crate) fn event(&self) -> Option<&RunEvent> {
+        self.event.as_ref()
+    }
+
+    /// Awaits `work`, one of the run's `call`s, and adds its time to the
+    /// run's tally.
+    pub(crate) async fn tallied<T>(&self, call: Call, work: impl Future<Output = T>) -> T {
+        crate::telemetry::tallied_on(self.event(), call, work).await
+    }
+
+    pub(crate) fn published(&self) {
+        if let Some(event) = self.event() {
+            event.published();
         }
     }
 
@@ -586,6 +607,15 @@ pub const HOST_FEATURES: &[(&str, &[&str])] = &[
     ("ext_call", &["ext_call"]),
     ("sql_parse", &["sql_parse"]),
     ("wait_release", &["http_fetch_v2", "service_call"]),
+    (
+        "wide_events",
+        &[
+            "cufflink_event_set",
+            "cufflink_event_idle",
+            "cufflink_log_fields",
+            "cufflink_run_headers",
+        ],
+    ),
 ];
 
 pub fn supported_features(host_fns: &HashSet<&'static str>) -> Vec<&'static str> {
@@ -602,6 +632,7 @@ pub fn register_host_functions(
     let mut names = HashSet::new();
     [
         log::register,
+        event::register,
         util::register,
         db::register,
         db_v2::register,

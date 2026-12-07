@@ -522,6 +522,7 @@ pub(crate) async fn execute(
                     cancel: None,
                     class,
                     admission,
+                    event: crate::telemetry::run_event(),
                 },
             )
             .await
