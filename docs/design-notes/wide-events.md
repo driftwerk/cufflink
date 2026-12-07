@@ -82,7 +82,7 @@ changed a fact, the row says what the code does now.
 | The request span holds `http.method`, `url.path` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}`, or `{tenant}/{leaf}` for a scope that names no service (`_jobs`), once a handler resolves it. `http.request.method` and `http.response.status_code` are set by the run's `finish`, or by `record_response` on a request that leaves no record (8) | `platform/src/telemetry.rs:153-196` |
 | `TraceLayer` opens the request span and records nothing on it (`on_response(())`). It keeps tower-http's other defaults: `on_request` and `on_eos` log at debug, which the default filter drops, and `on_failure` logs `response failed` at error, with the status and the latency, for every 5xx answer, under `/svc/` or not | `platform/src/app/layers.rs:244-250` |
 | Every request under `/svc/` but `_meta/health` leaves one `cufflink::run` record (section 4). The custom route's `Executing WASM handler '<h>'` line is gone | `platform/src/middleware/run.rs` |
-| Every subscription message, inline schedule fire, worker job, failed or stopped reduction and `on_migrate` run leaves one `cufflink::run` record, through one guard, `runs::Running` (2.4). The `Executing WASM <kind> handler`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines are gone (6.2) | `platform/src/runs.rs` |
+| Every run table 2.1 says emits (a subscription message, an inline schedule fire, a worker job, a failed or stopped reduction, an `on_migrate` run) leaves one `cufflink::run` record, through one guard, `runs::Running` (2.4). The `Executing WASM <kind> handler`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines are gone (6.2) | `platform/src/runs.rs` |
 | `PlatformError::into_response` calls `report`, which logs `Database error: {:?}` (`Database`, and `DatabaseOp` at 5xx), `Pool error: {:?}` and, for `Eyre`, `Internal error: {:?}` at error. The `Debug` of a Postgres error can hold row values | `platform/src/errors.rs:98-100`, `185-198` |
 | `db.v2.*` spans carry the name and the kind alone | `platform/src/wasm_runtime/host/db_v2/mod.rs:170-174` |
 | `middleware::request_id::accept` keeps the first incoming `X-Request-Id` that is well formed, mints one otherwise, and writes the chosen id onto the request; the response echoes it. `CUFFLINK_REQUEST_ID_INBOUND` sets the rule (7.1) | `platform/src/middleware/request_id.rs`, `app/layers.rs:251-258` |
@@ -117,7 +117,7 @@ emitted by the binary that did the work, when the work ends.
 | An in-process service call | the callee's `request` | yes, the callee's event | as a request (section 4.3) |
 | A subscription message, to a guest handler or to one of the platform's own (`delete_cascade`, `update_field`, `webhook`) | `subscription` | yes | once its delivery is settled, which alone knows whether it was deferred or dead-lettered; its duration stops when the handler answers or fails (2.2) |
 | A schedule fire run inline | `schedule` | yes, unless the run is idle (section 6.2) | as a subscription message |
-| A schedule fire enqueued as a job | `schedule` | only when the enqueue fails (`failed`, `error.type=enqueue`) | the job is the fire's unit of work: its record, on the worker, carries `cufflink.schedule.*` and `cufflink.job.id`, and an idle job emits none (section 6.2) |
+| A schedule fire enqueued as a job | `schedule` | only when the enqueue fails (`failed`, `error.type=enqueue`) | the job is the fire's unit of work: its record, on the worker, carries `cufflink.schedule.name` and `cufflink.job.id` (not `fire_at` or `catch_up`), and an idle job emits none (section 6.2) |
 | A schedule fire passed over (`superseded`, `Coalesced`) | `schedule` | no | the handler did not run; `cufflink_schedule_runs_total` counts it |
 | A worker job (`worker_route`, `hook`, `job`) | `worker_job` | yes, on the worker | when the job ends: as a subscription message for an async or long job, at once for a sync job |
 | An event-stream reduction | `sse_event` | only when it fails or is stopped | a reducer runs once per open stream per message: success stays a span (2.3) |
@@ -300,7 +300,7 @@ at all, and whether it was dead-lettered. The table below is that mapping.
 Capacity ends a run of any kind the same way: `failed` with
 `error.type=503`, unless its delivery is deferred. `Ended::unanswered`
 reads an `ExecutionError::Overloaded` as `Ended::Overloaded` with class
-`503` and the client's words for it, whether the guest had started
+`503` and `execution_message`'s text for it, whether the guest had started
 (`ran: true`) or not. `Ended::end` then makes it no record when the
 delivery is deferred and a `failed` run with `error.type=503` otherwise,
 with `cufflink.delivery.dead_lettered=true` when its dead letter is filed.
@@ -363,10 +363,11 @@ record; a refused identity stays the existing
 ends as any run that execution stops, in a hook's words (`Hook execution
 error: WASM trap: unreachable`); one refused for capacity is `failed` with
 `503` and `retry_later`'s text; a fault of the platform's is `failed` with
-`internal`; and one the guest refused is `failed`, not `refused`, with the
-status the deploy answers for it (`400`, `401`, `403`, `404` or `422`) as
-its `error.type` and no message, since the words are the guest's: a
-refused hook fails its deploy.
+`internal`; and one the guest answered with anything but a 2xx, or with a
+2xx whose body carries a string `error`, is `failed`, not `refused`, with
+the status the deploy answers for it (`401`, `403`, `404`, `422`, and `400`
+for any other status, a 5xx included) as its `error.type` and no message,
+since the words are the guest's: such a hook fails its deploy.
 
 **Failed reductions**: a reduction its execution stopped ends as any run
 that execution stops: `failed` with the execution's class (`trap`,
@@ -375,7 +376,7 @@ that execution stops: `failed` with the execution's class (`trap`,
 capacity), `cancelled` with `error.type=interrupted` for a shutdown and
 with `cancelled` for a cancellation, and no record when the
 binary was stopping before it started. One whose request the memory budget
-has no room for is refused before the reducer runs, as a request is
+has no room for is `failed` before the reducer runs, as a request is
 (`request_text`, through `router::request_refused`): `503` while the budget
 is spent, `out_of_memory` when the request alone passes its service's
 share, and `internal` when the request cannot be written for any other
@@ -588,7 +589,7 @@ platform cannot tell them apart from the parameters.
 
 | Class | From |
 |-------|------|
-| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered; for an `on_migrate` hook the guest refused, the 4xx the deploy answers for it (`400`, `401`, `403`, `404`, `422`; 2.3) |
+| `500`, `502`, `503`, `504`, … | an HTTP status the guest or the platform answered; for an `on_migrate` hook the guest answered with anything but a 2xx, or with a 2xx whose body carries a string `error`, the status the deploy answers for it (`401`, `403`, `404`, `422`, and `400` for any other status, a 5xx included; 2.3) |
 | `trap`, `out_of_memory`, `deadline_exceeded`, `runtime`, `invalid_answer`, `interrupted`, `cancelled`, `503` | `ExecutionError::class`: a trap; the memory limit or an answer too large; the deadline; a handler not found, undelivered or a runtime fault; an unreadable answer; a shutdown (a run not started has this class too, but records nothing); a cancellation; an overload, whether the guest had started or not, which is recorded only when its delivery is not deferred (2.3) |
 | `runtime` | also a platform handler's failure (`delete_cascade`, `update_field`, `webhook`), recorded with no message |
 | `fuel_exhausted` | reserved in `ErrorClass` for a fuel limit; nothing produces it yet |
@@ -610,7 +611,9 @@ platform cannot tell them apart from the parameters.
   read in the words `router::execution_message` gives a client, whatever
   kind of run it stopped: `WASM …` for a message, a fire, a job and a
   reduction (`"WASM execution timed out after 30s"`, `"WASM execution
-  error: WASM trap: unreachable"`), and `Hook …` for `on_migrate`. A
+  error: WASM trap: unreachable"`), and `Hook …` for `on_migrate`; an
+  overload that reached a reduction or `on_migrate` as
+  `PlatformError::RetryLater` keeps `retry_later`'s text (2.3). A
   failure a worker answered, which carries no execution error, keeps its
   own text (`"WASM worker execution timed out"`). A 5xx the guest
   answered, an answer the platform cannot read as an answer, and a
