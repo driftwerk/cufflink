@@ -57,6 +57,8 @@ pub mod cache;
 pub mod config;
 pub mod context;
 pub mod db;
+#[cfg(feature = "wide-events")]
+pub mod event;
 #[cfg(feature = "ext-call")]
 pub mod ext;
 #[cfg(all(not(target_arch = "wasm32"), feature = "test-host"))]
@@ -106,6 +108,8 @@ pub mod prelude {
     pub use crate::config;
     pub use crate::context;
     pub use crate::db;
+    #[cfg(feature = "wide-events")]
+    pub use crate::event;
     #[cfg(feature = "ext-call")]
     pub use crate::ext;
     pub use crate::http;

@@ -76,15 +76,15 @@ changed a fact, the row says what the code does now.
 
 | Fact | Where |
 |------|-------|
-| The guest log import takes a level and a string. The host logs it as `"[wasm] {}"` at the guest's level, target `cufflink_platform::wasm_runtime::host::log` | `cufflink-fn/src/log.rs:9-40`, `platform/src/wasm_runtime/host/log.rs:12-20` |
+| The guest log import takes a level and a string. The host logs it as `"[wasm] {}"` at the guest's level, target `cufflink::guest` (PR 6). Under `wide_events`, `cufflink_log_fields` logs a line with fields under the same target (6.1) | `cufflink-fn/src/log.rs`, `platform/src/wasm_runtime/host/log.rs` |
 | Guest lines run inside the `wasm_handler` span, which carries the scope; the `[wasm]` lines therefore carry `cufflink.*` and the trace | `platform/src/wasm_runtime/mod.rs:1026-1032`, `telemetry/src/scope.rs:156-200` |
 | An OTLP log record is stamped with the scope and the trace and span ids by `ScopeLogProcessor`, from a thread-local `EventScope` the `ScopeLayer` sets around each event. Records of the targets `cufflink::run` and `cufflink::guest` are built by the `ScopeLayer` itself (2.4) | `telemetry/src/scope/layer.rs:85-170`, `322-340`, `telemetry/src/scope/logs.rs` |
 | The request span holds `http.method`, `url.path` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}`, or `{tenant}/{leaf}` for a scope that names no service (`_jobs`), once a handler resolves it. `http.request.method` and `http.response.status_code` are set by the run's `finish`, or by `record_response` on a request that leaves no record (8) | `platform/src/telemetry.rs:153-196` |
-| `TraceLayer` opens the request span and records nothing on it (`on_response(())`). It keeps tower-http's other defaults: `on_request` and `on_eos` log at debug, which the default filter drops, and `on_failure` logs `response failed` at error, with the status and the latency, for every 5xx answer, under `/svc/` or not | `platform/src/app/layers.rs:244-250` |
+| `TraceLayer` opens the request span and records nothing on it (`on_response(())`). It keeps tower-http's other defaults: `on_request` and `on_eos` log at debug, which the default filter drops, and `on_failure` logs `response failed` at error, with the status and the latency. Its classifier (`Unrecorded`, PR 6) counts no 5xx answer as a failure on a path that leaves a run record (`middleware::run::emits`), so the line is written for a 5xx outside `/svc/` and for `_meta/health` (section 3) | `platform/src/app/layers.rs` |
 | Every request under `/svc/` but `_meta/health` leaves one `cufflink::run` record (section 4). The custom route's `Executing WASM handler '<h>'` line is gone | `platform/src/middleware/run.rs` |
 | Every run table 2.1 says emits (a subscription message, an inline schedule fire, a worker job, a failed or stopped reduction, an `on_migrate` run) leaves one `cufflink::run` record, through one guard, `runs::Running` (2.4). The `Executing WASM <kind> handler`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines are gone (6.2) | `platform/src/runs.rs` |
 | `PlatformError::into_response` calls `report`, which logs `Database error: {:?}` (`Database`, and `DatabaseOp` at 5xx), `Pool error: {:?}` and, for `Eyre`, `Internal error: {:?}` at error. The `Debug` of a Postgres error can hold row values | `platform/src/errors.rs:98-100`, `185-198` |
-| `db.v2.*` spans carry the name and the kind alone | `platform/src/wasm_runtime/host/db_v2/mod.rs:170-174` |
+| `db.v2.*` spans carry `db.system.name`, `db.operation.name`, `db.response.returned_rows` for a query, and `error.type` on failure (2.6, PR 6) | `platform/src/wasm_runtime/host/db_v2/mod.rs` |
 | `middleware::request_id::accept` keeps the first incoming `X-Request-Id` that is well formed, mints one otherwise, and writes the chosen id onto the request; the response echoes it. `CUFFLINK_REQUEST_ID_INBOUND` sets the rule (7.1) | `platform/src/middleware/request_id.rs`, `app/layers.rs:251-258` |
 | The request id is the scope's sixth attribute: every span and record under a run carries it. It also reaches the custom-route audit record and the outbox's audit rows | `telemetry/src/scope.rs`, `platform/src/telemetry.rs:168-170`, `router/custom/dispatch.rs:375-381`, `outbox/emit.rs:63,140` |
 | `traceparent`, `tracestate` and `X-Request-Id` travel together. Every outbound path goes through `telemetry::inject_current_context` or `traced_nats_headers`: NATS publishes, the outbox (headers stored with the row), worker dispatch, jobs, extension calls, fetches and service calls. A `traceparent` or `tracestate` a guest sets is dropped; a guest's `X-Request-Id` is dropped except on a fetch (7.3) | `platform/src/telemetry.rs:198-333`, `host/nats.rs:190-215`, `255`, `host/http.rs:123`, `270`, `590`, `host/service_call.rs:328`, `worker_dispatch.rs:153,225`, `router/jobs/mod.rs:98,263`, `host/ext.rs:246` |
@@ -561,11 +561,11 @@ cufflink::service! {
 
 Each tally is two numbers on the `RunFacts`: a count and a total duration.
 
-- **db**: `db_v2::call_into` (`host/db_v2/mod.rs:161-184`) already times each
-  call for its histogram. The same `started.elapsed()` is added to the
-  run's tally, so there is no second clock. The v1 `db_query`,
-  `db_execute`, `db_execute_all` and `db_query_read_only` add theirs where
-  they record their metrics (PR 6). On the HTTP path every statement a
+- **db**: each `db_call` is tallied by `telemetry::tallied_on` around
+  `db_v2::call_into`, with the invocation's event, since the call runs on a
+  blocking thread outside `RUN`. The v1 `db_query`, `db_execute`,
+  `db_execute_all` and `db_query_read_only` are tallied once per host call
+  in `on_guest_session_until`, which every one of them goes through (PR 6). On the HTTP path every statement a
   tenant session runs under `RUN` is tallied by `telemetry::tallied`
   (`tenant_sessions.rs`), so a CRUD route's statements and its hooks'
   count without a call site of their own.
@@ -647,16 +647,18 @@ A record is about 1.2 KiB in OTLP with no guest fields, and up to about
   answer, so it could hold up to 200 characters of guest data too;
 - **removed**: one `Executing WASM handler` record per custom-route request;
 - **removed**: every record of an idle schedule run;
-- **unchanged until PR 6**: tower-http's `response failed` line at error for
-  every 5xx answer (section 1). Under `/svc/` it sits beside the run's
+- **kept outside the run records (PR 6)**: tower-http's `response failed`
+  line at error for a 5xx answer (section 1). Under `/svc/` it sits beside the run's
   `failed` record, which carries the same status and duration. For a
   request that leaves no record (the management and runner APIs, the
   probes) it is the one line every 5xx gets: `PlatformError::Database`,
   `DatabaseOp` at 5xx, `Pool` and `Eyre` log a line of their own, but other
   5xx answers log nothing else. PR 6 therefore suppresses it only where a
-  run record captures the failure, under `/svc/`, keeps it for a 5xx outside
-  `/svc/` (the management and runner APIs, `/health`, `/ready`,
-  `/metrics`), and tests both.
+  run record captures the failure: every path under `/svc/` that leaves a
+  record (`middleware::run::emits`), so a 5xx of `_meta/health`, which
+  leaves none, keeps its line. It keeps the line for a 5xx outside `/svc/`
+  (the management and runner APIs, `/health`, `/ready`, `/metrics`), and
+  tests both (`app::layers::tests`).
 
 A service whose traffic is mostly idle schedules writes far fewer records.
 A service with many CRUD requests, which logged nothing before, writes one
@@ -1313,7 +1315,9 @@ and 11 (PR 4, with test 1's `cufflink.db.calls` from a CRUD request until
 PR 6 adds a guest's own query), and `platform/tests/run_events_messages.rs`
 the message and schedule tests of PR 5, whose worker halves are in
 `worker/tests/worker.rs`. PR 6 merges the two platform files into
-`platform/tests/run_events.rs`. The first five tests are #140's acceptance
+`platform/tests/run_events.rs`. Test 8's guest-enqueued row is in it too;
+test 8's service call and fetch are in `platform/tests/request_id.rs`. The
+first five tests are #140's acceptance
 list:
 
 1. **HTTP ok.**
@@ -1402,8 +1406,10 @@ list:
     - A module built without `wide-events` emits events with every platform
       field, and imports none of 5.1's functions.
     - Its `[wasm]` lines are unchanged except for their target.
-    - A module with `wide-events` is refused with 422 by a platform built
-      without the feature. This uses the existing features test pattern.
+    - A module with `wide-events` declares `wide_events` in its
+      `cufflink.features` section, so a platform without the feature
+      refuses it with 422 by the existing features check. No platform of
+      this release lacks it, so the test asserts the declaration.
 
 The existing `telemetry_scope.rs` tests keep passing. Their assertions on
 the removed lines move to the new records.
@@ -1462,7 +1468,7 @@ its own tests and docs.
 | 3. `platform: request id end to end` | `request_id::accept` and its service-call rule under `mint`, `CUFFLINK_REQUEST_ID_INBOUND`, the scope's id at each root, `X-Request-Id` in `inject_current_context` with `Carrier` and `GuestId`, the fetch exception, `PROPAGATED_HEADERS` and `x-request-id` in `RESERVED_HEADERS`, extraction in consumers, jobs and the worker. Integration tests 8 (without the guest-enqueued row, the worker and event parts) and 9 | 1 | merged, #147 |
 | 4. `platform: HTTP run events` | `middleware::run` (`http`, `serve`, `emits`, `Caller`) replacing `http_metrics`, `RUN` and `telemetry::running` replacing `RESOLVED`, `resolve(Resolved { scope, leaf, route, commit })` at every resolve site, the in-process path folded in, the caller and `observability.claims` with the `service!` macro's and the deploy validator's checks, `ExecutionError::class`, `PlatformError::Execution` and the `Failure` extension, the tenant session's statement tallies, the removed `Executing WASM handler` line, `http.request.method` and `http.route` on the span, and `http.response.status_code` left to `finish` or `record_response` (8). Integration tests 1–3 (without the guest fields), 10 and 11, in `platform/tests/run_events_http.rs` | 1, 3 | merged, #148 |
 | 5. `platform: message, schedule, job and reducer events` | the `RunEvent` of subscriptions (the answer read under both ack modes), schedules (inline, and a fire's job on the worker), worker jobs, failed or stopped reductions and `on_migrate`; `runs::Ended` and `Settlement`, the mapping of `HandlerOutcome` and `HandlerFailure` to them with no wildcard arm, tested with the outcome of both ack modes; the one classification of an execution error for every kind of run (`Ended::unanswered`, `Ended::errored`); one guard, `runs::Running`, that finishes every run a Rust panic drops `failed` with `error.type=internal`, held by HTTP's `Finishing` too; the removed `Executing…`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines, and the error-level cause lines of a platform handler and a failed enqueue. Integration tests 4 and 12 (without the guest fields) in `platform/tests/run_events_messages.rs`, and the jobs' records in `worker/tests/worker.rs` | 1, 3 | merged, #149 |
-| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | |
+| 6. `host + sdk: guest enrichment` | `cufflink_event_set`, `cufflink_event_idle`, `cufflink_log_fields`, `cufflink_run_headers`, `wide_events` and `wide-events`, the `event` module (with `run_headers` and the re-exported `check_key`) and `log::*_with`, all under the feature, the tallies from host functions, `db.v2` span attributes, the dropped-fields metric, the test host's `EventRecorder`, `test-guests/guests/events.rs`, and tower-http's `response failed` line suppressed under `/svc/` and kept outside it (3), with its test. Integration tests 1–8 completed, and 13 | 2, 4, 5 | this PR, #157 |
 | 7. `monitoring and release notes` | the canonical dashboards' TraceQL and "Runs" panel, the release notes of section 12 | 6 | |
 
 Each of PRs 1–6 updates the pages of section 12 for what it ships, as the

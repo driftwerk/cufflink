@@ -48,6 +48,7 @@ declares.
 | `ext-call` | `ext_call` |
 | `guest-statement-timeout` | `guest_statement_timeout` (and `db_v2`, which it enables) |
 | `sql-parse` | `sql_parse` (and `db_v2`, which it enables) |
+| `wide-events` | `wide_events` |
 | `test-host` | none: it runs handlers natively in `cargo test` ([testing](testing.md)) |
 | `stripe` | none |
 
@@ -367,6 +368,16 @@ Migration `V8__tenant_buckets.sql` adds the `tenant_buckets` table.
 | Feature | Needed when | Provides |
 |---------|-------------|----------|
 | `db_role_declarations` | a `Cufflink.toml` declares `[environments.<env>.db_role]`; never demanded by a manifest | a deploy that carries the service's own database role and its password, and binds it under the deploy lock once the tenant's `declared_roles` admits it and the role passes the declaration checks ([declaring a role](db-roles-and-secrets.md#declaring-a-role-with-the-service), [design](design-notes/declared-db-role-bindings.md)) |
+
+## Features added in the next release
+
+| Feature | Needed when | Provides |
+|---------|-------------|----------|
+| `wide_events` | the guest enables `cufflink-fn/wide-events` | fields a guest adds to its run's event and to its log lines, `idle()`, and the run's propagation headers for the outbox rows it enqueues ([wide events](wasm-guide.md#wide-events)) |
+
+Workers are upgraded with the platform, before any module that uses
+`wide-events` is deployed: a worker links the host functions of its own
+release, and the deploy check reads only the platform's features.
 
 ## Changes in v0.33.0
 

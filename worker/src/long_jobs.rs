@@ -467,6 +467,7 @@ impl LongJobs {
                     cancel: Some(lost.clone()),
                     class: Class::Background,
                     admission: None,
+                    event: Some(running.event().clone()),
                 },
             )
             .await;

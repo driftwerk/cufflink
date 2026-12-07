@@ -6,6 +6,8 @@ use super::clock::FakeClock;
 use super::config::ConfigMap;
 use super::db::{PgHost, PgOptions, PgRole, TestDb};
 use super::error::TestHostError;
+#[cfg(feature = "wide-events")]
+use super::event::EventRecorder;
 #[cfg(feature = "ext-call")]
 use super::ext::MockExtensions;
 use super::http::MockHttp;
@@ -42,6 +44,9 @@ pub struct TestHost {
     pub services: MockServiceCalls,
     #[cfg(feature = "ext-call")]
     pub ext: MockExtensions,
+    /// Each call's run: the fields and lines its handler added.
+    #[cfg(feature = "wide-events")]
+    pub events: EventRecorder,
     tenant: String,
     service: String,
     error_key: String,
@@ -216,6 +221,8 @@ impl<'a> TestHostBuilder<'a> {
             ext: self
                 .extensions
                 .map_or_else(MockExtensions::new, MockExtensions::declaring),
+            #[cfg(feature = "wide-events")]
+            events: EventRecorder::new(),
             storage,
             clock,
             tenant: self.tenant,
@@ -314,6 +321,10 @@ impl TestHost {
             sql_parse: Some(Rc::new(super::sql_parse::PgQueryParser)),
             #[cfg(not(feature = "sql-parse"))]
             sql_parse: None,
+            #[cfg(feature = "wide-events")]
+            event: Some(Rc::new(self.events.clone())),
+            #[cfg(not(feature = "wide-events"))]
+            event: None,
             tenant: self.tenant.clone(),
         }
     }
@@ -330,7 +341,10 @@ impl TestHost {
     /// Run a handler on `request`, as one invocation, once the posture
     /// the request's route declares admits its principal; otherwise the
     /// platform's refusal, as it answers one without running the handler.
+    /// With `wide-events`, each call is a run of its own in `events`.
     pub fn call(&self, handler: impl FnOnce(Request) -> Response, request: Request) -> Response {
+        #[cfg(feature = "wide-events")]
+        let _run = self.events.begin();
         posture::refused(&request, &self.error_key).unwrap_or_else(|| self.run(|| handler(request)))
     }
 
@@ -436,6 +450,37 @@ mod tests {
         assert!(unwound.is_err());
         assert_eq!(context::tenant(), "");
         assert_eq!(outer.running.get(), 0);
+    }
+
+    #[cfg(feature = "wide-events")]
+    #[test]
+    fn each_call_is_a_run_of_its_own() {
+        use crate::event;
+        use crate::testing::RecordedValue;
+        let host = host();
+        let take = |_: Request| {
+            event::set("loan.id", "l-1");
+            event::error_code("loan_overdue");
+            Response::json(&json!(event::run_headers()))
+        };
+        let response = host.call(take, host.request().build().expect("request"));
+        host.run(|| event::set("loan.id", "outside"));
+        let run = host.events.last();
+        assert_eq!(
+            response.json_as::<serde_json::Value>().expect("json"),
+            json!([["X-Request-Id", run.request_id]])
+        );
+        assert_eq!(
+            run.fields.get("loan.id"),
+            Some(&RecordedValue::Str("l-1".into()))
+        );
+        assert_eq!(run.error_code.as_deref(), Some("loan_overdue"));
+        host.call(
+            |_| Response::empty(),
+            host.request().build().expect("request"),
+        );
+        assert_eq!(host.events.runs().len(), 2);
+        assert!(host.events.last().fields.is_empty());
     }
 
     #[test]

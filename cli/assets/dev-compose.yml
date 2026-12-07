@@ -115,7 +115,7 @@ services:
       S3_BUCKET: cufflink
       CUFFLINK_DEV_BOOTSTRAP: tenant={{tenant}},realm={{realm}},key_file=/run/cufflink/{{key_file}},runner_key_file=/run/cufflink/ext-runner/{{runner_key_file}}
       CUFFLINK_EXTENSIONS: "{{extensions}}"
-      RUST_LOG: info,cufflink_platform=debug
+      RUST_LOG: info,cufflink_platform=debug,cufflink::guest=debug
     volumes:
       - ./run:/run/cufflink
     ports:

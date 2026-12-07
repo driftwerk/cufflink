@@ -230,8 +230,40 @@ async fn an_in_process_service_call_carries_its_callers_request_id_over_a_guests
     let caller = w.span(&w.named("caller-svc", "relay"), "route").await;
     let callee = w.span(&w.named("target-svc", "echo"), "route").await;
     assert_eq!(caller.attribute(REQUEST_ID), Some("test-req-2"));
+    let calls = w
+        .capture
+        .log("the caller's run record", |record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.service") == Some("caller-svc")
+        })
+        .await
+        .expect("exported");
+    assert_eq!(calls.attribute("cufflink.service_calls"), Some("1"));
+    assert!(
+        calls
+            .attribute("cufflink.service_call.duration_ms")
+            .and_then(|ms| ms.parse::<f64>().ok())
+            .is_some(),
+        "{calls:?}"
+    );
     assert_eq!(callee.attribute(REQUEST_ID), Some("test-req-2"));
     assert_eq!(callee.trace_id, caller.trace_id);
+
+    let record = w
+        .capture
+        .log("the callee's run record", |record| {
+            record.attribute("cufflink.event") == Some("run")
+                && record.attribute("cufflink.service") == Some("target-svc")
+        })
+        .await
+        .expect("exported");
+    assert_eq!(record.attribute(REQUEST_ID), Some("test-req-2"));
+    assert_eq!(record.attribute("cufflink.handler"), Some("echo"));
+    assert_eq!(
+        record.attribute("cufflink.caller.service"),
+        Some("caller-svc")
+    );
+    assert_eq!(record.span_id, callee.span_id, "the callee's own record");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

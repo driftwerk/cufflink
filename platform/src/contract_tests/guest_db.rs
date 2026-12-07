@@ -85,6 +85,7 @@ async fn legacy_failure_codes_hold_next_to_db_call() {
                 cancel: None,
                 class: crate::wasm_runtime::Class::Background,
                 admission: None,
+                event: None,
             },
         )
         .await

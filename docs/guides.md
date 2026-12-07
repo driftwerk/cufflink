@@ -3781,7 +3781,7 @@ The repository's `docker-compose.yml` is the reference test stack: it brings up 
 Two things to keep in mind if you slim it down:
 
 - The platform reads `KEYCLOAK_URL` / `KEYCLOAK_REALM` / `KEYCLOAK_ISSUER` and `STORAGE_BACKEND` + `S3_*`; without object storage, WASM deploys fail.
-- `RUST_LOG: warn` is fine for CI; the shipped file uses `info,cufflink_platform=debug`.
+- `RUST_LOG: warn` is fine for CI; the shipped file uses `info,cufflink_platform=debug,cufflink::guest=debug`.
 
 ```bash
 # Start test infrastructure
@@ -4904,7 +4904,7 @@ Open Grafana → Explore → select **Tempo** datasource.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | (none) | OTLP HTTP endpoint for traces + logs. Set to `http://otel-collector:4318` in docker-compose |
-| `RUST_LOG` | `info,cufflink_platform=debug` | Log level filter |
+| `RUST_LOG` | `info,cufflink_platform=debug,cufflink::guest=debug` | Log level filter |
 | `OTEL_RESOURCE_ATTRIBUTES` | (none) | Added to what every signal carries; name the environment with `deployment.environment.name=<env>` (`dev` in docker-compose) |
 | `LOKI_URL` | (none) | The Loki `cufflink logs` reads, set on the platform |
 | `LOKI_LABEL_MODEL` | `legacy` | How `cufflink logs` finds a service's lines; `scoped` with the collector and Loki of `infra/monitoring`, as docker-compose sets it ([observability](observability.md#loki_label_model)) |

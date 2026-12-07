@@ -907,6 +907,7 @@ pub(crate) async fn run_handler(
                 cancel: None,
                 class: Class::Background,
                 admission: None,
+                event: Some(run.event.clone()),
             },
         )
         .await

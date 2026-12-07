@@ -1,7 +1,7 @@
 use super::CompiledModule;
 use crate::registry::ServiceIdentity;
 use axum::http::StatusCode;
-use cufflink_telemetry::run::ErrorClass;
+use cufflink_telemetry::run::{ErrorClass, RunEvent};
 use cufflink_telemetry::{Kind, Scope};
 use cufflink_types::delivery::DeliveryControl;
 use std::sync::{Arc, OnceLock};
@@ -81,6 +81,9 @@ pub struct Invocation {
     pub cancel: Option<CancellationToken>,
     pub class: super::Class,
     pub admission: Option<super::Admission>,
+    /// The run the guest's fields, lines and tallies go to: `None` only
+    /// where nothing is a run, which drops what the guest adds.
+    pub event: Option<RunEvent>,
 }
 
 impl Invocation {

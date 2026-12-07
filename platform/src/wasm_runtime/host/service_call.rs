@@ -13,6 +13,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use cufflink_telemetry::run::Call;
 use cufflink_types::host::wait::Wait;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
@@ -651,7 +652,10 @@ pub(super) fn register(
                     let (answered, retaken) = block_on_released(
                         lent,
                         state.waiting(timeout),
-                        call(state, request, timeout, &resolved).instrument(span),
+                        state.tallied(
+                            Call::Service,
+                            call(state, request, timeout, &resolved).instrument(span),
+                        ),
                     )?;
                     caller.data_mut().restore(retaken);
                     answered.map_err(|e| match e {

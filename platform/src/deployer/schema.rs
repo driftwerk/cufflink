@@ -538,17 +538,20 @@ async fn migrate(state: &Arc<AppState>, hook: &Hook<'_>, body: Value) -> Platfor
     );
     let run = Running::new(RunEvent::new(span.clone()));
     record_commit(run.event(), hook.service.commit_hash.as_deref());
-    let ran = crate::router::crud::execute_hook_as(
-        crate::wasm_runtime::InvocationKind::OnMigrate,
-        crate::wasm_runtime::Class::Committed,
-        state,
-        &hook.service,
-        hook.name,
-        body,
-        None,
-        None,
+    let (ran, _) = crate::telemetry::running(
+        Some(run.event().clone()),
+        crate::router::crud::execute_hook_as(
+            crate::wasm_runtime::InvocationKind::OnMigrate,
+            crate::wasm_runtime::Class::Committed,
+            state,
+            &hook.service,
+            hook.name,
+            body,
+            None,
+            None,
+        )
+        .instrument(span),
     )
-    .instrument(span)
     .await;
     let ended = ran.as_ref().map_or_else(
         |error| Ended::errored(error, state.shutdown.hard_deadline_reached()),

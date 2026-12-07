@@ -995,6 +995,9 @@ impl WasmEngine {
                 Some(admission) => admission,
                 None => self.admit(&inv, &cancel).await?,
             };
+            if let Some(event) = &inv.event {
+                event.waited(admission.waited());
+            }
             let in_flight = GaugeGuard::enter(
                 metrics::gauge!("cufflink_wasm_inflight", "kind" => inv.kind.label()),
             );
@@ -1072,6 +1075,7 @@ impl WasmEngine {
                 policies,
                 seat,
                 shutdown: self.shutdown.clone(),
+                event: inv.event.clone(),
             }),
         );
         store.limiter(|host| &mut host.guest_limits);
@@ -1389,6 +1393,7 @@ pub(crate) mod tests {
                 _ => Class::Interactive,
             },
             admission: None,
+            event: None,
         }
     }
 

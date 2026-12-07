@@ -156,7 +156,9 @@ The JSON lines keep their shape: `timestamp`, `level`, `fields`, `target`, `span
 - the `span` and `spans` entries of a span that declares a scope include its `cufflink.*` fields;
 - the lines of a subscription message, a schedule fire or a worker job no longer list the pump's `{"name":"task",…}` entry first in `spans`: the message's span is the first entry.
 
-A [run event](#run-events) is one line of target `cufflink::run` whose fields hold `cufflink.attributes`, the record's attributes as one JSON object.
+A [run event](#run-events) is one line of target `cufflink::run` whose fields hold `cufflink.attributes`, the record's attributes as one JSON object. A guest's lines are of target `cufflink::guest`: `[wasm] <message>` for `log::*`, and the message with its fields as `cufflink.attributes` for `log::*_with` ([fields a guest adds](#fields-a-guest-adds)).
+
+tower-http's `response failed` line, at error with the status and the latency, is written for a 5xx answer only where no run record carries the failure: outside `/svc/` (the platform's API, the runner API, `/health`, `/ready` and `/metrics`) and for `_meta/health`. A 5xx of any other request under `/svc/` is its run's `failed` record alone.
 
 stdout carries everything, whatever is exported. The OTLP log export leaves out the diagnostics of the export path itself (events of `opentelemetry*`, `h2`, `hyper`, `hyper_util`, `reqwest`, `rustls` and `tonic`), which would otherwise be exported by the code they describe.
 
@@ -204,6 +206,16 @@ The record is a log record of target `cufflink::run`, `cufflink_event="run"` in 
 | `cufflink.commit` | `cufflink_commit` | the commit the deployment named; absent when it named none |
 | `cufflink.platform.version` | `cufflink_platform_version` | the binary's release |
 
+What a run did, it tallies, on every kind of run:
+
+| Attribute | Value |
+|-----------|-------|
+| `cufflink.db.calls`, `cufflink.db.duration_ms` | the guest's database calls, and the statements the platform ran for the run (a CRUD route's and its hooks'), and their time |
+| `cufflink.http.calls`, `cufflink.http.duration_ms` | the guest's fetches, each of a `http_fetch_many` counted on its own |
+| `cufflink.service_calls`, `cufflink.service_call.duration_ms` | the guest's service calls |
+| `cufflink.nats.published` | the guest's NATS publishes and requests |
+| `cufflink.wasm.wait_ms` | how long the guest waited for admission before it started |
+
 A count or a time a run tallies is present only when it is not zero. Loki turns every `.` of an attribute's name into `_`, so a query names `cufflink.outcome` as `cufflink_outcome`.
 
 ### HTTP requests
@@ -222,7 +234,6 @@ Every request under `/svc` leaves a record, `_meta/health` excepted. The platfor
 | `cufflink.auth.service_account` | `true` for a service account |
 | `cufflink.caller.service`, `cufflink.caller.delegated` | the calling service of a service call, and `true` when it carries a user's identity |
 | `cufflink.claim.<name>` | each claim the manifest names in `observability.claims`, when the token holds it as a string, a number or a boolean |
-| `cufflink.db.calls`, `cufflink.db.duration_ms` | the statements the platform ran for the request, and their time |
 
 The request span carries the same attributes. A 4xx is `refused` and a 5xx `failed`. A 5xx the platform answered for a fault of its own names that fault's class in `error.type` (`trap`, `deadline_exceeded`, `database`, …), and any other names its status. A client that goes away before the answer leaves a `cancelled` record without a status.
 
@@ -280,6 +291,19 @@ The outcome is read from what the handler did, never from how the delivery is ac
 
 **`on_migrate`.** The hook runs in an `on_migrate` span under the deploy and leaves one record when it ends. One its execution stopped ends as any run that execution stops, in a hook's words (`Hook execution timed out after 30s`). One refused for want of capacity is `failed` with `503`, a fault of the platform's with `internal`, and one the guest answered with anything but a 2xx, or with a 2xx whose body carries a string `error`, is `failed` with the status the deploy answers for it (`401`, `403`, `404`, `422`, and `400` for any other status, a 5xx included) and no message, since the words are the guest's.
 
+### Fields a guest adds
+
+A guest built with `cufflink-fn`'s `wide-events` feature, on a platform that advertises `wide_events`, adds fields of its own to its run's record and root span (`event::set`, `event::extend`), a domain code (`event::error_code`, `cufflink.error.code`, on any outcome), and fields to a line it logs (`log::info_with` and the other levels), under the rules of the [WASM guide](wasm-guide.md#wide-events). They are typed attributes like the platform's, under the guest's own keys (`order.id`, `order_id` in Loki).
+
+| Attribute | Value |
+|-----------|-------|
+| `cufflink.error.code` | the code the guest set |
+| `cufflink.event.dropped` | the guest's fields refused by the key rules and limits |
+| `cufflink.event.truncated` | the guest's string values cut to 256 bytes |
+| `cufflink.idle` | `true` when the guest called `event::idle()` on a run whose record is still written |
+
+A schedule fire, inline or run as a job, whose guest called `event::idle()` and that ended `ok` leaves no record: its span is still exported, and an inline fire is still counted in `cufflink_schedule_runs_total`. An idle fire that fails leaves its `failed` record, with `cufflink.idle`. Every field a guest's call drops, from a run or a line, is counted in `cufflink_guest_event_fields_dropped_total`.
+
 ### Querying
 
 ```logql
@@ -296,7 +320,7 @@ The first finds a tenant's failed runs, the second a service's slow ones, the th
 |---------|---------|--------|---------|
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | platform, worker, web-runner, ext-runner | the collector's OTLP/HTTP address, e.g. `http://otel-collector:4318` | unset: nothing is exported |
 | `OTEL_RESOURCE_ATTRIBUTES` | the same four | `key=value,…`; name the environment with `deployment.environment.name=<env>` | unset |
-| `RUST_LOG` | the same four | a `tracing` filter | `info,cufflink_<component>=debug` (`info,cufflink_platform=debug`, …) |
+| `RUST_LOG` | the same four | a `tracing` filter | `info,cufflink_<component>=debug`; the platform's also keeps a guest's debug lines (`info,cufflink_platform=debug,cufflink::guest=debug`) |
 | `CUFFLINK_REQUEST_ID_INBOUND` | platform | `keep`, `mint` ([the request id](#the-request-id)); read without regard to case or surrounding spaces, and any other value stops the platform at start | `keep` |
 | `LOKI_URL` | platform | the Loki that [`cufflink logs`](#logs-cufflink-logs) reads | unset: the command is refused |
 | `LOKI_LABEL_MODEL` | platform | `legacy`, `scoped` ([below](#loki_label_model)) | `legacy` |
@@ -598,6 +622,7 @@ Histogram buckets: `*_seconds` metrics use 5 ms, 10 ms, 25 ms, 50 ms, 100 ms, 25
 | `cufflink_strict_route_matches_total` | counter | `result` (`matched`, `document`, `passthrough`, `no_route`, `method_not_allowed`) | Strict-routing decisions; `document` is a path under a [public document](openapi.md#public-documents)'s mount |
 | `cufflink_request_body_rejected_total` | counter | `reason` (`too_large`, `multipart`) | Custom-route bodies refused: over the route's limit, or not the multipart form the route takes |
 | `cufflink_guest_response_v2_total` | counter | `body` (`empty`, `json`, `bytes`, `s3`, `sse`) | Response-v2 envelopes rendered |
+| `cufflink_guest_event_fields_dropped_total` | counter | `tenant`, `service`, `reason` (`syntax`, `reserved`, `collision`, `count`, `bytes`, `value`, `not_json`, `no_run`) | Fields a guest set on its run or a line that were dropped ([fields a guest adds](#fields-a-guest-adds)) |
 | `cufflink_guest_header_dropped_total` | counter | `name` | Response headers a guest set that the platform owns, dropped. `name` is the header, or `proxy-` or `access-control-` for those prefixes, so a guest cannot mint labels |
 | `cufflink_s3_stream_bytes_total` | counter | — | Bytes of stored objects streamed to clients by `s3_object` responses |
 | `cufflink_sse_streams_active` | gauge | — | Event streams open, CRUD and bridged |

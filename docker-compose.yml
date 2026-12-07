@@ -117,7 +117,7 @@ services:
       KEYCLOAK_ISSUER: http://localhost:8180
       PLATFORM_HOST: 0.0.0.0
       PLATFORM_PORT: 8080
-      RUST_LOG: info,cufflink_platform=debug
+      RUST_LOG: info,cufflink_platform=debug,cufflink::guest=debug
       STORAGE_BACKEND: s3
       S3_ENDPOINT: http://rustfs:9000
       S3_REGION: us-east-1

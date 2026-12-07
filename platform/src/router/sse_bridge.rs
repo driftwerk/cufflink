@@ -598,10 +598,13 @@ impl Delivery {
         let identity = reducer.service.identity();
         let span = reduction_span(&identity, &reducer.handler, message);
         let run = reduction_run(&span);
-        let reduction = reducer
-            .reduce(&identity, &self.state, message)
-            .instrument(span.clone())
-            .await;
+        let (reduction, _) = crate::telemetry::running(
+            Some(run.event().clone()),
+            reducer
+                .reduce(&identity, &self.state, message)
+                .instrument(span.clone()),
+        )
+        .await;
         let Reduced {
             events,
             hold,

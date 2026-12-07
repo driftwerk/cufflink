@@ -7,6 +7,7 @@ use cufflink_pgcodec::session as pg_session;
 use cufflink_pgcodec::statement::rows_as_json;
 pub(crate) use cufflink_pgcodec::statement::{controls_transaction, requires_autocommit};
 pub(crate) use cufflink_pgcodec::tx::statement_timeout_for;
+use cufflink_telemetry::run::Call;
 use serde_json::json;
 use std::collections::HashSet;
 use std::ops::AsyncFnOnce;
@@ -227,21 +228,25 @@ async fn on_guest_session_until<T, E: From<DbCallError>>(
     unread: impl FnOnce() -> bool,
     work: impl AsyncFnOnce(&mut Session, Duration) -> Result<T, E>,
 ) -> Result<T, E> {
-    let mut session = state
-        .app_state
-        .tenant_sessions
-        .acquire(&state.identity, Purpose::Guest, None)
+    state
+        .tallied(Call::Db, async {
+            let mut session = state
+                .app_state
+                .tenant_sessions
+                .acquire(&state.identity, Purpose::Guest, None)
+                .await
+                .map_err(|e| DbCallError(e.to_string()))?;
+            let ended = session
+                .stop()
+                .stopping(&state.cancel, work(&mut session, state.remaining_budget()))
+                .await;
+            match unread() {
+                true => session.discard(),
+                false => session.release(&state.cancel),
+            }
+            ended
+        })
         .await
-        .map_err(|e| DbCallError(e.to_string()))?;
-    let ended = session
-        .stop()
-        .stopping(&state.cancel, work(&mut session, state.remaining_budget()))
-        .await;
-    match unread() {
-        true => session.discard(),
-        false => session.release(&state.cancel),
-    }
-    ended
 }
 
 fn pooler_refused(state: &HostState, sql: &str) -> bool {

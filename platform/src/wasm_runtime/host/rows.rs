@@ -33,6 +33,7 @@ struct State<'a> {
     order: Option<ColumnOrder>,
     columns: Vec<Column>,
     first: bool,
+    returned: usize,
     stopped: Option<Stopped>,
 }
 
@@ -59,9 +60,15 @@ impl<'a> RowText<'a> {
                 order: None,
                 columns: Vec::new(),
                 first: true,
+                returned: 0,
                 stopped: None,
             }),
         }
+    }
+
+    /// How many rows the statement returned.
+    pub fn returned(&self) -> usize {
+        self.lock().returned
     }
 
     pub fn stop(&self) -> Option<Stopped> {
@@ -118,6 +125,7 @@ impl RowSink for RowText<'_> {
             Shape::V2 => columns_v2(columns),
         };
         state.first = true;
+        state.returned = 0;
         state.stopped = state.text.push(self.opening()).err().map(Stopped::Refused);
     }
 
@@ -127,6 +135,7 @@ impl RowSink for RowText<'_> {
             text,
             order,
             first,
+            returned,
             stopped,
             ..
         } = &mut *state;
@@ -162,6 +171,7 @@ impl RowSink for RowText<'_> {
                 *stopped = Some(stop);
                 return flow;
             }
+            *returned += 1;
         }
         Flow::More
     }

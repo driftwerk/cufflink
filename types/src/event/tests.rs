@@ -240,6 +240,15 @@ fn a_body_that_is_not_an_object_or_is_too_long_is_dropped_whole() {
 }
 
 #[test]
+fn a_refused_call_counts_once_and_sets_nothing() {
+    let mut fields = run();
+    fields.set("order.id", Value::I64(7)).expect("set");
+    assert_eq!(fields.refuse(Dropped::Bytes), [Dropped::Bytes]);
+    assert_eq!(fields.dropped(), 1);
+    assert_eq!(set_keys(&fields), ["order.id"]);
+}
+
+#[test]
 fn one_call_reports_each_dropped_entry_by_reason() {
     let mut fields = run();
     let dropped = fields.apply(&body(json!({
@@ -355,4 +364,16 @@ fn a_body_of_exactly_the_limit_is_read() {
     let mut fields = run();
     assert_eq!(fields.apply(&exact), []);
     assert_eq!(fields.truncated(), 1);
+}
+
+#[test]
+fn a_call_outside_any_run_drops_each_entry_or_the_body_as_one() {
+    assert_eq!(
+        unrun_count(&body(json!({"order.id": "o-1", "order.total": 2.5}))),
+        2
+    );
+    assert_eq!(unrun_count(&body(json!({}))), 0);
+    assert_eq!(unrun_count(b"not json"), 1);
+    assert_eq!(unrun_count(&body(json!(["order.id"]))), 1);
+    assert_eq!(unrun_count(&vec![b' '; MAX_BODY_BYTES + 1]), 1);
 }

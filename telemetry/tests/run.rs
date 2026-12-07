@@ -1,7 +1,8 @@
 mod support;
 
 use cufflink_telemetry::run::{
-    Call, ErrorClass, Failure, RunEnd, RunEvent, Settled, ATTRIBUTES, GUEST_TARGET, TARGET,
+    guest_line, Call, ErrorClass, Failure, RunEnd, RunEvent, Settled, ATTRIBUTES, GUEST_TARGET,
+    TARGET,
 };
 use cufflink_telemetry::scope::REQUEST_ID;
 use cufflink_telemetry::{scopable_span, scoped_span, Kind, Scope};
@@ -463,6 +464,59 @@ fn a_structured_guest_line_is_exported_with_typed_attributes() {
     .into_iter()
     .for_each(|(name, expected)| {
         assert_eq!(attribute_of(typed, name), expected.as_ref(), "{name}")
+    });
+}
+
+#[test]
+fn a_guest_line_carries_its_fields_typed_at_its_level() {
+    let exported = exported_by(|| {
+        let _root = subscription().entered();
+        let mut fields = cufflink_types::event::Fields::new(Allowance::Line);
+        fields
+            .set("order.id", GuestValue::Str("o-1".into()))
+            .expect("set");
+        fields.set("order.lines", GuestValue::I64(3)).expect("set");
+        fields
+            .set("order.total", GuestValue::F64(2.5))
+            .expect("set");
+        fields
+            .set("order.rush", GuestValue::Bool(true))
+            .expect("set");
+        [Level::ERROR, Level::WARN, Level::INFO, Level::DEBUG]
+            .into_iter()
+            .for_each(|level| guest_line(level, &format!("{level} line"), &fields));
+    });
+
+    [
+        ("ERROR line", Severity::Error),
+        ("WARN line", Severity::Warn),
+        ("INFO line", Severity::Info),
+        ("DEBUG line", Severity::Debug),
+    ]
+    .into_iter()
+    .for_each(|(message, severity)| {
+        let line = exported.log(message);
+        assert_eq!(line.severity_number(), Some(severity), "{message}");
+        assert_eq!(
+            line.target().map(|target| target.as_ref()),
+            Some(GUEST_TARGET)
+        );
+        [
+            ("order.id", text("o-1")),
+            ("order.lines", Some(AnyValue::Int(3))),
+            ("order.total", Some(AnyValue::Double(2.5))),
+            ("order.rush", Some(AnyValue::Boolean(true))),
+            (REQUEST_ID, text("req-2")),
+            (ATTRIBUTES, None),
+        ]
+        .into_iter()
+        .for_each(|(name, expected)| {
+            assert_eq!(
+                attribute_of(line, name),
+                expected.as_ref(),
+                "{message}: {name}"
+            )
+        });
     });
 }
 

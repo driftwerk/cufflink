@@ -116,8 +116,8 @@ pub fn init(component: Component, resource: &[(&'static str, String)]) -> eyre::
     opentelemetry::global::set_text_map_propagator(
         opentelemetry_sdk::propagation::TraceContextPropagator::new(),
     );
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| default_filter(&component.service_name()).into());
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| default_filter(component).into());
     let (spans, logs) = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
         .ok()
         .map(|_| otlp_exporters())
@@ -148,8 +148,17 @@ pub fn init(component: Component, resource: &[(&'static str, String)]) -> eyre::
     Ok(())
 }
 
-fn default_filter(service_name: &str) -> String {
-    format!("info,{}=debug", service_name.replace('-', "_"))
+/// `info`, and `debug` for the binary's own crate. The platform's guest
+/// lines keep the `debug` they had under its crate before they took a
+/// target of their own.
+fn default_filter(component: Component) -> String {
+    let own = component.service_name().replace('-', "_");
+    match component {
+        Component::Platform => format!("info,{own}=debug,{}=debug", run::GUEST_TARGET),
+        Component::Worker | Component::WebRunner | Component::ExtRunner => {
+            format!("info,{own}=debug")
+        }
+    }
 }
 
 pub fn resource(component: Component, extra: &[(&'static str, String)]) -> Resource {
@@ -322,12 +331,16 @@ mod tests {
     #[test]
     fn default_filter_names_the_binary_crate() {
         assert_eq!(
-            default_filter("cufflink-platform"),
-            "info,cufflink_platform=debug"
+            default_filter(Component::Platform),
+            "info,cufflink_platform=debug,cufflink::guest=debug"
         );
         assert_eq!(
-            default_filter("cufflink-worker"),
+            default_filter(Component::Worker),
             "info,cufflink_worker=debug"
+        );
+        assert_eq!(
+            default_filter(Component::WebRunner),
+            "info,cufflink_web_runner=debug"
         );
     }
 

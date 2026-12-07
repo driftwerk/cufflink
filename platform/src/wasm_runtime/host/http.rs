@@ -10,6 +10,7 @@ use crate::egress::{
 use crate::policy::PolicySet;
 use crate::telemetry::GuestId;
 use crate::wasm_runtime::budget::{Capacity, ChargedJson, ChargedJsonError, Hold, Refused};
+use cufflink_telemetry::run::Call;
 use cufflink_types::host::http::{
     FetchRequestV2, FetchResponseV2, HttpErrorEnvelope, HttpErrorKind, MultipartPart,
 };
@@ -127,12 +128,13 @@ pub(super) fn register(
             let remaining = caller.data().remaining_budget();
             let egress = caller.data().guest_egress();
             let cancel = caller.data().cancel.clone();
+            let event = caller.data().event().cloned();
             let item_bytes = fetch_reservation(egress.max_response_bytes());
             caller.data_mut().clear_host_response();
             let mut hold = caller.data().hold();
 
             let result = block_on_within(budget_cap(remaining), &cancel, async {
-                let egress = &egress;
+                let (egress, event) = (&egress, event.as_ref());
                 let fetches = items.into_iter().map(|item| {
                     let mut held = parsed.sibling();
                     let timeout = clamp_to_budget(
@@ -143,10 +145,12 @@ pub(super) fn register(
                     async move {
                         held.grow(item_bytes).map_err(Refused::Budget)?;
                         let body = item.body.map(String::into_bytes);
-                        let result = match egress
-                            .fetch(&item.method, item.url, &item.headers, body, timeout)
-                            .await
-                        {
+                        let fetched = crate::telemetry::tallied_on(
+                            event,
+                            Call::Http,
+                            egress.fetch(&item.method, item.url, &item.headers, body, timeout),
+                        );
+                        let result = match fetched.await {
                             Ok(response) => {
                                 held_at(&mut held, ChargedJson::measure(&response))
                                     .map_err(Refused::Budget)?;
@@ -286,10 +290,14 @@ fn http_fetch_host(
     );
 
     let egress = caller.data().guest_egress();
+    let state = caller.data();
     let result = block_on_within(
         timeout,
-        &caller.data().cancel,
-        egress.fetch(&method, url, &headers, body, timeout),
+        &state.cancel,
+        state.tallied(
+            Call::Http,
+            egress.fetch(&method, url, &headers, body, timeout),
+        ),
     )
     .map(|response| response.to_string());
 
@@ -566,7 +574,7 @@ fn fetch_v2(
     let (answered, retaken) = block_on_released(
         lent,
         state.waiting(timeout),
-        state.guest_egress().fetch_v2(plan, &limits),
+        state.tallied(Call::Http, state.guest_egress().fetch_v2(plan, &limits)),
     )?;
     Ok((
         answered.map_err(|e| ended(e, |waited| error(HttpErrorKind::Timeout, waited))),

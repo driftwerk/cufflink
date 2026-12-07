@@ -550,19 +550,46 @@ impl RunFacts {
     }
 }
 
+fn encoded(attributes: impl Iterator<Item = (String, serde_json::Value)>) -> String {
+    serde_json::Value::Object(attributes.collect()).to_string()
+}
+
 fn emit(root: &Span, level: Level, body: &str, attributes: &[KeyValue]) {
-    let attributes = serde_json::Value::Object(
+    let attributes = encoded(
         attributes
             .iter()
-            .map(|kv| (kv.key.to_string(), json(&kv.value)))
-            .collect(),
-    )
-    .to_string();
+            .map(|kv| (kv.key.to_string(), json(&kv.value))),
+    );
     let attributes = attributes.as_str();
     if level == Level::ERROR {
         tracing::error!(target: TARGET, parent: root, { cufflink.attributes = attributes }, "{body}");
     } else {
         tracing::info!(target: TARGET, parent: root, { cufflink.attributes = attributes }, "{body}");
+    }
+}
+
+/// Logs a guest's line with the fields it carries, target
+/// [`GUEST_TARGET`], in the current span.
+pub fn guest_line(level: Level, message: &str, fields: &Fields) {
+    let attributes = encoded(
+        fields
+            .iter()
+            .map(|(key, value)| (key.to_owned(), json(&guest_value(value)))),
+    );
+    let attributes = attributes.as_str();
+    match level {
+        Level::ERROR => {
+            tracing::error!(target: GUEST_TARGET, { cufflink.attributes = attributes }, "{message}")
+        }
+        Level::WARN => {
+            tracing::warn!(target: GUEST_TARGET, { cufflink.attributes = attributes }, "{message}")
+        }
+        Level::INFO => {
+            tracing::info!(target: GUEST_TARGET, { cufflink.attributes = attributes }, "{message}")
+        }
+        Level::DEBUG | Level::TRACE => {
+            tracing::debug!(target: GUEST_TARGET, { cufflink.attributes = attributes }, "{message}")
+        }
     }
 }
 

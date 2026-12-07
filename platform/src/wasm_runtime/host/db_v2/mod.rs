@@ -19,6 +19,7 @@ use cufflink_pgcodec::tx::{
     savepoint_sql, savepoints_after, transaction_control_refused, unknown_savepoint,
     valid_savepoint, Next, Outcome, Phase, SavepointOp, SlotOp,
 };
+use cufflink_telemetry::run::Call;
 use cufflink_types::db::{DbError, DbErrorKind, DbRequest, DbResponse, Isolation, Param};
 use session::{TxEnd, TxSlot};
 use std::collections::HashSet;
@@ -73,15 +74,21 @@ fn handle(state: &mut HostState, request: DbRequest) -> i32 {
         deadline: state.deadline,
         cancel: &state.cancel,
     };
-    let reply = block_on(call_into(&mut state.db, &target, request, &rows));
-    let finished = match reply {
-        Reply::Response(response) => Err(response),
-        Reply::Rendered => rows.finish().map_err(|stopped| {
+    let answer = block_on(crate::telemetry::tallied_on(
+        state.event.as_ref(),
+        Call::Db,
+        call_into(&mut state.db, &target, request, rows),
+    ));
+    let finished = match answer {
+        Answer::Rows(text) => Ok(text),
+        Answer::Response(response) => Err(response),
+        Answer::Failed(error) => Err(DbResponse::Failed(error)),
+        Answer::Stopped(stopped) => {
             if let Stopped::Refused(refused) = stopped {
                 state.guest_limits.host_refused(refused);
             }
-            DbResponse::Failed(stopped.error())
-        }),
+            Err(DbResponse::Failed(stopped.error()))
+        }
     };
     match finished {
         Ok(text) => {
@@ -136,6 +143,23 @@ pub(crate) enum Reply {
     Rendered,
 }
 
+enum Answer {
+    Rows(String),
+    Response(DbResponse),
+    Stopped(Stopped),
+    Failed(DbError),
+}
+
+impl Answer {
+    fn failure(&self) -> Option<DbErrorKind> {
+        match self {
+            Self::Rows(_) | Self::Response(_) => None,
+            Self::Stopped(stopped) => Some(stopped.error().kind),
+            Self::Failed(error) => Some(error.kind),
+        }
+    }
+}
+
 #[doc(hidden)]
 pub async fn call(
     session: &mut DbSession,
@@ -145,16 +169,13 @@ pub async fn call(
 ) -> DbResponse {
     let mut hold = Hold::none();
     let rows = RowText::v2(&mut hold, caps, "db_call");
-    match call_into(session, target, request, &rows).await {
-        Reply::Response(response) => response,
-        Reply::Rendered => rows
-            .finish()
-            .map_err(|stopped| stopped.error())
-            .and_then(|text| {
-                serde_json::from_str(&text)
-                    .map_err(|e| DbError::new(DbErrorKind::Protocol, e.to_string()))
-            })
-            .unwrap_or_else(DbResponse::Failed),
+    match call_into(session, target, request, rows).await {
+        Answer::Rows(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
+            DbResponse::Failed(DbError::new(DbErrorKind::Protocol, e.to_string()))
+        }),
+        Answer::Response(response) => response,
+        Answer::Failed(error) => DbResponse::Failed(error),
+        Answer::Stopped(stopped) => DbResponse::Failed(stopped.error()),
     }
 }
 
@@ -162,19 +183,39 @@ async fn call_into(
     session: &mut DbSession,
     target: &DbTarget<'_>,
     request: DbRequest,
-    rows: &RowText<'_>,
-) -> Reply {
+    rows: RowText<'_>,
+) -> Answer {
     let op = request.op();
     let started = Instant::now();
-    let result = dispatch(session, target, request, rows)
-        .instrument(tracing::info_span!(
-            "db",
-            otel.name = %format!("db.v2.{op}"),
-            otel.kind = "client",
-        ))
+    let span = tracing::info_span!(
+        "db",
+        otel.name = %format!("db.v2.{op}"),
+        otel.kind = "client",
+        db.system.name = "postgresql",
+        db.operation.name = op,
+        db.response.returned_rows = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    );
+    let result = dispatch(session, target, request, &rows)
+        .instrument(span.clone())
         .await;
-    record(op, started, result.as_ref().err().map(|e| e.kind));
-    result.unwrap_or_else(|error| Reply::Response(DbResponse::Failed(error)))
+    let answer = match result {
+        Ok(Reply::Rendered) => {
+            let returned = rows.returned();
+            rows.finish().map_or_else(Answer::Stopped, |text| {
+                span.record("db.response.returned_rows", returned);
+                Answer::Rows(text)
+            })
+        }
+        Ok(Reply::Response(response)) => Answer::Response(response),
+        Err(error) => Answer::Failed(error),
+    };
+    let failure = answer.failure();
+    if let Some(kind) = failure {
+        span.record("error.type", kind.as_str());
+    }
+    record(op, started, failure);
+    answer
 }
 
 fn record(op: &'static str, started: Instant, failure: Option<DbErrorKind>) {

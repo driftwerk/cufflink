@@ -129,6 +129,11 @@ const GUESTS: &[Guest] = &[
         features: &[],
     },
     Guest {
+        name: "events",
+        source: "events",
+        features: &["wide-events", "db-v2", "util-v2"],
+    },
+    Guest {
         name: "library-example",
         source: "library_example",
         features: &[

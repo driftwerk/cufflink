@@ -60,6 +60,7 @@ pub const SQL_PARSE: &str = "sql_parse";
 pub const WEB_RELEASES: &str = "web_releases";
 pub const WEB_BUNDLE_PARTS: &str = "web_bundle_parts";
 pub const PUBLIC_DOCS: &str = "public_docs";
+pub const WIDE_EVENTS: &str = "wide_events";
 
 impl ServiceManifest {
     /// Features this manifest's declared shape requires, sorted and

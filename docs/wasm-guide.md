@@ -23,9 +23,10 @@ Versions this guide describes: `cufflink-fn` 0.29.x, `cufflink` (SDK) 0.13.x, `c
 11. [CRUD Lifecycle Hooks](#crud-lifecycle-hooks)
 12. [NATS Subscriptions](#nats-subscriptions)
 13. [Long-Running Jobs](#long-running-jobs)
-14. [Building & Deploying](#building--deploying)
-15. [Testing](#testing)
-16. [API Reference](#api-reference)
+14. [Wide Events](#wide-events)
+15. [Building & Deploying](#building--deploying)
+16. [Testing](#testing)
+17. [API Reference](#api-reference)
 
 ---
 
@@ -1787,6 +1788,60 @@ A job that fails for good is dead-lettered to `CUFFLINK_DLQ` (see `cufflink dlq`
 
 ---
 
+## Wide Events
+
+Every run of a handler (a request, a message, a schedule fire, a job) ends in one [run record](observability.md#run-events), and its root span carries the same fields. With the `wide-events` feature (a platform with `wide_events`), a handler adds what it knows to that record:
+
+```rust
+use cufflink_fn::prelude::*;
+
+handler!(confirm_order, |req: Request| {
+    let order_id = req.body()["order_id"].as_str().unwrap_or_default().to_string();
+    event::set("order.id", order_id.as_str());
+    event::extend(&[("order.total", total.into()), ("order.lines", lines.len().into())]);
+    if closed {
+        event::error_code("order_closed");
+        return Response::error_message(422, "order closed");
+    }
+    log::info_with("order confirmed", &[("order.id", order_id.as_str().into())]);
+    Response::json(&json!({"ok": true}))
+});
+```
+
+- `event::set(key, value)` sets one field; setting it again replaces it. `event::extend` sets many in one host call. A value is a string, an integer, a float or a bool.
+- `event::error_code(code)` sets the run's domain code, `cufflink.error.code`, 1–64 bytes of `[a-z0-9_.]`, on any outcome.
+- `log::error_with`, `warn_with`, `info_with` and `debug_with` log a line that carries fields, at most 16 of them and 4 KiB. The plain `log::*` are unchanged.
+- **Keys** are 1–64 bytes of `[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*`: namespace them (`order.id`, `order.status.from`). The platform's prefixes (`cufflink.`, `http.`, `user.`, `db.`, `error.`, `request.`, …) and `level`, `severity`, `message` and `body` are refused, and so is a key whose Loki name (its dots turned into `_`) is one of the platform's or another key's: `user_id` and `request_id` always, `order_id` after `order.id`. `event::check_key` is the rule, for a test of your key constants.
+- **Limits per run:** 48 keys and 4 KiB of values; a string is cut to 256 bytes. A call's body past 16 KiB is dropped whole.
+- None of these calls can fail. What breaks a rule is dropped, counted on the record (`cufflink.event.dropped`, `cufflink.event.truncated`) and in `cufflink_guest_event_fields_dropped_total`, and the handler goes on. Record ids, codes and amounts, never personal data.
+
+**Idle runs.** A schedule that found nothing to do calls `event::idle()`. A fire that is idle and ends well leaves no record; one that fails still does, with `cufflink.idle`, and so does any other kind of run.
+
+**Outbox rows you enqueue yourself.** `event::run_headers()` answers the run's `traceparent`, `tracestate` and `X-Request-Id` as `[name, value]` pairs. Pass them as the `headers` of the rows you enqueue with `_cufflink.outbox_enqueue_own` ([outbox](outbox.md#enqueueing-from-a-guest)), so their consumers run under the same request id and trace:
+
+```rust
+let headers = json!(event::run_headers().into_iter().map(|(name, value)| [name, value]).collect::<Vec<_>>());
+sql::transaction(|tx| {
+    tx.query(
+        "SELECT _cufflink.outbox_enqueue_own(
+             ARRAY['event'], ARRAY[$1::text], ARRAY[$2::bytea], ARRAY[$3::jsonb], ARRAY[$4::text::uuid])",
+        &params![subject, payload_bytes, headers, msg_id],
+    )
+})?;
+```
+
+**In tests**, the test host's `events` records each `host.call` as one run under the platform's rules ([Testing services](testing.md#what-the-host-holds)):
+
+```rust
+let run = host.events.last();
+assert_eq!(run.fields["order.id"], RecordedValue::Str(order_id.to_string()));
+assert_eq!(run.error_code.as_deref(), Some("order_closed"));
+```
+
+Outside the platform and the test host every call is a no-op and `run_headers()` is empty.
+
+---
+
 ## Building & Deploying
 
 `cufflink deploy` is the only supported way to ship a WASM service. Under the hood it:
@@ -2313,7 +2368,7 @@ handler!(create_order, |req: Request| {
 | `log::info(msg)` | INFO | Log info |
 | `log::debug(msg)` | DEBUG | Log debug output |
 
-Messages appear in the platform (or worker) logs prefixed with `[wasm]`.
+Messages appear in the platform (or worker) logs prefixed with `[wasm]`, target `cufflink::guest`. With the `wide-events` feature, `log::error_with(msg, fields)` and the other `*_with` functions log `msg` with fields ([wide events](#wide-events)).
 
 ### migrate module
 
