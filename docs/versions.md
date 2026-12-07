@@ -1547,8 +1547,10 @@ metric keeps its name, labels and values, and one counter is added,
   the verified caller, the run's tallies and the deployment's commit. It
   is logged at `info`, or at `error` when the run failed. A service whose
   CRUD requests logged nothing before writes one record, about 1.2 KiB over
-  OTLP, for each request; a schedule run whose guest calls `event::idle()`
-  writes none.
+  OTLP, for each request. A schedule run whose guest calls `event::idle()`
+  writes none when it ends `ok`, logged no warning or error and had none of
+  its fields dropped; any other idle run, one that fails included, still
+  writes its record, with `cufflink_idle`.
 - **Removed lines.** Five lines are no longer logged. A query or an alert
   on one of them stops matching; each has a replacement on the run's
   record:
@@ -1623,9 +1625,10 @@ emits no job records and ignores `X-Request-Id`. Before upgrading, move
 every query and alert on the five removed lines to the run records, rename
 `cufflink_platform::wasm_runtime::host::log` to `cufflink::guest` in every
 `RUST_LOG`, and check that the ids an edge in front of the platform sets
-are well formed, or they will be replaced. Move TraceQL from
-`http.method` to `http.request.method` before the minor release after this
-one removes it.
+are well formed, or they will be replaced. Move TraceQL on request spans
+from `span.http.method` to `span.http.request.method` before the minor
+release after this one removes it; the `http.fetch` spans of a guest's
+fetches keep `http.method`.
 
 Rolling a platform back from the next release to v0.41.3 needs every
 service built with `wide-events` rolled back first
