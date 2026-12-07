@@ -369,7 +369,7 @@ Migration `V8__tenant_buckets.sql` adds the `tenant_buckets` table.
 |---------|-------------|----------|
 | `db_role_declarations` | a `Cufflink.toml` declares `[environments.<env>.db_role]`; never demanded by a manifest | a deploy that carries the service's own database role and its password, and binds it under the deploy lock once the tenant's `declared_roles` admits it and the role passes the declaration checks ([declaring a role](db-roles-and-secrets.md#declaring-a-role-with-the-service), [design](design-notes/declared-db-role-bindings.md)) |
 
-## Features added in v0.42.0
+## Features added in the next release
 
 | Feature | Needed when | Provides |
 |---------|-------------|----------|

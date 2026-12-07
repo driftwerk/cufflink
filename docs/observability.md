@@ -158,7 +158,7 @@ The JSON lines keep their shape: `timestamp`, `level`, `fields`, `target`, `span
 
 A [run event](#run-events) is one line of target `cufflink::run` whose fields hold `cufflink.attributes`, the record's attributes as one JSON object. A guest's lines are of target `cufflink::guest`: `[wasm] <message>` for `log::*`, and the message with its fields as `cufflink.attributes` for `log::*_with` ([fields a guest adds](#fields-a-guest-adds)).
 
-tower-http's `response failed` line, at error with the status and the latency, is written for a 5xx answer only where no run record carries the failure: outside `/svc/` (the platform's API, the runner API, `/health`, `/ready` and `/metrics`) and for `_meta/health`. A 5xx of any other request under `/svc/` is its run's `failed` record alone. A body that fails mid-stream is logged on every path.
+tower-http's `response failed` line, at error with the status and the latency, is written for a 5xx answer only where no run record carries the failure: outside `/svc/` (the platform's API, the runner API, `/health`, `/ready` and `/metrics`) and for `_meta/health`. A 5xx of any other request under `/svc/` is its run's `failed` record alone.
 
 stdout carries everything, whatever is exported. The OTLP log export leaves out the diagnostics of the export path itself (events of `opentelemetry*`, `h2`, `hyper`, `hyper_util`, `reqwest`, `rustls` and `tonic`), which would otherwise be exported by the code they describe.
 

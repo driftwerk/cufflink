@@ -80,7 +80,7 @@ changed a fact, the row says what the code does now.
 | Guest lines run inside the `wasm_handler` span, which carries the scope; the `[wasm]` lines therefore carry `cufflink.*` and the trace | `platform/src/wasm_runtime/mod.rs:1026-1032`, `telemetry/src/scope.rs:156-200` |
 | An OTLP log record is stamped with the scope and the trace and span ids by `ScopeLogProcessor`, from a thread-local `EventScope` the `ScopeLayer` sets around each event. Records of the targets `cufflink::run` and `cufflink::guest` are built by the `ScopeLayer` itself (2.4) | `telemetry/src/scope/layer.rs:85-170`, `322-340`, `telemetry/src/scope/logs.rs` |
 | The request span holds `http.method`, `url.path` and `otel.status_code`, and the scope's `request.id` (7.2). It is renamed `{tenant}/{service}/{leaf}`, or `{tenant}/{leaf}` for a scope that names no service (`_jobs`), once a handler resolves it. `http.request.method` and `http.response.status_code` are set by the run's `finish`, or by `record_response` on a request that leaves no record (8) | `platform/src/telemetry.rs:153-196` |
-| `TraceLayer` opens the request span and records nothing on it (`on_response(())`). It keeps tower-http's other defaults: `on_request` and `on_eos` log at debug, which the default filter drops, and `on_failure` logs `response failed` at error, with the status and the latency. Its classifier (`Unrecorded`, PR 6) counts no 5xx answer as a failure on a path that leaves a run record (`middleware::run::emits`), so the line is written for a 5xx outside `/svc/` and for `_meta/health`, and for a body or stream error on any path (section 3) | `platform/src/app/layers.rs` |
+| `TraceLayer` opens the request span and records nothing on it (`on_response(())`). It keeps tower-http's other defaults: `on_request` and `on_eos` log at debug, which the default filter drops, and `on_failure` logs `response failed` at error, with the status and the latency. Its classifier (`Unrecorded`, PR 6) counts no 5xx answer as a failure on a path that leaves a run record (`middleware::run::emits`), so the line is written for a 5xx outside `/svc/` and for `_meta/health` (section 3) | `platform/src/app/layers.rs` |
 | Every request under `/svc/` but `_meta/health` leaves one `cufflink::run` record (section 4). The custom route's `Executing WASM handler '<h>'` line is gone | `platform/src/middleware/run.rs` |
 | Every run table 2.1 says emits (a subscription message, an inline schedule fire, a worker job, a failed or stopped reduction, an `on_migrate` run) leaves one `cufflink::run` record, through one guard, `runs::Running` (2.4). The `Executing WASM <kind> handler`, `completed:`, `Schedule … failed`, `Subscription handler error` and `A fire's job is enqueued` lines are gone (6.2) | `platform/src/runs.rs` |
 | `PlatformError::into_response` calls `report`, which logs `Database error: {:?}` (`Database`, and `DatabaseOp` at 5xx), `Pool error: {:?}` and, for `Eyre`, `Internal error: {:?}` at error. The `Debug` of a Postgres error can hold row values | `platform/src/errors.rs:98-100`, `185-198` |
@@ -658,8 +658,7 @@ A record is about 1.2 KiB in OTLP with no guest fields, and up to about
   record (`middleware::run::emits`), so a 5xx of `_meta/health`, which
   leaves none, keeps its line. It keeps the line for a 5xx outside `/svc/`
   (the management and runner APIs, `/health`, `/ready`, `/metrics`), and
-  for a body or stream error on any path, and tests both
-  (`app::layers::tests`).
+  tests both (`app::layers::tests`).
 
 A service whose traffic is mostly idle schedules writes far fewer records.
 A service with many CRUD requests, which logged nothing before, writes one
