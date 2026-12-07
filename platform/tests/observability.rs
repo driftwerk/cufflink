@@ -1,7 +1,7 @@
 use cufflink_testkit as common;
 
 use common::guest::SAID;
-use common::monitoring::{self, Query, Source};
+use common::monitoring::{self, Dashboard, Query, Source};
 use common::{infra, ChildProcess, PlatformProcess, Tenant, TestDb};
 use cufflink_test_guests::Profile;
 use serde_json::{json, Value};
@@ -1084,6 +1084,55 @@ async fn the_dashboards_ask_what_their_datasources_accept(w: &World, tenant: &De
     );
 }
 
+async fn the_runs_panel_shows_a_refused_run_under_its_service(w: &World, tenant: &Deployed) {
+    let missing = format!(
+        "/svc/{}/{NOTES}/items/{}",
+        tenant.slug(),
+        uuid::Uuid::new_v4()
+    );
+    let (status, _) = w.platform.api_get(&tenant.tenant, &missing).await;
+    assert_eq!(status, 404, "an item nobody created");
+
+    let dashboards = monitoring::dashboards().expect("the dashboards parse");
+    let runs = dashboards
+        .iter()
+        .flat_map(Dashboard::panels)
+        .find(|panel| panel["title"] == "Runs")
+        .and_then(|panel| panel["targets"][0]["expr"].as_str())
+        .expect("the Runs panel");
+    let asked = filled(
+        &Query {
+            source: Source::Loki,
+            text: runs.to_string(),
+        },
+        tenant,
+    );
+    let shown = w
+        .shown(
+            "the refused run on the Runs panel",
+            w.loki("query_range"),
+            &[("query", asked.as_str())],
+            |answer| {
+                let series: BTreeSet<_> = answer["data"]["result"]
+                    .as_array()?
+                    .iter()
+                    .map(|series| {
+                        ["service_name", "cufflink_outcome"]
+                            .map(|name| series["metric"][name].as_str().map(str::to_string))
+                    })
+                    .collect();
+                Some(series).filter(|series| !series.is_empty())
+            },
+        )
+        .await;
+    assert_eq!(
+        shown,
+        BTreeSet::from([[NOTES, "refused"].map(|value| Some(value.to_string()))]),
+        "the 404 alone, every other run of {} having done its work",
+        tenant.slug()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cf10_a_tenants_telemetry_is_found_under_its_service_and_nowhere_else() {
     let Some(w) = world().await else {
@@ -1099,4 +1148,5 @@ async fn cf10_a_tenants_telemetry_is_found_under_its_service_and_nowhere_else() 
     what_belongs_to_no_service_stays_the_binarys(&w).await;
     a_runners_collector_pins_whatever_it_is_sent(&w, &w.acme).await;
     the_dashboards_ask_what_their_datasources_accept(&w, &w.acme).await;
+    the_runs_panel_shows_a_refused_run_under_its_service(&w, &w.acme).await;
 }

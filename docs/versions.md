@@ -618,6 +618,18 @@ Rolling a platform back from v0.41.3 to v0.41.2:
 | `WASM_WAIT_RELEASE` | Nothing: v0.41.2 reads the same values |
 | The database | Nothing: v0.41.3 has no migration |
 
+Rolling a platform back from the next release to v0.41.3:
+
+| What the next release changed | Before rolling the platform back |
+|-------------------------------|----------------------------------|
+| Services that enable `cufflink-fn/wide-events` (`cufflink services list --features` names them, as `wide_events`) | **Roll each back first, to a version without it.** v0.41.3 has none of the host functions such a module imports, so it cannot instantiate it. Such a service cannot be deployed there (422, naming the feature) |
+| Run records and the removed lines | Nothing to undo: v0.41.3 writes no run records and logs the five removed lines, and tower-http's `response failed` line under `/svc`, again. Keep the queries and alerts of both kinds while replicas of both releases run |
+| `RUST_LOG` directives naming `cufflink::guest` | Name `cufflink_platform::wasm_runtime::host::log` beside it: v0.41.3 logs a guest's lines under that target again |
+| `CUFFLINK_REQUEST_ID_INBOUND` | Nothing: v0.41.3 ignores it and keeps any incoming `X-Request-Id` |
+| Messages and outbox rows that carry `X-Request-Id` | Nothing: v0.41.3 ignores the header, and its relay publishes a stored row's headers as they are |
+| Manifests that name `observability.claims` | Nothing must be done first: v0.41.3 drops the key it does not know and records no claims. Redeploy such a service once the platform is back, if it was deployed or had its module re-uploaded on v0.41.3, which stores the version without the key |
+| The database | Nothing: the next release has no migration |
+
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
 and v0.40.5 receives that upload whole again before it writes it, holding
@@ -1511,6 +1523,113 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in the next release
+
+Every run of a handler leaves one structured record, its run event, with
+the same fields on its root span, and one request id follows a request
+from its first hop to its last consumer ([run events](observability.md#run-events),
+[the request id](observability.md#the-request-id)). A guest built with
+`cufflink-fn`'s `wide-events` feature adds fields of its own, on a platform
+that advertises `wide_events`
+([features](#features-added-in-the-next-release), [wide events](wasm-guide.md#wide-events)).
+Neither the platform database nor a tenant's gains a migration. Every
+metric keeps its name, labels and values, and one counter is added,
+`cufflink_guest_event_fields_dropped_total`.
+
+- **One record per run.** A request under `/svc` (`_meta/health`
+  excepted), a message its handler ran, a schedule fire, a worker's job, a
+  failed or stopped reduction and an `on_migrate` hook each end in one log
+  record of target `cufflink::run`, `cufflink_event="run"` in Loki. It
+  carries the scope, the route and status or the subject and delivery, the
+  duration, the outcome (`ok`, `refused`, `failed` or `cancelled`, in
+  `cufflink_outcome`), the error's class (`error_type`), the request id,
+  the verified caller, the run's tallies and the deployment's commit. It
+  is logged at `info`, or at `error` when the run failed. A service whose
+  CRUD requests logged nothing before writes one record, about 1.2 KiB over
+  OTLP, for each request; a schedule run whose guest calls `event::idle()`
+  writes none.
+- **Removed lines.** Five lines are no longer logged. A query or an alert
+  on one of them stops matching; each has a replacement on the run's
+  record:
+
+  | Removed line | Read instead |
+  |--------------|--------------|
+  | `Executing WASM handler '<h>'`, of a custom route | `{service_name="<service>"} \| cufflink_event="run" \| cufflink_handler="<h>"` |
+  | `Executing WASM <kind> handler '<h>'` and `WASM <kind> handler '<h>' completed: <preview>`, of a subscription message and an inline fire | the same query. The answer's preview (`response_preview`) is not recorded: the record holds the status the guest answered, `cufflink_answered_status` |
+  | `Schedule '<name>' failed: <reason>` | `{service_name="<service>"} \| cufflink_event="run" \| cufflink_outcome="failed" \| cufflink_schedule_name="<name>"` |
+  | `Subscription handler error for <subject>: <reason>` | `{service_name="<service>"} \| cufflink_event="run" \| cufflink_outcome="failed" \| messaging_destination_name="<subject>"` |
+  | `A fire's job is enqueued` | the job's record on the worker, which carries `cufflink_schedule_name` and `cufflink_job_id` |
+
+  A failed record's reason is `error_type` and `cufflink_error_message`.
+  tower-http's `response failed` line is no longer logged for a 5xx under
+  `/svc` that leaves a record, whose `failed` record carries the same
+  status and duration. It is still logged outside `/svc` and for
+  `_meta/health` ([stdout](observability.md#stdout)).
+- **`RUST_LOG`.** A guest's lines move from the target
+  `cufflink_platform::wasm_runtime::host::log` to `cufflink::guest`: a
+  directive naming the old target no longer matches them. The platform's
+  default filter names `cufflink::guest=debug`, so a guest's debug lines
+  are kept as before. `cufflink::run=off` turns the run records off and
+  keeps the span attributes.
+- **Spans.** A request span gains `http.request.method` (`_OTHER` for a
+  method outside the known ones) and `http.route`, and carries
+  `http.response.status_code` once. Its `http.method` is **deprecated**: it
+  is kept in this release and removed in the next minor release, so move a
+  TraceQL query or alert from `span.http.method` to
+  `span.http.request.method` now. `url.path` stays. The canonical
+  dashboards name neither. The run's root span carries every attribute of
+  its record, every span and record under a run carries `request.id`, and
+  the `db.v2.*` spans gain `db.system.name`, `db.operation.name`,
+  `db.response.returned_rows` for a read and `error.type` on a failure.
+- **The inbound request id.** An incoming `X-Request-Id` is kept only when
+  it is 1 to 64 bytes of `A-Z`, `a-z`, `0-9`, `.`, `_`, `:` and `-`; any
+  other value, which was kept before, is replaced by a new UUID, and the
+  response echoes the new id. `CUFFLINK_REQUEST_ID_INBOUND=mint` (default
+  `keep`) mints an id for every request but an authentic service call's,
+  for a platform that faces clients with no edge setting one
+  ([the request id](observability.md#the-request-id)).
+- **The outbound request id.** Every message the platform publishes, and
+  every outbox row it writes, carries `X-Request-Id` beside `traceparent`:
+  a consumer or a recorded transcript that compares a message's headers
+  exactly sees one more header, as it already sees `Nats-Msg-Id`. A
+  guest's own `X-Request-Id` is dropped from its publishes and service
+  calls and kept on its fetches. A guest that enqueues outbox rows in its
+  own transaction passes `event::run_headers()` as their headers to carry
+  the id ([wide events](wasm-guide.md#wide-events)). A message from an older
+  platform, or a row written before the upgrade, carries none, and its
+  consumer mints one.
+- **The resource** gains `service.instance.id`, the host's name
+  (`HOSTNAME`). Loki's own defaults make it a stream label; the canonical
+  `loki-config.yaml` keeps it structured metadata, and a Loki of your own
+  should too ([the process](observability.md#the-process)).
+- **The caller's claims.** A manifest may name, in `observability.claims`,
+  up to 8 token claims a run records as `cufflink.claim.<name>`; the
+  `service!` macro and the deploy refuse a claim that identifies a person
+  ([what a run records of its caller](building-on-cufflink.md#what-a-run-records-of-its-caller)).
+  A manifest without `observability` is byte for byte what it was, and so
+  is its hash.
+- **The canonical dashboards.** Tenant services gains the panel "Runs",
+  the tenant's failed and refused runs a second by service and outcome,
+  read from the run records ([dashboards](observability.md#dashboards)).
+  A deployment that vendors `infra/monitoring/` takes it with the release's
+  copy.
+
+**Upgrading (operators):** upgrade every worker with the platform, before
+any module built with `wide-events` is deployed: a worker links the host
+functions of its own release and the deploy check reads only the
+platform's features, so an older worker cannot instantiate such a module,
+emits no job records and ignores `X-Request-Id`. Before upgrading, move
+every query and alert on the five removed lines to the run records, rename
+`cufflink_platform::wasm_runtime::host::log` to `cufflink::guest` in every
+`RUST_LOG`, and check that the ids an edge in front of the platform sets
+are well formed, or they will be replaced. Move TraceQL from
+`http.method` to `http.request.method` before the minor release after this
+one removes it.
+
+Rolling a platform back from the next release to v0.41.3 needs every
+service built with `wide-events` rolled back first
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.41.3
 
