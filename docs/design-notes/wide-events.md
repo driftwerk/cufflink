@@ -482,8 +482,9 @@ pub enum Settled {
   `failed` with `error.type=internal` and `cufflink.error.message` "the
   platform panicked during the run". HTTP's `Finishing` holds a
   `Running`, so a request, a message, a fire, a job, a reduction and an
-  `on_migrate` run (held across the hook's await, with no `catch_unwind`)
-  all take this one path. `Running::ended(Ended)` marks the end of the
+  `on_migrate` run (held across the hook's await; the deploy job's
+  `catch_unwind` (`deployer/job.rs`) catches the panic only after
+  `Running`'s `Drop` has recorded it) all take this one path. `Running::ended(Ended)` marks the end of the
   handler's work and hands over to an `Ending`, which the delivery's
   settlement finishes; an `Ending` dropped first, a panic's drop included,
   is finished as `Settlement::Settled`, since its handler had already
@@ -614,8 +615,9 @@ platform cannot tell them apart from the parameters.
   error: WASM trap: unreachable"`), and `Hook …` for `on_migrate`; an
   overload that reached a reduction or `on_migrate` as
   `PlatformError::RetryLater` keeps `retry_later`'s text (2.3). A
-  failure a worker answered, which carries no execution error, keeps its
-  own text (`"WASM worker execution timed out"`). A 5xx the guest
+  worker's failure, which carries no execution error, keeps the platform's
+  text for it (`"WASM worker error: …"`, or `"WASM worker execution timed
+  out"` when the worker did not answer in time). A 5xx the guest
   answered, an answer the platform cannot read as an answer, and a
   platform handler's failure carry no message.
 - It is never a `Debug` of a driver error, and never a guest's body.
@@ -979,9 +981,10 @@ they carry its `request.id`:
   For a job whose payload does not parse or whose deployment cannot be read
   or is unknown, it is the only line, since such a job leaves no record; a
   job whose identity does not match also logs the mismatch warning. For
-  any other job, it repeats what its `failed` record says. A job a shutdown
-  stops logs `Async WASM job interrupted by shutdown (<error>); handing it
-  back` at info instead;
+  any other job it repeats what its record says, except one put off for
+  capacity, which leaves no record until its deliveries run out. A job a
+  shutdown stops logs `Async WASM job interrupted by shutdown (<error>);
+  handing it back` at info instead;
 - `Invalid JSON in event: <error>`, at warn, beside the `refused` record
   of a message whose payload is not JSON;
 - `Event-stream reducer failed; message dropped` and `Event stream closed:
@@ -1239,7 +1242,7 @@ constants (5.4), and `RUST_LOG` already turns `cufflink::run` and
   - `worker/src/main.rs`: only a job that reached its handler is a run.
   - `router/sse_bridge.rs`: a reduction the platform stopped ends as any
     run it stops, and one whose request the budget has no room for is
-    refused for capacity.
+    failed for capacity.
   - `deployer/schema.rs`: an `on_migrate` hook that failed names what
     stopped it, never the guest's words.
 - **The HTTP guard** (PR 4): a dropped request future finishes `cancelled`
