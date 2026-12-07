@@ -1,7 +1,7 @@
 # Wide events: one structured event per handler run
 
-Accepted. Issue #140. PRs 1–4 and 6 of section 13 are merged (#145, #142,
-#147, #148, #157); this note describes what they built, and the rest as
+Accepted. Issue #140. PRs 1–6 of section 13 are merged (#145, #142, #147,
+#148, #149, #157); this note describes what they built, and the rest as
 designed.
 
 A handler run leaves no single record of what happened today. The status
