@@ -292,7 +292,9 @@ cufflink rollback                        # revert to the previous version
   tables/columns. Target an environment from `Cufflink.toml` with `--env <name>`.
   `cufflink build --bundle <file>` builds the same thing into one file and sends nothing;
   `cufflink deploy --bundle <file>` deploys that file with no sources
-  ([bundles](deployment.md#bundles)).
+  ([bundles](deployment.md#bundles)). A bundle carries a WASM or CRUD service, or a `Web`
+  app built with the build-time values `Cufflink.toml` declares for `--env`, which a deploy
+  to an environment with other values refuses ([web apps](deployment.md#web-apps)).
 - **Rollback / versions:** `cufflink rollback [--version N | --commit <sha>]`, `cufflink deployments list`,
   `cufflink deployments prune --keep N`.
 

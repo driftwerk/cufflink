@@ -623,13 +623,37 @@ fn resolve_secret_refs(
     Ok(out)
 }
 
-pub fn resolve_local_envs(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Selection<'a> {
+    All,
+    Only(&'a std::collections::BTreeSet<String>),
+}
+
+impl Selection<'_> {
+    fn of(self, entries: &HashMap<String, String>) -> HashMap<String, String> {
+        entries
+            .iter()
+            .filter(|(name, _)| match self {
+                Self::All => true,
+                Self::Only(names) => names.contains(*name),
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+}
+
+pub(crate) fn resolve_local_envs(
     project: &ProjectConfig,
     env_name: &str,
+    selection: Selection<'_>,
 ) -> eyre::Result<HashMap<String, String>> {
     let env = project.get_env(env_name)?;
-    let mut out = env.config.clone();
-    out.extend(resolve_secret_refs(project, env_name, &env.secrets)?);
+    let mut out = selection.of(&env.config);
+    out.extend(resolve_secret_refs(
+        project,
+        env_name,
+        &selection.of(&env.secrets),
+    )?);
     Ok(out)
 }
 
@@ -660,6 +684,7 @@ mod tests {
         let project = ProjectConfig {
             service: Default::default(),
             environments: HashMap::new(),
+            web: Default::default(),
             project_dir,
         };
         (tmp, project)
@@ -1314,7 +1339,7 @@ mod tests {
             env_with(&[("NEXT_PUBLIC_API_URL", "https://api.example")], &[]),
         );
 
-        let envs = resolve_local_envs(&project, "staging").unwrap();
+        let envs = resolve_local_envs(&project, "staging", Selection::All).unwrap();
         assert_eq!(
             envs.get("NEXT_PUBLIC_API_URL").map(String::as_str),
             Some("https://api.example")
@@ -1332,7 +1357,7 @@ mod tests {
             ),
         );
 
-        let envs = resolve_local_envs(&project, "staging").unwrap();
+        let envs = resolve_local_envs(&project, "staging", Selection::All).unwrap();
         assert_eq!(
             envs.get("NEXT_PUBLIC_GOOGLE_MAPS_API_KEY")
                 .map(String::as_str),
@@ -1354,7 +1379,7 @@ mod tests {
             ),
         );
 
-        let envs = resolve_local_envs(&project, "staging").unwrap();
+        let envs = resolve_local_envs(&project, "staging", Selection::All).unwrap();
         assert_eq!(envs.len(), 3);
         assert_eq!(envs["NEXT_PUBLIC_API_URL"], "https://api.example");
         assert_eq!(envs["NEXT_PUBLIC_GOOGLE_MAPS_API_KEY"], "AIzaSyTEST");
@@ -1369,7 +1394,7 @@ mod tests {
             env_with(&[], &[("MISSING_VAR", "missing:secret")]),
         );
 
-        let err = resolve_local_envs(&project, "staging").unwrap_err();
+        let err = resolve_local_envs(&project, "staging", Selection::All).unwrap_err();
         assert!(err.to_string().contains("missing:secret"));
         assert!(err.to_string().contains("staging"));
     }
@@ -1378,7 +1403,40 @@ mod tests {
     fn errors_for_unknown_environment() {
         let (_tmp, project) = make_project_with_vault("staging");
 
-        let err = resolve_local_envs(&project, "nope").unwrap_err();
+        let err = resolve_local_envs(&project, "nope", Selection::All).unwrap_err();
         assert!(err.to_string().contains("nope"));
+    }
+
+    #[test]
+    fn a_selection_resolves_only_the_names_it_holds_and_opens_no_vault_for_none() {
+        let (tmp, mut project) = make_project_with_vault("staging");
+        std::fs::remove_dir_all(tmp.path().join("secrets")).expect("no vault");
+        project.environments.insert(
+            "staging".to_string(),
+            env_with(
+                &[
+                    ("NEXT_PUBLIC_API_URL", "https://api.example.com"),
+                    ("NEXT_PUBLIC_SITE_NAME", "Site"),
+                ],
+                &[("NEXT_PUBLIC_MAPS_KEY", "maps:key")],
+            ),
+        );
+        let only = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+
+        let named = only(&["NEXT_PUBLIC_API_URL", "UNDECLARED"]);
+        assert_eq!(
+            resolve_local_envs(&project, "staging", Selection::Only(&named)).expect("no vault"),
+            HashMap::from([(
+                "NEXT_PUBLIC_API_URL".to_string(),
+                "https://api.example.com".to_string()
+            )])
+        );
+        let with_secret = only(&["NEXT_PUBLIC_MAPS_KEY"]);
+        assert!(
+            resolve_local_envs(&project, "staging", Selection::Only(&with_secret))
+                .expect_err("the vault is needed")
+                .to_string()
+                .starts_with("Secrets vault not found")
+        );
     }
 }

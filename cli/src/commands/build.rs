@@ -1,5 +1,9 @@
 use crate::bundle::{Bundle, File};
+use crate::project_config::ProjectConfig;
+use crate::web_bundle::{self, Record, SkippedScripts, Written};
+use cufflink_types::ARTIFACT_BODY_LIMIT;
 use std::path::Path;
+use std::time::SystemTime;
 
 fn made_ready(path: &Path) -> eyre::Result<()> {
     let unwritable = |why: String| eyre::eyre!("Cannot write the bundle {}: {why}", path.display());
@@ -27,18 +31,86 @@ fn report(path: &Path, bundle: &Bundle, file: &File) -> Vec<String> {
     ]
 }
 
+fn web_report(path: &Path, record: &Record, written: &Written) -> Vec<String> {
+    std::iter::once(format!(
+        "Wrote {} ({} bytes, {}% of the {} the platform takes in one bundle)",
+        path.display(),
+        written.size,
+        written.size * 100 / ARTIFACT_BODY_LIMIT as u64,
+        ARTIFACT_BODY_LIMIT
+    ))
+    .chain([
+        format!(
+            "  Service:   {} (mode: {})",
+            record.service,
+            record.mode.as_str()
+        ),
+        format!(
+            "  Commit:    {}",
+            record.commit_hash.as_deref().unwrap_or("none")
+        ),
+    ])
+    .chain(record.lines("this shell"))
+    .chain([
+        format!(
+            "  Entries:   {} (extracts to {} bytes)",
+            written.entries, written.extracted_bytes
+        ),
+        format!("  SHA-256:   {}", written.sha256),
+    ])
+    .collect()
+}
+
 const NO_COMMIT: &str = "warning: the bundle names no commit (this is not a git checkout, and \
                          no --commit-hash was given): a deploy of it reports none, and \
                          `cufflink rollback --commit` cannot find it";
 
-pub fn bundle(path: &Path, commit_hash: Option<String>) -> eyre::Result<()> {
-    made_ready(path)?;
-    let bundle = super::deploy::bundle_of_sources(commit_hash)?;
-    let file = bundle.write(path)?;
-    report(path, &bundle, &file)
-        .iter()
-        .for_each(|line| println!("{line}"));
-    if bundle.commit_hash.is_none() {
+pub fn bundle(
+    path: &Path,
+    commit_hash: Option<String>,
+    skipped: SkippedScripts,
+    env: Option<&str>,
+) -> eyre::Result<()> {
+    let project = ProjectConfig::find_and_load()?;
+    let web = project
+        .as_ref()
+        .and_then(|project| project.service.mode.as_deref())
+        == Some("web");
+    if !web {
+        web_bundle::outside_web(skipped)?;
+    }
+    let commit_hash = commit_hash.or_else(super::deploy::detect_git_commit_hash);
+    let (lines, commit) = match web {
+        true => {
+            let mtime = web_bundle::entry_time(
+                std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
+                SystemTime::now(),
+            )?;
+            let app = web_bundle::App::read(project.as_ref(), std::env::current_dir()?)?;
+            app.packs_none_of(path)
+                .map_err(|why| web_bundle::Purpose::Bundle.refused(path, why))?;
+            made_ready(path)?;
+            let values = web_bundle::build_values(project.as_ref(), env, None)?;
+            let sources = web_bundle::Sources {
+                app: &app,
+                commit: commit_hash.as_deref(),
+                values,
+                checks: app.checked(skipped)?,
+                purpose: web_bundle::Purpose::Bundle,
+                mtime,
+            };
+            let (record, written) = web_bundle::of_sources(sources, path)?;
+            (web_report(path, &record, &written), record.commit_hash)
+        }
+        false => {
+            made_ready(path)?;
+            let bundle = super::deploy::bundle_of_sources(commit_hash)?;
+            let file = bundle.write(path)?;
+            (report(path, &bundle, &file), bundle.commit_hash)
+        }
+    };
+    lines.iter().for_each(|line| println!("{line}"));
+    if commit.is_none() {
         eprintln!("{NO_COMMIT}");
     }
     Ok(())
@@ -121,5 +193,42 @@ mod tests {
                 "Cannot write the bundle {}: its directory cannot be made (",
                 under_a_file.display()
             )));
+    }
+
+    #[test]
+    fn a_web_build_says_what_it_wrote_its_share_of_the_upload_limit_and_its_record() {
+        let mut record = crate::web_bundle::testing::record(
+            "site",
+            "staging",
+            &[("NEXT_PUBLIC_API_URL", "https://api.example.com")],
+        );
+        record.checks.ran = vec![crate::web_bundle::WebScript::Lint];
+        let written = Written {
+            size: ARTIFACT_BODY_LIMIT as u64 / 4,
+            sha256: "9e8d7c".into(),
+            entries: 18204,
+            extracted_bytes: 712418560,
+            left_out: Vec::new(),
+        };
+        let lines = web_report(Path::new("out/site.bundle"), &record, &written);
+        assert_eq!(
+            lines,
+            [
+                "Wrote out/site.bundle (65536000 bytes, 25% of the 262144000 the platform takes \
+                 in one bundle)"
+                    .to_string(),
+                "  Service:   site (mode: web)".to_string(),
+                "  Commit:    4f2a9c1".to_string(),
+                format!("  Build env: {}", record.build_env.line()),
+                "  Checks:    lint passed".to_string(),
+                "  Entries:   18204 (extracts to 712418560 bytes)".to_string(),
+                "  SHA-256:   9e8d7c".to_string(),
+            ]
+        );
+        record.build_env.inherited = ["NEXT_PUBLIC_DEBUG".to_string()].into();
+        assert_eq!(
+            web_report(Path::new("out/site.bundle"), &record, &written)[4],
+            "  Inherited: NEXT_PUBLIC_DEBUG (from this shell; not compared)"
+        );
     }
 }

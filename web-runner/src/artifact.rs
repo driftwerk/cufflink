@@ -223,6 +223,8 @@ pub(crate) mod tests {
             CAPS,
         );
         extracted.expect("extracted");
+        let record = std::fs::read(root.path().join("app/.cufflink/bundle.json")).expect("record");
+        assert!(record.starts_with(br#"{"web_bundle":1,"service":"site","mode":"web""#));
 
         let module = format!("lib/{}.js", "c".repeat(100));
         let dep = "node_modules/.pnpm/dep@1.0.0/node_modules";
@@ -255,6 +257,8 @@ pub(crate) mod tests {
             ]
         }))
         .chain([
+            (".cufflink".to_owned(), None),
+            file(".cufflink/bundle.json".into(), &record),
             file(".next/BUILD_ID".into(), b"build-1"),
             file(format!("{dep}/dep/index.js"), b"require('pkg');\n"),
             file("node_modules/next/package.json".into(), b"{}"),
@@ -463,6 +467,31 @@ pub(crate) mod tests {
             .install("svc v1", tarball(&build), &target, None)
             .await
             .expect("a Next.js build");
+        assert!(target.join(".next/BUILD_ID").is_file());
+    }
+
+    #[tokio::test]
+    async fn an_archive_that_begins_with_its_record_installs() {
+        let record = r#"{"web_bundle":1,"service":"site","mode":"web"}"#;
+        let root = TempDir::new().expect("temp dir");
+        let target = root.path().join("site");
+        ArtifactStore::new(CAPS)
+            .install(
+                "site v1",
+                tarball(&[
+                    (".cufflink/bundle.json", record),
+                    (".next/BUILD_ID", "build-1"),
+                    ("node_modules/next/package.json", "{}"),
+                ]),
+                &target,
+                None,
+            )
+            .await
+            .expect("a Next.js build whose first entry is its record");
+        assert_eq!(
+            std::fs::read_to_string(target.join(".cufflink/bundle.json")).expect("record"),
+            record
+        );
         assert!(target.join(".next/BUILD_ID").is_file());
     }
 

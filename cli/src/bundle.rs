@@ -1,8 +1,9 @@
 use crate::digest::sha256_hex;
-use cufflink_types::ServiceMode;
+use crate::web_bundle::{is_archive, Record};
+use cufflink_types::{ServiceMode, ARTIFACT_BODY_LIMIT};
 use flate2::{bufread::GzDecoder, Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
@@ -56,10 +57,23 @@ fn partial(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_whole<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> eyre::Result<T>,
+) -> eyre::Result<T> {
     let partial = partial(path);
-    std::fs::write(&partial, bytes)
-        .and_then(|()| std::fs::rename(&partial, path))
+    std::fs::File::create(&partial)
+        .map_err(eyre::Report::from)
+        .and_then(|mut file| {
+            let written = write(&mut file)?;
+            file.sync_all()?;
+            Ok(written)
+        })
+        .and_then(|written| {
+            std::fs::rename(&partial, path)
+                .map(|()| written)
+                .map_err(Into::into)
+        })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&partial);
         })
@@ -125,17 +139,54 @@ impl Bundle {
 
     pub(crate) fn write(&self, path: &Path) -> eyre::Result<File> {
         let bytes = self.encoded()?;
-        write_whole(path, &bytes)
+        write_whole(path, |file| Ok(file.write_all(&bytes)?))
             .map_err(|e| eyre::eyre!("Cannot write the bundle {}: {e}", path.display()))?;
         Ok(File::of(&bytes))
     }
+}
 
-    pub(crate) fn read(path: &Path) -> eyre::Result<(Self, File)> {
-        let bytes = std::fs::read(path).map_err(|e| refused(path, e))?;
-        Self::decoded(&bytes)
-            .map(|bundle| (bundle, File::of(&bytes)))
-            .map_err(|why| refused(path, why))
+/// A bundle file, told apart by what its gzip stream begins with: the JSON
+/// of a WASM bundle, or the tar archive of a web app.
+#[derive(Debug)]
+pub(crate) enum Read {
+    Wasm(Bundle, File),
+    Web(Box<Record>, Vec<u8>, File),
+}
+
+impl Read {
+    fn of(bytes: Vec<u8>) -> eyre::Result<Self> {
+        let file = File::of(&bytes);
+        match is_archive(&bytes) {
+            true => {
+                Record::of_archive(&bytes).map(|record| Self::Web(Box::new(record), bytes, file))
+            }
+            false => Bundle::decoded(&bytes).map(|bundle| Self::Wasm(bundle, file)),
+        }
     }
+}
+
+fn within_the_limit(path: &Path) -> eyre::Result<Vec<u8>> {
+    let limit = ARTIFACT_BODY_LIMIT as u64;
+    let too_large = |size: u64| {
+        eyre::eyre!("it is {size} bytes, larger than the {limit} the platform takes in one bundle")
+    };
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(too_large(size));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    match bytes.len() as u64 {
+        read if read > limit => Err(too_large(read)),
+        _ => Ok(bytes),
+    }
+}
+
+pub(crate) fn read(path: &Path) -> eyre::Result<Read> {
+    within_the_limit(path)
+        .and_then(Read::of)
+        .map_err(|why| refused(path, why))
 }
 
 #[cfg(test)]
@@ -190,9 +241,8 @@ mod tests {
             let written = bundle.write(&path).expect("written");
             let bytes = std::fs::read(&path).expect("file");
             assert_eq!(written, File::of(&bytes));
-            assert_eq!(
-                Bundle::read(&path).expect("read"),
-                (bundle, written),
+            assert!(
+                matches!(read(&path).expect("read"), Read::Wasm(read, file) if (&read, &file) == (&bundle, &written)),
                 "what was written, and the digest the write printed"
             );
         }
@@ -299,7 +349,7 @@ mod tests {
             (&[][..], "it is not a whole gzip file"),
         ] {
             std::fs::write(&path, bytes).expect("file");
-            let refused = Bundle::read(&path).expect_err("refused").to_string();
+            let refused = read(&path).expect_err("refused").to_string();
             assert!(
                 refused.starts_with(&format!(
                     "Cannot deploy the bundle {}: {why}",
@@ -310,7 +360,7 @@ mod tests {
         }
         std::fs::write(&path, [whole.as_slice(), b"more"].concat()).expect("file");
         assert_eq!(
-            Bundle::read(&path).expect_err("refused").to_string(),
+            read(&path).expect_err("refused").to_string(),
             format!(
                 "Cannot deploy the bundle {}: it has bytes after its end",
                 path.display()
@@ -318,10 +368,34 @@ mod tests {
             "two files with two digests are never one bundle"
         );
         let missing = dir.path().join("none.bundle");
-        assert!(Bundle::read(&missing)
+        assert!(read(&missing)
             .expect_err("no file")
             .to_string()
             .starts_with(&format!("Cannot deploy the bundle {}: ", missing.display())));
+    }
+
+    #[test]
+    fn a_stream_that_fails_part_way_leaves_no_file_and_keeps_the_one_that_was_there() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("site.bundle");
+        std::fs::write(&path, b"the earlier bundle").expect("file");
+
+        let failed = write_whole(&path, |file| -> eyre::Result<()> {
+            file.write_all(b"half an archive")?;
+            eyre::bail!("node_modules/sock is a socket, which a bundle cannot hold")
+        })
+        .expect_err("failed part way");
+
+        assert_eq!(
+            failed.to_string(),
+            "node_modules/sock is a socket, which a bundle cannot hold"
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, ["site.bundle"], "no partial file is left");
+        assert_eq!(std::fs::read(&path).expect("file"), b"the earlier bundle");
     }
 
     #[test]
@@ -352,5 +426,60 @@ mod tests {
             .to_string()
             .starts_with(&format!("Cannot write the bundle {}: ", nowhere.display())));
         assert!(!nowhere.exists());
+    }
+
+    #[test]
+    fn a_file_above_the_platforms_limit_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("large.bundle");
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(ARTIFACT_BODY_LIMIT as u64 + 1))
+            .expect("a sparse file");
+        assert_eq!(
+            read(&path).expect_err("too large").to_string(),
+            format!(
+                "Cannot deploy the bundle {}: it is {} bytes, larger than the {} the platform \
+                 takes in one bundle",
+                path.display(),
+                ARTIFACT_BODY_LIMIT + 1,
+                ARTIFACT_BODY_LIMIT
+            )
+        );
+    }
+
+    #[test]
+    fn a_bundle_is_recognised_by_what_its_gzip_stream_holds() {
+        let dir = tempfile::tempdir().expect("dir");
+        let wasm = dir.path().join("notes.bundle");
+        bundle().write(&wasm).expect("written");
+        assert!(matches!(read(&wasm).expect("read"), Read::Wasm(..)));
+
+        let record = crate::web_bundle::testing::record("site", "staging", &[]);
+        let (web, written) = crate::web_bundle::testing::bundle(dir.path(), &record);
+        let bytes = std::fs::read(&web).expect("bundle");
+        assert!(matches!(
+            read(&web).expect("read"),
+            Read::Web(read, held, file)
+                if *read == record && held == bytes
+                    && file == File { size: bytes.len(), sha256: written.sha256.clone() }
+        ));
+
+        let other = dir.path().join("other.bundle");
+        std::fs::write(&other, gzip(&json!("a tarball, say"))).expect("file");
+        assert!(read(&other)
+            .expect_err("neither")
+            .to_string()
+            .starts_with(&format!(
+                "Cannot deploy the bundle {}: it is not a bundle (",
+                other.display()
+            )));
+        std::fs::write(&other, &bytes[..bytes.len() - 4]).expect("file");
+        assert!(read(&other)
+            .expect_err("truncated")
+            .to_string()
+            .starts_with(&format!(
+                "Cannot deploy the bundle {}: it is not a whole web bundle (",
+                other.display()
+            )));
     }
 }

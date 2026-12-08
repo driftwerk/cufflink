@@ -1,6 +1,8 @@
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+
+pub(crate) const COMMIT_HASH_VARIABLE: &str = "CUFFLINK_COMMIT_HASH";
 
 #[derive(Debug, Deserialize)]
 pub struct ProjectConfig {
@@ -8,6 +10,8 @@ pub struct ProjectConfig {
     pub service: ServiceConfig,
     #[serde(default)]
     pub environments: HashMap<String, EnvironmentConfig>,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(skip)]
     pub project_dir: PathBuf,
 }
@@ -17,6 +21,29 @@ pub struct ServiceConfig {
     pub name: Option<String>,
     pub mode: Option<String>,
     pub default_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    pub build_env: Option<BTreeSet<String>>,
+}
+
+impl WebConfig {
+    fn refusal(&self) -> Option<String> {
+        self.build_env.iter().flatten().find_map(|name| {
+            let why = if name.is_empty() {
+                "is empty"
+            } else if name.contains(['=', '\0']) {
+                "holds `=` or NUL, as no variable's name can"
+            } else if name == COMMIT_HASH_VARIABLE {
+                "the CLI sets itself, to the commit each web build is of"
+            } else {
+                return None;
+            };
+            Some(format!("[web].build_env lists {name:?}, which {why}"))
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +128,7 @@ impl ProjectConfig {
             .environments
             .iter()
             .find_map(|(env, environment)| environment.handed_to_guest(env))
+            .or_else(|| config.web.refusal())
         {
             eyre::bail!("{}: {refusal}", file.display());
         }
@@ -309,5 +337,47 @@ mod tests {
              password, and [environments.staging.secrets] maps it, which would hand it to the \
              service's code"
         );
+    }
+
+    #[test]
+    fn web_build_env_refuses_unknown_keys_bad_names_and_reserved_names() {
+        let parsed = |web: &str| ProjectConfig::parsed(web, Path::new("/project"));
+        assert_eq!(
+            parsed("[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\"]\n")
+                .expect("a project")
+                .web
+                .build_env,
+            Some(BTreeSet::from(["NEXT_PUBLIC_API_URL".to_string()]))
+        );
+        assert!(parsed("[web]\nbuildenv = []\n")
+            .expect_err("a typo")
+            .to_string()
+            .starts_with("Failed to parse /project/Cufflink.toml: "));
+        for (name, why) in [
+            ("", "is empty"),
+            ("A=B", "holds `=` or NUL, as no variable's name can"),
+            ("A\\u0000", "holds `=` or NUL, as no variable's name can"),
+            (
+                "CUFFLINK_COMMIT_HASH",
+                "the CLI sets itself, to the commit each web build is of",
+            ),
+        ] {
+            let refused = parsed(&format!("[web]\nbuild_env = [\"{name}\"]\n"))
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                refused.starts_with("/project/Cufflink.toml: [web].build_env lists ")
+                    && refused.ends_with(why),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_without_a_web_table_parses_as_before() {
+        let project = ProjectConfig::parsed("[service]\nname = \"site\"\n", Path::new("/"))
+            .expect("a project");
+        assert_eq!(project.web, WebConfig::default());
+        assert_eq!(project.web.build_env, None);
     }
 }

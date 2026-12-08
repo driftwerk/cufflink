@@ -1,14 +1,13 @@
 # Web bundles: build once, deploy the bytes, and say when the checks were skipped
 
 Accepted 2026-11-09, as amended in section 15 (D1 to D7 and the
-corrections after them). #67, the archive writer, is implemented for
-v0.43.0; #61 and D1 to D6 are to be implemented in the follow-up PR, with
-`--bundle`; #66 shipped as `--skip-script` in v0.38.1; the platform's
-record (`web_bundles`) and the `deploy_checks` policy are deferred (D4,
-D7). Covers issues #61 (build once and deploy the artifact), #66 (an
-opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out
-of the artifact). Section 14 holds the questions for the maintainer, each
-with a proposed default. It builds on the web deploy lifecycle design
+corrections after them). #61 and #67 are implemented for v0.43.0 as
+amended in section 15; #66 shipped as `--skip-script` in v0.38.1; the
+platform's record (`web_bundles`) and the `deploy_checks` policy are
+deferred (D4, D7). Covers issues #61 (build once and deploy the artifact),
+#66 (an opt-in flag to skip the in-deploy checks) and #67 (leave
+`.next/cache` out of the artifact). Section 14 holds the questions for the
+maintainer, each with a proposed default. It builds on the web deploy lifecycle design
 (`docs/design-notes/web-deploy-lifecycle.md`, #62, #63, #64), proposed in
 parallel, which owns storage, registration and rollback; section 8 says
 where the two meet.
@@ -1069,8 +1068,9 @@ gains the key's row. `docs/versions.md` gains:
 
 - Preserving symbolic links in bundles, which would shrink pnpm layouts.
 - `--skip-checks` for `cufflink workspace deploy` and `deploy-package`.
-- `--plan`, `--allow-destructive` and the other flags web deploys ignore
-  today; they stay ignored.
+- `--plan`, `--allow-destructive`, `--accept-drift` and `--purge` for a
+  web app. A web app has no schema, so a web deploy refuses them rather
+  than ignoring them.
 - Signing bundles. The hash names the bytes; who built them is the deploy
   key's to say.
 - Deploying a bundle the platform holds by its hash alone, without the

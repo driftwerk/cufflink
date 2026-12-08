@@ -10,6 +10,17 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tar::{EntryType, Header};
 
+mod record;
+mod sources;
+#[cfg(test)]
+pub(crate) mod testing;
+
+pub(crate) use record::{is_archive, Record};
+pub(crate) use sources::{
+    build_values, of_sources, outside_web, App, PlatformConfig, Purpose, Sources,
+};
+pub use sources::{SkippedScripts, WebScript};
+
 pub(crate) const REQUIRED_PACKAGE: &str = "next";
 
 const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
@@ -27,6 +38,7 @@ pub(crate) struct Roots {
     node_modules: PathBuf,
     package_json: PathBuf,
     public: Option<PathBuf>,
+    record: Option<Vec<u8>>,
 }
 
 impl Roots {
@@ -36,7 +48,15 @@ impl Roots {
             node_modules,
             package_json: app.join("package.json"),
             public: Some(app.join("public")).filter(|public| public.exists()),
+            record: None,
         }
+    }
+
+    pub(crate) fn recording(self, record: &Record) -> eyre::Result<Self> {
+        Ok(Self {
+            record: Some(record.encoded()?),
+            ..self
+        })
     }
 
     fn named(&self) -> impl Iterator<Item = (&'static str, &Path)> {
@@ -50,9 +70,27 @@ impl Roots {
         .filter_map(|(name, path)| path.map(|path| (name, path.as_path())))
     }
 
+    /// Refuses a bundle path the archive would pack: the bundle would be
+    /// packed into itself, or an older one at that path into the new one.
+    pub(crate) fn outside(&self, path: &Path) -> eyre::Result<()> {
+        let absolute = std::path::absolute(path)?;
+        let written = absolute
+            .parent()
+            .map(resolved)
+            .zip(absolute.file_name())
+            .map_or_else(|| absolute.clone(), |(dir, name)| dir.join(name));
+        self.named()
+            .find(|(_, root)| written.starts_with(resolved(root)))
+            .map_or(Ok(()), |(name, _)| {
+                Err(eyre::eyre!(
+                    "it would be written into {name}, which the bundle packs: write it elsewhere"
+                ))
+            })
+    }
+
     fn next_build_present(&self) -> eyre::Result<()> {
         [
-            (self.next.join("BUILD_ID"), ".next/BUILD_ID"),
+            (self.next.join("BUILD_ID"), BUILD_ID),
             (
                 self.node_modules.join(REQUIRED_PACKAGE),
                 "node_modules/next",
@@ -60,12 +98,24 @@ impl Roots {
         ]
         .into_iter()
         .find(|(path, _)| !path.exists())
-        .map_or(Ok(()), |(_, name)| {
-            Err(eyre::eyre!(
-                "{name} is missing, and the runner starts only a Next.js build"
-            ))
-        })
+        .map_or(Ok(()), |(_, name)| Err(not_a_next_build(name)))
     }
+}
+
+fn resolved(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            fs::canonicalize(ancestor)
+                .ok()
+                .zip(path.strip_prefix(ancestor).ok())
+        })
+        .map_or_else(|| path.to_path_buf(), |(real, rest)| real.join(rest))
+}
+
+const BUILD_ID: &str = ".next/BUILD_ID";
+
+fn not_a_next_build(missing: &str) -> eyre::Report {
+    eyre::eyre!("{missing} is missing, and the runner starts only a Next.js build")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +153,10 @@ pub(crate) fn pack(roots: &Roots, mtime: u64, sink: impl Write) -> eyre::Result<
 fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     roots.next_build_present()?;
     let mut packer = Packer::new(sink, mtime, limit);
+    roots
+        .record
+        .as_deref()
+        .map_or(Ok(()), |record| packer.record(record))?;
     roots
         .named()
         .try_for_each(|(name, path)| packer.entry(Path::new(name), path, None))?;
@@ -245,6 +299,21 @@ impl<W: Write> Packer<W> {
             .map(|child| (name.join(child), source.join(child)))
             .filter(|(name, _)| !EXCLUDED.iter().any(|excluded| name.ends_with(excluded)))
             .try_for_each(|(name, source)| self.entry(&name, &source, Some(&here)))
+    }
+
+    /// The record is the first entry, so a reader finds it in the archive's
+    /// first bytes without reading the rest.
+    fn record(&mut self, record: &[u8]) -> eyre::Result<()> {
+        let size = record.len() as u64;
+        self.append(
+            Path::new(record::RECORD),
+            EntryType::Regular,
+            0o644,
+            size,
+            record,
+        )?;
+        self.extracted_bytes += size;
+        Ok(())
     }
 
     fn file(
@@ -855,6 +924,10 @@ mod tests {
 
     #[test]
     fn the_runners_fixture_holds_the_tar_stream_the_writer_packs() {
+        let record = Record {
+            cli_version: "0.34.0".into(),
+            ..testing::record("site", "staging", &[])
+        };
         let tar_stream = |archive: &[u8]| {
             let mut stream = Vec::new();
             GzDecoder::new(archive)
@@ -863,6 +936,7 @@ mod tests {
             stream
         };
         let (_dir, roots) = pnpm_app(b"stored");
+        let roots = roots.recording(&record).expect("recorded");
         assert_eq!(
             tar_stream(&packed(&roots)),
             tar_stream(include_bytes!(
@@ -1098,6 +1172,35 @@ mod tests {
     }
 
     #[test]
+    fn a_bundle_path_the_archive_would_pack_is_refused() {
+        let (dir, roots) = app();
+        let app = dir.path().join("site");
+        let refused = |path: &Path| roots.outside(path).expect_err("refused").to_string();
+        for (path, root) in [
+            (app.join("public/site.bundle"), "public"),
+            (app.join(".next/out/site.bundle"), ".next"),
+            (app.join("node_modules/site.bundle"), "node_modules"),
+            (app.join("package.json"), "package.json"),
+            (app.join("public/../public/site.bundle"), "public"),
+            (app.join("public/new/site.bundle"), "public"),
+        ] {
+            assert_eq!(
+                refused(&path),
+                format!(
+                    "it would be written into {root}, which the bundle packs: write it elsewhere"
+                )
+            );
+        }
+        let linked = dir.path().join("linked-public");
+        symlink(app.join("public"), &linked).expect("link");
+        assert!(refused(&linked.join("site.bundle")).contains("into public"));
+
+        assert!(roots.outside(&app.join("out/site.bundle")).is_ok());
+        assert!(roots.outside(&app.join("site.bundle")).is_ok());
+        assert!(roots.outside(&app.join("publicity.bundle")).is_ok());
+    }
+
+    #[test]
     fn an_archive_above_the_upload_limit_is_refused() {
         let (_dir, roots) = app();
         let noise: Vec<u8> = std::iter::successors(Some(sha256_hex(b"seed")), |hex| {
@@ -1209,6 +1312,11 @@ mod tests {
         let packed = pack(&roots, MTIME, io::sink());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
         if readable {
+            let _ = writeln!(
+                io::stderr(),
+                "skipped a_link_that_cannot_be_read_is_refused_not_left_out: this user reads a \
+                 directory of mode 000 (root, or CAP_DAC_OVERRIDE), so no read is denied"
+            );
             return;
         }
         let err = packed.expect_err("a link that cannot be read");
