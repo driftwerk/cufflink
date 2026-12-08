@@ -1061,7 +1061,27 @@ steps, and only the last one changes what runs:
    `current_version` is not a release: an app reserved but never released
    runs nothing.
 4. It syncs the project's configs, builds the app with the service's
-   configs, and tars `.next`, `node_modules`, `package.json` and `public`.
+   configs, and packs `.next`, `node_modules`, `package.json` and `public`
+   into a gzip-compressed tar itself, without the host's `tar`:
+   - each directory before its contents, and each directory's names in
+     the order of their bytes;
+   - owner and group 0 with no names, `0755` for directories and
+     executable files, `0644` for every other file;
+   - one modification time on every entry: `SOURCE_DATE_EPOCH` when set
+     (anything but a non-negative whole number of seconds is refused
+     before the build), otherwise the time the build started. It is not
+     zero, because `next start` serves `public/` with ETags made of a
+     file's size and time;
+   - symbolic links followed, so the archive holds only directories and
+     regular files. A link to an ancestor of itself, a link that leads
+     nowhere, a socket, a FIFO and a device are refused with their path;
+   - `.next/cache` and `node_modules/.cache` left out;
+   - a tree without `.next/BUILD_ID` or `node_modules/next` refused before
+     anything is packed, and an archive above the platform's 250 MiB limit
+     refused while it is packed.
+
+   One tree packed with one time by one CLI version gives the same bytes,
+   so the same SHA-256, on every host.
 5. It uploads the bundle by its SHA-256, unless the running version
    already records that bundle. It sends the bundle in one request first,
    which the platform receives whole, hashes and stores once. On a

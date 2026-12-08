@@ -327,3 +327,447 @@ impl<R: Read> Read for Exactly<R> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::digest::sha256_hex;
+    use flate2::read::GzDecoder;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    const MTIME: u64 = 1_762_646_400;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Entry {
+        path: String,
+        directory: bool,
+        mode: u32,
+        owner: (u64, u64, Vec<u8>, Vec<u8>),
+        mtime: u64,
+        content: Vec<u8>,
+    }
+
+    fn long_dir() -> String {
+        format!(".next/static/{}", "a".repeat(60))
+    }
+
+    fn long_file() -> String {
+        format!("{}/{}.js", long_dir(), "b".repeat(60))
+    }
+
+    fn put(root: &Path, path: &str, content: &[u8], mode: u32) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        fs::write(&path, content).expect("file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("mode");
+    }
+
+    fn app() -> (TempDir, Roots) {
+        let dir = tempfile::tempdir().expect("dir");
+        let app = dir.path().join("site");
+        [
+            (".next/BUILD_ID", &b"build-1"[..], 0o644),
+            (".next/cache/webpack/x", b"cached", 0o644),
+            (".next/server/page.js", b"page", 0o644),
+            (long_file().as_str(), b"chunk", 0o644),
+            ("node_modules/next/package.json", b"{}", 0o644),
+            ("node_modules/next/dist/bin/next", b"#!/bin/sh\n", 0o755),
+            ("node_modules/.cache/y", b"cached", 0o644),
+            ("node_modules/pkg/cache/z", b"kept", 0o644),
+            ("package.json", br#"{"name":"site"}"#, 0o644),
+            ("public/favicon.ico", b"icon", 0o644),
+            ("public/private.txt", b"private", 0o600),
+        ]
+        .into_iter()
+        .for_each(|(path, content, mode)| put(&app, path, content, mode));
+        put(dir.path(), "shared/linked/index.js", b"linked", 0o644);
+        fs::create_dir_all(app.join("node_modules/empty")).expect("dir");
+        fs::create_dir_all(app.join("node_modules/.bin")).expect("dir");
+        symlink("../next/dist/bin/next", app.join("node_modules/.bin/next")).expect("link");
+        symlink("../../shared/linked", app.join("node_modules/linked")).expect("link");
+        let roots = Roots::of_app(&app, app.join("node_modules"));
+        (dir, roots)
+    }
+
+    fn entries(archive: &[u8]) -> Vec<Entry> {
+        tar::Archive::new(GzDecoder::new(archive))
+            .entries()
+            .expect("entries")
+            .map(|entry| {
+                let mut entry = entry.expect("entry");
+                let header = entry.header().clone();
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).expect("content");
+                Entry {
+                    path: entry
+                        .path()
+                        .expect("path")
+                        .to_string_lossy()
+                        .trim_end_matches('/')
+                        .to_owned(),
+                    directory: header.entry_type().is_dir(),
+                    mode: header.mode().expect("mode"),
+                    owner: (
+                        header.uid().expect("uid"),
+                        header.gid().expect("gid"),
+                        header.username_bytes().unwrap_or_default().to_vec(),
+                        header.groupname_bytes().unwrap_or_default().to_vec(),
+                    ),
+                    mtime: header.mtime().expect("mtime"),
+                    content,
+                }
+            })
+            .collect()
+    }
+
+    fn written(roots: &Roots) -> (TempDir, PathBuf, Written) {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("site.tar.gz");
+        let written = write(roots, MTIME, &path).expect("written");
+        (dir, path, written)
+    }
+
+    fn packed(roots: &Roots) -> Vec<u8> {
+        let (_dir, path, _) = written(roots);
+        fs::read(path).expect("archive")
+    }
+
+    fn paths(entries: &[Entry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.path.as_str()).collect()
+    }
+
+    fn left_in(dir: &Path) -> Vec<OsString> {
+        let mut left: Vec<_> = fs::read_dir(dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        left.sort();
+        left
+    }
+
+    fn refusal(roots: &Roots) -> String {
+        let dir = tempfile::tempdir().expect("dir");
+        let refused = write(roots, MTIME, &dir.path().join("site.tar.gz"))
+            .expect_err("refused")
+            .to_string();
+        assert!(left_in(dir.path()).is_empty(), "{refused} leaves no file");
+        refused
+    }
+
+    fn host_tar(roots: &Roots) -> Vec<u8> {
+        let stage = tempfile::tempdir().expect("stage");
+        roots.named().for_each(|(name, path)| {
+            symlink(path, stage.path().join(name)).expect("link");
+        });
+        let output = Command::new("tar")
+            .args(["czfh", "-", "--exclude=.next/cache"])
+            .args(roots.named().map(|(name, _)| name))
+            .env("COPYFILE_DISABLE", "1")
+            .current_dir(stage.path())
+            .output()
+            .expect("the host's tar");
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    }
+
+    #[test]
+    fn the_archive_holds_what_the_host_tar_packed_with_one_order_owner_and_time() {
+        let (_dir, roots) = app();
+        let ours = entries(&packed(&roots));
+        let host = entries(&host_tar(&roots));
+
+        let normalised = |entries: &[Entry]| {
+            let mut kept: Vec<_> = entries
+                .iter()
+                .filter(|entry| !entry.path.starts_with("node_modules/.cache"))
+                .map(|entry| {
+                    (
+                        entry.path.clone(),
+                        entry.directory,
+                        entry.mode & 0o100 != 0,
+                        entry.content.clone(),
+                    )
+                })
+                .collect();
+            kept.sort();
+            kept
+        };
+        assert_eq!(
+            normalised(&ours),
+            normalised(&host),
+            "the same directories, empty ones included, files, contents and executable bits, \
+             links followed and long paths kept"
+        );
+        assert!(
+            host.iter()
+                .any(|entry| entry.path == "node_modules/.cache/y"),
+            "the host's tar kept the bundler's cache, which the writer leaves out"
+        );
+        [&ours, &host].into_iter().for_each(|entries| {
+            entries.iter().enumerate().for_each(|(at, entry)| {
+                if let Some((parent, _)) = entry.path.rsplit_once('/') {
+                    assert!(
+                        entries[..at].iter().any(|before| before.path == parent),
+                        "{} comes after its directory",
+                        entry.path
+                    );
+                }
+            })
+        });
+
+        let long_dir = long_dir();
+        let long_file = long_file();
+        assert!(long_file.len() > 100);
+        assert_eq!(
+            paths(&ours),
+            [
+                ".next",
+                ".next/BUILD_ID",
+                ".next/server",
+                ".next/server/page.js",
+                ".next/static",
+                &long_dir,
+                &long_file,
+                "node_modules",
+                "node_modules/.bin",
+                "node_modules/.bin/next",
+                "node_modules/empty",
+                "node_modules/linked",
+                "node_modules/linked/index.js",
+                "node_modules/next",
+                "node_modules/next/dist",
+                "node_modules/next/dist/bin",
+                "node_modules/next/dist/bin/next",
+                "node_modules/next/package.json",
+                "node_modules/pkg",
+                "node_modules/pkg/cache",
+                "node_modules/pkg/cache/z",
+                "package.json",
+                "public",
+                "public/favicon.ico",
+                "public/private.txt",
+            ]
+        );
+        ours.iter().for_each(|entry| {
+            assert_eq!(
+                entry.owner,
+                (0, 0, Vec::new(), Vec::new()),
+                "{}",
+                entry.path
+            );
+            assert_eq!(entry.mtime, MTIME, "{}", entry.path);
+            let executable = entry.directory || entry.path.ends_with("bin/next");
+            assert_eq!(
+                entry.mode,
+                if executable { 0o755 } else { 0o644 },
+                "{}",
+                entry.path
+            );
+        });
+    }
+
+    #[test]
+    fn a_bundle_never_holds_the_build_or_bundler_caches() {
+        let (_dir, roots) = app();
+        let ours = entries(&packed(&roots));
+        let paths = paths(&ours);
+        assert!(!paths.iter().any(|path| path.starts_with(".next/cache")));
+        assert!(!paths
+            .iter()
+            .any(|path| path.starts_with("node_modules/.cache")));
+        assert!(paths.contains(&"node_modules/pkg/cache/z"));
+    }
+
+    #[test]
+    fn two_writes_of_one_tree_and_one_time_are_byte_identical() {
+        let (_dir, roots) = app();
+        let first = packed(&roots);
+        assert_eq!(packed(&roots), first);
+        assert_eq!(&first[4..8], [0u8; 4], "the gzip header carries no time");
+        assert_eq!(first[3] & 0x08, 0, "nor a file name");
+    }
+
+    #[test]
+    fn the_written_hash_size_and_counts_are_those_of_the_file() {
+        let (_dir, roots) = app();
+        let (_out, path, written) = written(&roots);
+        let bytes = fs::read(&path).expect("archive");
+        let entries = entries(&bytes);
+        assert_eq!(
+            written,
+            Written {
+                size: bytes.len() as u64,
+                sha256: sha256_hex(&bytes),
+                entries: entries.len() as u64,
+                extracted_bytes: entries.iter().map(|entry| entry.content.len() as u64).sum(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_link_is_followed_and_a_loop_or_dangling_link_is_refused() {
+        let (_dir, roots) = app();
+        let ours = entries(&packed(&roots));
+        let linked = ours
+            .iter()
+            .find(|entry| entry.path == "node_modules/linked/index.js")
+            .expect("the linked directory's file");
+        assert_eq!(linked.content, b"linked");
+
+        let looped = roots.node_modules.join("loop");
+        symlink(".", &looped).expect("link");
+        assert_eq!(
+            refusal(&roots),
+            "node_modules/loop links to an ancestor of itself"
+        );
+        fs::remove_file(&looped).expect("unlinked");
+
+        symlink("missing", roots.node_modules.join("gone")).expect("link");
+        assert!(refusal(&roots).starts_with("node_modules/gone is a link that leads nowhere ("));
+    }
+
+    #[test]
+    fn a_socket_or_fifo_is_refused_with_its_path() {
+        let (_dir, roots) = app();
+        let socket = roots.node_modules.join("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+        assert_eq!(
+            refusal(&roots),
+            "node_modules/sock is a socket, and a bundle holds only directories and regular files"
+        );
+        drop(listener);
+        fs::remove_file(&socket).expect("removed");
+
+        let status = Command::new("mkfifo")
+            .arg(roots.public.as_ref().expect("public").join("pipe"))
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        assert_eq!(
+            refusal(&roots),
+            "public/pipe is a FIFO, and a bundle holds only directories and regular files"
+        );
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_file_and_keeps_the_one_there() {
+        let (_dir, roots) = app();
+        let out = tempfile::tempdir().expect("dir");
+        let path = out.path().join("site.tar.gz");
+        fs::write(&path, b"the earlier bundle").expect("file");
+        symlink("missing", roots.node_modules.join("gone")).expect("link");
+
+        assert!(write(&roots, MTIME, &path)
+            .expect_err("a dangling link")
+            .to_string()
+            .starts_with("node_modules/gone is a link that leads nowhere"));
+
+        assert_eq!(
+            left_in(out.path()),
+            ["site.tar.gz"],
+            "no partial file is left"
+        );
+        assert_eq!(fs::read(&path).expect("file"), b"the earlier bundle");
+    }
+
+    #[test]
+    fn a_tree_without_a_next_build_is_refused_before_anything_is_written() {
+        let (_dir, roots) = app();
+        fs::remove_dir_all(roots.node_modules.join("next")).expect("removed");
+        assert_eq!(
+            refusal(&roots),
+            "node_modules/next is missing, and the runner starts only a Next.js build"
+        );
+        fs::remove_file(roots.next.join("BUILD_ID")).expect("removed");
+        assert_eq!(
+            refusal(&roots),
+            ".next/BUILD_ID is missing, and the runner starts only a Next.js build"
+        );
+    }
+
+    #[test]
+    fn an_archive_above_the_upload_limit_is_refused_and_leaves_no_file() {
+        assert_eq!(
+            UPLOAD_LIMIT,
+            250 * 1024 * 1024,
+            "the platform's upload limit"
+        );
+        let (_dir, roots) = app();
+        let noise: Vec<u8> = std::iter::successors(Some(sha256_hex(b"seed")), |hex| {
+            Some(sha256_hex(hex.as_bytes()))
+        })
+        .take(4096)
+        .flat_map(String::into_bytes)
+        .collect();
+        put(
+            &roots.public.clone().expect("public"),
+            "noise.bin",
+            &noise,
+            0o644,
+        );
+        let size = written(&roots).2.size;
+
+        let out = tempfile::tempdir().expect("dir");
+        let path = out.path().join("site.tar.gz");
+        let refused = write_within(&roots, MTIME, size - 1, &path).expect_err("too large");
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "it is larger than the {} bytes the platform takes in one bundle",
+                size - 1
+            )
+        );
+        assert!(left_in(out.path()).is_empty());
+        write_within(&roots, MTIME, size, &path).expect("exactly at the limit");
+    }
+
+    #[test]
+    fn source_date_epoch_sets_every_entrys_time_and_a_malformed_one_is_refused() {
+        let started = UNIX_EPOCH + std::time::Duration::from_secs(MTIME + 30);
+        assert_eq!(entry_time_of(None, started).expect("now"), MTIME + 30);
+        assert_eq!(
+            entry_time_of(Some("1762646400".into()), started).expect("set"),
+            MTIME
+        );
+        assert_eq!(entry_time_of(Some("0".into()), started).expect("set"), 0);
+        [
+            "",
+            "-1",
+            "+5",
+            "1.5",
+            " 7",
+            "soon",
+            "99999999999999999999999",
+        ]
+        .into_iter()
+        .for_each(|malformed| {
+            assert_eq!(
+                entry_time_of(Some(malformed.into()), started)
+                    .expect_err(malformed)
+                    .to_string(),
+                format!(
+                    "SOURCE_DATE_EPOCH is {malformed:?}, and it must be a non-negative whole \
+                         number of seconds"
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn a_file_that_shrinks_while_it_is_packed_is_refused() {
+        let mut read = Vec::new();
+        let shrunk = Exactly(io::Cursor::new(b"abc").take(5)).read_to_end(&mut read);
+        assert_eq!(
+            shrunk.expect_err("shorter than its header").kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut read = Vec::new();
+        Exactly(io::Cursor::new(b"abcdef").take(5))
+            .read_to_end(&mut read)
+            .expect("as long as its header, or longer");
+        assert_eq!(read, b"abcde");
+    }
+}

@@ -1,6 +1,9 @@
 # Web bundles: build once, deploy the bytes, and say when the checks were skipped
 
-Proposed. Covers issues #61 (build once and deploy the artifact), #66 (an
+Accepted 2026-11-09, as amended in section 15 (D1 to D7). #67, the
+archive writer, is implemented for v0.43.0; #61 follows; #66 shipped as
+`--skip-script` in v0.38.1; the platform's record (`web_bundles`) and the
+`deploy_checks` policy are deferred (D4, D7). Covers issues #61 (build once and deploy the artifact), #66 (an
 opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out of
 the artifact). Section 14 holds the questions for the maintainer, each with
 a proposed default. It builds on the web deploy lifecycle design
@@ -1101,3 +1104,20 @@ Decided 2026-11-09: the maintainer accepted every recommended default below.
    entry today. *Default: a skipped web deploy with a bundle writes
    `deploy.skipped`, so a skip of the checks is always recorded; other
    modes are unchanged.*
+
+## 15. Amendments, accepted
+
+Since section 14 was decided, the lifecycle design shipped as
+`web_releases` (v0.38.0, with `V9__web_uploads.sql`; `V10` is now
+`web_upload_parts`), #66 shipped as `--skip-script`, and uploads stream and
+fall back to parts. The maintainer accepted these amendments:
+
+| # | Amendment | Reason |
+|---|---|---|
+| D1 | `deploy --bundle` compares the bundle's build-time values with the target's from `Cufflink.toml` alone, never with the platform's configs laid under them | `build --bundle` reads no platform configs (question 1), so one function over one source on both sides is the only rule that never refuses a bundle in its own environment |
+| D2 | Every web build is given `CUFFLINK_COMMIT_HASH`, the commit the bundle records, and it is not part of the build-time values' digest | The commit is per build and already recorded; otherwise an app stamps it into the browser from the shell, an input the bundle cannot record |
+| D3 | `build_env.inherited` records the names, never the values, of the shell's `NEXT_PUBLIC_*` variables that are not among the build's values, and a deploy prints them | The build's warning is printed once; the record keeps the fact with the file for whoever deploys it |
+| D4 | The record's `checks` is `{ran, skipped}`, with no `deploy_checks` policy and no platform-side record of the checks | #66 shipped as `--skip-script` without a policy; the record states what shipped |
+| D5 | The record's `toolchain` adds `os` and `arch` | A bundle's native modules run only on the platform they were built for, so a reader needs to see where it was built |
+| D6 | `--skip-script` with `--bundle` is a usage error (exit 2) for every bundle, a WASM bundle's included, whose refusal exited 1 | A bundle's checks ran or were skipped when it was built, and it records which |
+| D7 | Deferred: the platform half (`web_bundles`: the record read at upload, the `HEAD` lookup, the manifest check at release, `bundle` in the listing) | #61 needs none of it: content storage, the skip of a bundle the app already runs and `"stored": "present"` exist since v0.38.0, so a CLI-only release needs no platform rollout. Its migration would also need a number past `V10` |
