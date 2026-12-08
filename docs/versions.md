@@ -1524,6 +1524,31 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
 
+## Changes in v0.43.0
+
+- **The CLI packs a web app's bundle itself.** `cufflink deploy` in a web
+  project no longer runs the host's `tar czfh`: it writes the archive in
+  process, with one entry order, no owners and one modification time
+  (`SOURCE_DATE_EPOCH` when set), so one tree packed with one time by one
+  CLI version gives one SHA-256 on every host ([web releases](deployment.md#web-releases)).
+  The archive holds the same directories, files, contents and executable
+  bits as before. What differs:
+  - **Modes** are `0755` for directories and executable files and `0644`
+    for every other file, rather than each file's own;
+  - **owners** are 0 with no names, and **every entry carries one time**;
+  - **`node_modules/.cache`** is left out, as `.next/cache` already was.
+    Nothing reads either at run time;
+  - a link that loops back to an ancestor, a link that leads nowhere, a
+    socket, a FIFO or a device in the app is refused with its path, and a
+    tree without `.next/BUILD_ID` or `node_modules/next` is refused before
+    upload rather than by the runner;
+  - an archive above the platform's 250 MiB upload limit is refused as it
+    is packed, before anything is sent;
+  - a `SOURCE_DATE_EPOCH` that is not a non-negative whole number is
+    refused before the build.
+
+  The platform and the web runner are unchanged.
+
 ## Changes in v0.42.0
 
 Every run of a handler leaves one structured record, its run event, with
