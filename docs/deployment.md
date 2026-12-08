@@ -637,8 +637,10 @@ which says what the archive is:
 ```
 
 `manifest` is exactly what the release sends. `mtime` is the one
-modification time every entry carries. `node_modules` is `pruned` or, for
-a deploy from source that fell back to it, `nearest`. `toolchain` is for a
+modification time every entry carries. `node_modules` is `pruned` (from
+`pnpm deploy --prod`) or `nearest`: outside a pnpm workspace, the nearest
+`node_modules` holding `next`, and in one, what a deploy from source falls
+back to when `pnpm deploy` fails. `toolchain` is for a
 person reading the record; nothing compares it. `.cufflink/` is reserved
 at the archive's root, and `next start` never serves it. A deploy from
 source writes the same record into the archive it uploads.

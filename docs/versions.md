@@ -1582,6 +1582,10 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     values is warned of, and its name, never its value, is recorded.
   - **`cufflink build` takes `--skip-script`**, as `deploy` does, and the
     record says which checks ran and which were skipped.
+  - **A deploy from source checks after it reserves.** It reserves the
+    app and syncs its configs, then runs `typecheck`, `lint` and `test`,
+    builds and packs. A failing check on a new app now leaves it reserved,
+    with its configs, and no release; before, nothing was sent.
   - **A deploy from source reads the platform's configs or stops.** A read
     that fails is no longer a build with only the local values, and a
     secret, answered as `***`, is no longer handed to the build.
