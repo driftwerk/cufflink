@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    image: postgres:18-alpine@sha256:de302739e59901d9727de2cad329b2ea78f8ea48f8c01e77b0c96f5599c09a16
     environment:
       POSTGRES_USER: cufflink
       POSTGRES_PASSWORD: cufflink
@@ -31,7 +31,7 @@ services:
       retries: 5
 
   keycloak-db:
-    image: postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+    image: postgres:18-alpine@sha256:de302739e59901d9727de2cad329b2ea78f8ea48f8c01e77b0c96f5599c09a16
     environment:
       POSTGRES_USER: keycloak
       POSTGRES_PASSWORD: keycloak
@@ -45,7 +45,7 @@ services:
       retries: 5
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    image: quay.io/keycloak/keycloak:26.8@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
     command: start-dev --import-realm
     environment:
       KC_DB: postgres
@@ -65,7 +65,7 @@ services:
         condition: service_healthy
 
   redis:
-    image: redis:8.12-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
+    image: redis:8.12-alpine@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
     ports:
       - "6379:6379"
     healthcheck:
@@ -86,7 +86,7 @@ services:
       - rustfsdata:/data
 
   bucket-init:
-    image: amazon/aws-cli:latest@sha256:c7a60ac0fef85519ad0c0a29aa7e7a50d6c80e52671139e0a75eb54e91f9e0dc
+    image: amazon/aws-cli:latest@sha256:5fd62223d23c67e52e126f203861ff79c77c53522db4fabf02c6afeee92b96c0
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
@@ -106,7 +106,7 @@ services:
     restart: "no"
 
   platform:
-    image: kingsleyh/cufflink-platform:latest@sha256:240c9c08b55d9a056aeff736bc6964f27b8677e6351b4cb0ece4cdba868eb164
+    image: kingsleyh/cufflink-platform:latest@sha256:741e853c3471a0ec3b3cacdfc456152b2d364da0e1d788806c78d6bb580ad0a5
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -145,7 +145,7 @@ services:
         condition: service_started
 
   wasm-worker:
-    image: kingsleyh/cufflink-worker:latest@sha256:a7c3f74514f445722b2d9eaad89da6aea314e14df14b94d8cf25335209f40589
+    image: kingsleyh/cufflink-worker:latest@sha256:dc6dfe1d7ff05a271e5c29de0d85b49fae08f168f951d527885f4a6db84b3cbf
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -252,7 +252,7 @@ services:
       - loki
 
   web-runner:
-    image: kingsleyh/cufflink-web-runner:latest@sha256:649bb97cb32a34b3b8e9d0076447dacf63d63ff0b7f68c227fc144791778b25e
+    image: kingsleyh/cufflink-web-runner:latest@sha256:8be13fae1f86866c112eafc69b45a04e9a0f24f06bce6fe2858f60e4170a9d9d
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -289,7 +289,7 @@ services:
         condition: service_started
 
   ext-runner:
-    image: kingsleyh/cufflink-ext-runner:latest@sha256:6b20d63e0a72fdd595ab6d67adf2bf334fff5df61450e43c5a67712b2934aecc
+    image: kingsleyh/cufflink-ext-runner:latest@sha256:469d80a840016ed62f46502bc9a2af6aa94784787f1144f73c4f4f17e7f6e0db
     profiles: ["ext-runner"]
     stop_grace_period: 50s
     platform: linux/amd64
