@@ -25,13 +25,18 @@ pub(crate) const REQUIRED_PACKAGE: &str = "next";
 
 const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
 
-const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
+pub(crate) const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
+
+/// `next start` writes its incremental cache under `.next`, and a write
+/// through one hard link changes every path to it, so files there are
+/// linked only when they are one file, never for sharing their content.
+const WRITTEN_AT_RUN_TIME: &str = ".next";
 
 pub(crate) struct Roots {
-    pub(crate) next: PathBuf,
-    pub(crate) node_modules: PathBuf,
-    pub(crate) package_json: PathBuf,
-    pub(crate) public: Option<PathBuf>,
+    next: PathBuf,
+    node_modules: PathBuf,
+    package_json: PathBuf,
+    public: Option<PathBuf>,
     record: Option<Vec<u8>>,
 }
 
@@ -92,11 +97,7 @@ pub(crate) struct Written {
 /// The one modification time every entry carries. Not zero: `next start`
 /// serves `public/` with weak ETags made of size and mtime, so a fixed time
 /// would keep a changed file's stale validators.
-pub(crate) fn entry_time(started: SystemTime) -> eyre::Result<u64> {
-    entry_time_of(std::env::var_os(SOURCE_DATE_EPOCH), started)
-}
-
-fn entry_time_of(epoch: Option<OsString>, started: SystemTime) -> eyre::Result<u64> {
+pub(crate) fn entry_time(epoch: Option<OsString>, started: SystemTime) -> eyre::Result<u64> {
     match epoch {
         Some(epoch) => epoch
             .to_str()
@@ -132,6 +133,8 @@ fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre:
         mtime,
         entries: 0,
         extracted_bytes: 0,
+        sharing: false,
+        digests: HashMap::new(),
         packed: HashMap::new(),
         left_out: Vec::new(),
     };
@@ -139,9 +142,10 @@ fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre:
         .record
         .as_deref()
         .map_or(Ok(()), |record| packer.record(record))?;
-    roots
-        .named()
-        .try_for_each(|(name, path)| packer.entry(Path::new(name), path, None))?;
+    roots.named().try_for_each(|(name, path)| {
+        packer.sharing = name != WRITTEN_AT_RUN_TIME;
+        packer.entry(Path::new(name), path, None)
+    })?;
     let Packer {
         tar,
         entries,
@@ -167,8 +171,16 @@ struct Packer<W: Write> {
     mtime: u64,
     entries: u64,
     extracted_bytes: u64,
-    packed: HashMap<PathBuf, PathBuf>,
+    sharing: bool,
+    digests: HashMap<PathBuf, [u8; 32]>,
+    packed: HashMap<Packed, PathBuf>,
     left_out: Vec<String>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum Packed {
+    File(PathBuf),
+    Content([u8; 32], u32),
 }
 
 struct Ancestor<'a> {
@@ -281,7 +293,12 @@ impl<W: Write> Packer<W> {
         } else {
             0o755
         };
-        if let Some(first) = self.packed.get(&real).cloned() {
+        let packed = if self.sharing {
+            Packed::Content(self.digest(name, source, real)?, mode)
+        } else {
+            Packed::File(real)
+        };
+        if let Some(first) = self.packed.get(&packed).cloned() {
             let mut header = self.header(EntryType::Link, mode, 0);
             let appended = self.tar.append_link(&mut header, name, first);
             return self.counted(name, appended);
@@ -296,8 +313,21 @@ impl<W: Write> Packer<W> {
             Exactly(file.take(size)),
         )?;
         self.extracted_bytes += size;
-        self.packed.insert(real, name.to_path_buf());
+        self.packed.insert(packed, name.to_path_buf());
         Ok(())
+    }
+
+    fn digest(&mut self, name: &Path, source: &Path, real: PathBuf) -> eyre::Result<[u8; 32]> {
+        if let Some(digest) = self.digests.get(&real) {
+            return Ok(*digest);
+        }
+        let mut hasher = Sha256::new();
+        fs::File::open(source)
+            .and_then(|mut file| io::copy(&mut file, &mut hasher))
+            .map_err(|e| failed(name, e))?;
+        let digest = hasher.finalize().into();
+        self.digests.insert(real, digest);
+        Ok(digest)
     }
 
     fn append(
@@ -723,7 +753,9 @@ mod tests {
                         .unwrap_or_else(|| panic!("{path} links to {target}, which comes later"));
                     assert!(first.link.is_none() && !first.directory, "{path}");
                     assert!(
-                        !EXCLUDED.iter().any(|excluded| target.starts_with(excluded)),
+                        !Path::new(target)
+                            .ancestors()
+                            .any(|path| EXCLUDED.iter().any(|excluded| path.ends_with(excluded))),
                         "{path} links to {target}"
                     );
                 });
@@ -732,20 +764,23 @@ mod tests {
 
         let (_dir, roots) = app();
         let entries = entries(&packed(&roots));
-        ["public/cached.txt", "node_modules/pkg/cached.js"]
-            .into_iter()
-            .for_each(|path| {
-                let entry = entries.iter().find(|entry| entry.path == path).expect(path);
-                assert_eq!(
-                    (entry.link.as_deref(), entry.content.as_slice()),
-                    (None, &b"cached"[..]),
-                    "{path} shares its inode with a left-out cache, so it is stored whole"
-                );
-            });
+        let entry = |path: &str| entries.iter().find(|entry| entry.path == path).expect(path);
+        assert_eq!(
+            (
+                entry("node_modules/pkg/cached.js").link.as_deref(),
+                entry("node_modules/pkg/cached.js").content.as_slice()
+            ),
+            (None, &b"cached"[..]),
+            "a file that shares its inode with a left-out cache is stored whole"
+        );
+        assert_eq!(
+            entry("public/cached.txt").link.as_deref(),
+            Some("node_modules/pkg/cached.js")
+        );
     }
 
     #[test]
-    fn a_file_reached_through_a_link_and_its_real_path_is_stored_once() {
+    fn a_file_is_stored_once_for_its_content_and_mode_outside_the_build() {
         let (_dir, roots) = app();
         let archive = packed(&roots);
         let links: Vec<_> = entries(&archive)
@@ -754,13 +789,20 @@ mod tests {
             .collect();
         assert_eq!(
             links,
-            [(
-                "node_modules/next/dist/bin/next".to_owned(),
-                "node_modules/.bin/next".to_owned(),
-                Vec::new()
-            ),],
-            "a link stores no bytes, and a file of its own path is stored whole even when it \
-             shares an inode with another"
+            [
+                (
+                    "node_modules/next/dist/bin/next".to_owned(),
+                    "node_modules/.bin/next".to_owned(),
+                    Vec::new()
+                ),
+                (
+                    "public/cached.txt".to_owned(),
+                    "node_modules/pkg/cached.js".to_owned(),
+                    Vec::new()
+                ),
+            ],
+            "a link stores no bytes; node_modules/pkg/same.js shares its content with a file of \
+             .next, which is never a link's target"
         );
 
         let unpacked = tempfile::tempdir().expect("dir");
@@ -825,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn files_that_share_an_inode_pack_as_their_copies_would() {
+    fn a_file_packs_the_same_whether_it_is_a_hard_link_a_copy_or_a_symbolic_link() {
         let packed_with = |share: fn(&Path, &Path) -> io::Result<()>| {
             let (dir, roots) = pnpm_app(b"stored");
             let dep = roots.node_modules.join(".pnpm/dep@1.0.0/node_modules/dep");
@@ -842,11 +884,56 @@ mod tests {
             packed_with(|from, to| fs::copy(from, to).map(drop)),
             "a store's hard links between two packages change no byte"
         );
-        assert!(entries(&linked).iter().any(|entry| {
-            entry.path == "node_modules/.pnpm/dep@1.0.0/node_modules/dep/stored.bin"
-                && entry.link.is_none()
-                && entry.content == b"stored"
-        }));
+        assert_eq!(linked, packed_with(|from, to| symlink(from, to)));
+        let entries = entries(&linked);
+        let stored: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.path.ends_with("/stored.bin"))
+            .map(|entry| (entry.path.as_str(), entry.link.as_deref()))
+            .collect();
+        let first = "node_modules/.pnpm/dep@1.0.0/node_modules/dep/stored.bin";
+        assert_eq!(
+            stored,
+            [
+                (first, None),
+                (
+                    "node_modules/.pnpm/dep@1.0.0/node_modules/pkg/stored.bin",
+                    Some(first)
+                ),
+                (
+                    "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/stored.bin",
+                    Some(first)
+                ),
+                ("node_modules/pkg/stored.bin", Some(first)),
+            ],
+            "identical content at four real paths is one file and three links to it"
+        );
+    }
+
+    #[test]
+    fn content_is_shared_only_between_files_of_one_mode_and_never_in_the_build() {
+        let (_dir, roots) = app();
+        put(&roots.node_modules, "tool/run", b"#!/bin/sh\n", 0o644);
+        put(&roots.next, "server/twin.js", b"page", 0o644);
+        let entries = entries(&packed(&roots));
+        let link = |path: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .expect(path)
+                .link
+                .clone()
+        };
+        assert_eq!(
+            link("node_modules/tool/run"),
+            None,
+            "another mode is another file"
+        );
+        assert_eq!(
+            link(".next/server/twin.js"),
+            None,
+            "the build's files are never shared"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1021,12 +1108,12 @@ mod tests {
     #[test]
     fn source_date_epoch_sets_every_entrys_time_and_a_malformed_one_is_refused() {
         let started = UNIX_EPOCH + std::time::Duration::from_secs(MTIME + 30);
-        assert_eq!(entry_time_of(None, started).expect("now"), MTIME + 30);
+        assert_eq!(entry_time(None, started).expect("now"), MTIME + 30);
         assert_eq!(
-            entry_time_of(Some("1762646400".into()), started).expect("set"),
+            entry_time(Some("1762646400".into()), started).expect("set"),
             MTIME
         );
-        assert_eq!(entry_time_of(Some("0".into()), started).expect("set"), 0);
+        assert_eq!(entry_time(Some("0".into()), started).expect("set"), 0);
         [
             "",
             "-1",
@@ -1039,7 +1126,7 @@ mod tests {
         .into_iter()
         .for_each(|malformed| {
             assert_eq!(
-                entry_time_of(Some(malformed.into()), started)
+                entry_time(Some(malformed.into()), started)
                     .expect_err(malformed)
                     .to_string(),
                 format!(

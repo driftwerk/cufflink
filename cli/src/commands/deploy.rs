@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 const CLI_DEPLOY_API_VERSION: u32 = 1;
@@ -359,6 +359,7 @@ pub async fn run_with(
             commit_hash.as_deref(),
             env,
             flags.skip_scripts,
+            std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
         )
         .await
     } else {
@@ -563,8 +564,10 @@ async fn deploy_web_bundle(
         None,
         None,
     );
-    to.release(&record.service, request, async |_: &str| Ok(bytes))
-        .await
+    to.release(&record.service, request, async |_: &str| {
+        Ok(web_release::Bundle::hashed(bytes, file.sha256))
+    })
+    .await
 }
 
 struct Emitted {
@@ -1805,7 +1808,7 @@ impl<'a> WebDestination<'a> {
         &self,
         name: &str,
         request: serde_json::Value,
-        bundle: impl AsyncFnOnce(&str) -> eyre::Result<Vec<u8>>,
+        bundle: impl AsyncFnOnce(&str) -> eyre::Result<web_release::Bundle>,
     ) -> eyre::Result<()> {
         let app = web_release::WebApp {
             config: self.config,
@@ -1835,8 +1838,10 @@ async fn deploy_web(
     commit_hash: Option<&str>,
     env: Option<&str>,
     skipped: web_bundle::SkippedScripts,
+    source_date_epoch: Option<std::ffi::OsString>,
 ) -> eyre::Result<()> {
     let to = WebDestination::reached(config, project, env).await?;
+    let mtime = web_bundle::entry_time(source_date_epoch, SystemTime::now())?;
     let app = web_bundle::App::read(project, std::env::current_dir()?)?;
     println!("Deploying web app: {}", app.service());
     let request = deploy_request(
@@ -1858,6 +1863,7 @@ async fn deploy_web(
             skipped,
             platform: Some(&platform),
             purpose: web_bundle::Purpose::Release,
+            mtime,
         };
         let (record, written) = web_bundle::of_sources(&sources, &path)?;
         [
@@ -1870,7 +1876,10 @@ async fn deploy_web(
         ]
         .iter()
         .for_each(|line| println!("{line}"));
-        Ok(std::fs::read(&path)?)
+        Ok(web_release::Bundle::hashed(
+            std::fs::read(&path)?,
+            written.sha256,
+        ))
     })
     .await
 }
@@ -3095,7 +3104,7 @@ mod tests {
         ))])
         .await;
 
-        let refused = deploy_web(&config, None, None, None, SkippedScripts::NONE)
+        let refused = deploy_web(&config, None, None, None, SkippedScripts::NONE, None)
             .await
             .expect_err("refused");
 
@@ -3108,6 +3117,37 @@ mod tests {
             asked.requests(),
             ["GET /api/version"],
             "nothing is reserved, built or uploaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_source_date_epoch_is_refused_before_anything_is_reserved() {
+        let (config, asked) = answering(vec![Some((
+            200,
+            serde_json::json!({"api_version": 1, "platform_version": "0.42.0",
+                               "supports": ["web_releases"]}),
+        ))])
+        .await;
+
+        let refused = deploy_web(
+            &config,
+            None,
+            None,
+            None,
+            SkippedScripts::NONE,
+            Some("soon".into()),
+        )
+        .await
+        .expect_err("refused");
+
+        assert_eq!(
+            refused.to_string(),
+            "SOURCE_DATE_EPOCH is \"soon\", and it must be a non-negative whole number of seconds"
+        );
+        assert_eq!(
+            asked.requests(),
+            ["GET /api/version"],
+            "nothing is reserved"
         );
     }
 
@@ -4097,6 +4137,7 @@ mod tests {
             None,
             Some("staging"),
             SkippedScripts::NONE,
+            None,
         )
         .await
         .expect_err("refused");

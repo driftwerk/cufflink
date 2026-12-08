@@ -1548,11 +1548,13 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   - **Modes** are `0755` for directories and executable files and `0644`
     for every other file, rather than each file's own;
   - **owners** are 0 with no names, and **every entry carries one time**;
-  - a file reached again through symbolic links is a hard link to the
-    first path it was packed at, found by its real path, so a package that
-    pnpm links into many places is packed once, as the host's tar packed a
-    file with more than one link; two distinct files that share an inode,
-    which the host's tar linked, are each stored whole;
+  - outside `.next`, a file whose content and mode an earlier path already
+    holds is a hard link to that path, so a package that pnpm links into
+    many places, or that its store holds once for many packages, is
+    packed once, as the host's tar packed a file with more than one link.
+    This also links identical files the host's tar stored twice; under
+    `.next`, which `next start` writes into, only paths to one file are
+    linked;
   - **every `node_modules/.cache`** is left out, at any depth, as every
     `.next/cache` already was. Nothing reads either at run time;
   - **a link that leads nowhere, or back to a directory it is under**, is
@@ -1564,7 +1566,7 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   - an archive above the platform's 250 MiB upload limit is refused as it
     is packed, before anything is sent;
   - a `SOURCE_DATE_EPOCH` that is not a non-negative whole number is
-    refused before the build.
+    refused before the app is reserved or built.
 
 - **Web apps are bundled.** `cufflink build --bundle <file> --env <env>`
   in a web project runs the checks, builds the app and writes the archive

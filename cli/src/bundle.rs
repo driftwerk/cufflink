@@ -354,6 +354,30 @@ mod tests {
     }
 
     #[test]
+    fn a_stream_that_fails_part_way_leaves_no_file_and_keeps_the_one_that_was_there() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("site.bundle");
+        std::fs::write(&path, b"the earlier bundle").expect("file");
+
+        let failed = write_whole(&path, |file| -> eyre::Result<()> {
+            file.write_all(b"half an archive")?;
+            eyre::bail!("node_modules/sock is a socket, which a bundle cannot hold")
+        })
+        .expect_err("failed part way");
+
+        assert_eq!(
+            failed.to_string(),
+            "node_modules/sock is a socket, which a bundle cannot hold"
+        );
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(left, ["site.bundle"], "no partial file is left");
+        assert_eq!(std::fs::read(&path).expect("file"), b"the earlier bundle");
+    }
+
+    #[test]
     fn a_write_that_fails_leaves_no_file_and_keeps_the_one_that_was_there() {
         let dir = tempfile::tempdir().expect("dir");
         let taken = dir.path().join("taken");

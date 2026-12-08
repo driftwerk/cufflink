@@ -1,5 +1,5 @@
 use super::record::{BuildEnv, Checks, NodeModules, Record, Toolchain};
-use super::{entry_time, pack, Roots, Written, REQUIRED_PACKAGE};
+use super::{pack, Roots, Written, REQUIRED_PACKAGE};
 use crate::bundle::write_whole;
 use crate::commands::config_cmd::{self, Selection};
 use crate::project_config::{ProjectConfig, COMMIT_HASH_VARIABLE};
@@ -9,7 +9,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::SystemTime;
 
 const PUBLIC_PREFIX: &str = "NEXT_PUBLIC_";
 
@@ -343,6 +342,7 @@ pub(crate) struct Sources<'a> {
     pub skipped: SkippedScripts,
     pub platform: Option<&'a [PlatformConfig]>,
     pub purpose: Purpose,
+    pub mtime: u64,
 }
 
 /// Runs the checks, builds the app with its build-time values and writes
@@ -356,8 +356,8 @@ pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Re
         skipped,
         platform,
         purpose,
+        mtime,
     } = *sources;
-    let mtime = entry_time(SystemTime::now())?;
     let values = build_values(project, env, platform)?;
     let inherited = inherited(std::env::vars_os(), &values.values);
     inherited

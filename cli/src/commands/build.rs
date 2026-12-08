@@ -3,6 +3,7 @@ use crate::project_config::ProjectConfig;
 use crate::web_bundle::{self, Record, SkippedScripts, Written};
 use cufflink_types::ARTIFACT_BODY_LIMIT;
 use std::path::Path;
+use std::time::SystemTime;
 
 fn made_ready(path: &Path) -> eyre::Result<()> {
     let unwritable = |why: String| eyre::eyre!("Cannot write the bundle {}: {why}", path.display());
@@ -96,6 +97,10 @@ pub fn bundle(
     let commit_hash = commit_hash.or_else(super::deploy::detect_git_commit_hash);
     let (lines, commit) = match web {
         true => {
+            let mtime = web_bundle::entry_time(
+                std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
+                SystemTime::now(),
+            )?;
             let app = web_bundle::App::read(project.as_ref(), std::env::current_dir()?)?;
             let sources = web_bundle::Sources {
                 app: &app,
@@ -105,6 +110,7 @@ pub fn bundle(
                 skipped,
                 platform: None,
                 purpose: web_bundle::Purpose::Bundle,
+                mtime,
             };
             let (record, written) = web_bundle::of_sources(&sources, path)?;
             (web_report(path, &record, &written), record.commit_hash)
