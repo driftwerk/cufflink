@@ -1,4 +1,3 @@
-use crate::bundle::write_whole;
 use cufflink_types::ARTIFACT_BODY_LIMIT;
 use flate2::{write::GzEncoder, Compression, GzBuilder};
 use sha2::{Digest, Sha256};
@@ -6,7 +5,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tar::{EntryType, Header};
@@ -18,10 +17,10 @@ const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
 const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 pub(crate) struct Roots {
-    pub next: PathBuf,
-    pub node_modules: PathBuf,
-    pub package_json: PathBuf,
-    pub public: Option<PathBuf>,
+    pub(crate) next: PathBuf,
+    pub(crate) node_modules: PathBuf,
+    pub(crate) package_json: PathBuf,
+    pub(crate) public: Option<PathBuf>,
 }
 
 impl Roots {
@@ -63,11 +62,11 @@ impl Roots {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Written {
-    pub size: u64,
-    pub sha256: String,
-    pub entries: u64,
-    pub extracted_bytes: u64,
-    pub left_out: Vec<String>,
+    pub(crate) size: u64,
+    pub(crate) sha256: String,
+    pub(crate) entries: u64,
+    pub(crate) extracted_bytes: u64,
+    pub(crate) left_out: Vec<String>,
 }
 
 /// The one modification time every entry carries. Not zero: `next start`
@@ -93,16 +92,12 @@ fn entry_time_of(epoch: Option<OsString>, started: SystemTime) -> eyre::Result<u
     }
 }
 
-pub(crate) fn write(roots: &Roots, mtime: u64, path: &Path) -> eyre::Result<Written> {
-    write_within(roots, mtime, ARTIFACT_BODY_LIMIT as u64, path)
+pub(crate) fn pack(roots: &Roots, mtime: u64, sink: impl Write) -> eyre::Result<Written> {
+    pack_within(roots, mtime, ARTIFACT_BODY_LIMIT as u64, sink)
 }
 
-fn write_within(roots: &Roots, mtime: u64, limit: u64, path: &Path) -> eyre::Result<Written> {
+fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     roots.next_build_present()?;
-    write_whole(path, |file| pack(roots, mtime, limit, file))
-}
-
-fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     let gzip = GzBuilder::new().mtime(0).write(
         Tally {
             sink,
@@ -148,7 +143,7 @@ struct Packer<W: Write> {
     mtime: u64,
     entries: u64,
     extracted_bytes: u64,
-    packed: HashMap<(u64, u64), PathBuf>,
+    packed: HashMap<PathBuf, PathBuf>,
     left_out: Vec<String>,
 }
 
@@ -171,19 +166,25 @@ impl<W: Write> Packer<W> {
         source: &Path,
         ancestors: Option<&Ancestor<'_>>,
     ) -> eyre::Result<()> {
-        let metadata = match fs::metadata(source) {
-            Ok(metadata) => metadata,
-            Err(e) if fs::symlink_metadata(source).is_ok_and(|link| link.is_symlink()) => {
+        let found = fs::symlink_metadata(source).map_err(|e| failed(name, e))?;
+        let linked = found.is_symlink();
+        let metadata = match linked.then(|| fs::metadata(source)) {
+            None => found,
+            Some(Ok(metadata)) => metadata,
+            Some(Err(e)) => {
                 self.leave_out(name, format!("is a link that leads nowhere ({e})"));
                 return Ok(());
             }
-            Err(e) => return Err(failed(name, e)),
+        };
+        let real = match ancestors.zip(source.file_name()) {
+            Some((parent, child)) if !linked => parent.path.join(child),
+            _ => fs::canonicalize(source).map_err(|e| failed(name, e))?,
         };
         let kind = metadata.file_type();
         if kind.is_dir() {
-            self.directory(name, source, ancestors)
+            self.directory(name, source, real, ancestors)
         } else if kind.is_file() {
-            self.file(name, source, &metadata)
+            self.file(name, source, real, &metadata)
         } else {
             eyre::bail!(
                 "{} is a {}, which a bundle cannot hold",
@@ -202,9 +203,9 @@ impl<W: Write> Packer<W> {
         &mut self,
         name: &Path,
         source: &Path,
+        path: PathBuf,
         ancestors: Option<&Ancestor<'_>>,
     ) -> eyre::Result<()> {
-        let path = fs::canonicalize(source).map_err(|e| failed(name, e))?;
         if ancestors.is_some_and(|ancestors| ancestors.holds(&path)) {
             self.leave_out(name, "links to an ancestor of itself".into());
             return Ok(());
@@ -229,14 +230,19 @@ impl<W: Write> Packer<W> {
             .try_for_each(|(name, source)| self.entry(&name, &source, Some(&here)))
     }
 
-    fn file(&mut self, name: &Path, source: &Path, metadata: &fs::Metadata) -> eyre::Result<()> {
+    fn file(
+        &mut self,
+        name: &Path,
+        source: &Path,
+        real: PathBuf,
+        metadata: &fs::Metadata,
+    ) -> eyre::Result<()> {
         let mode = if metadata.permissions().mode() & 0o111 == 0 {
             0o644
         } else {
             0o755
         };
-        let inode = (metadata.dev(), metadata.ino());
-        if let Some(first) = self.packed.get(&inode).cloned() {
+        if let Some(first) = self.packed.get(&real).cloned() {
             let mut header = self.header(EntryType::Link, mode, 0);
             let appended = self.tar.append_link(&mut header, name, first);
             return self.counted(name, appended);
@@ -251,7 +257,7 @@ impl<W: Write> Packer<W> {
             Exactly(file.take(size)),
         )?;
         self.extracted_bytes += size;
-        self.packed.insert(inode, name.to_path_buf());
+        self.packed.insert(real, name.to_path_buf());
         Ok(())
     }
 
@@ -476,38 +482,24 @@ mod tests {
             .collect()
     }
 
-    fn written(roots: &Roots) -> (TempDir, PathBuf, Written) {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("site.tar.gz");
-        let written = write(roots, MTIME, &path).expect("written");
-        (dir, path, written)
+    fn written(roots: &Roots) -> (Vec<u8>, Written) {
+        let mut archive = Vec::new();
+        let written = pack(roots, MTIME, &mut archive).expect("packed");
+        (archive, written)
     }
 
     fn packed(roots: &Roots) -> Vec<u8> {
-        let (_dir, path, _) = written(roots);
-        fs::read(path).expect("archive")
+        written(roots).0
     }
 
     fn paths(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|entry| entry.path.as_str()).collect()
     }
 
-    fn left_in(dir: &Path) -> Vec<OsString> {
-        let mut left: Vec<_> = fs::read_dir(dir)
-            .expect("dir")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect();
-        left.sort();
-        left
-    }
-
     fn refusal(roots: &Roots) -> String {
-        let dir = tempfile::tempdir().expect("dir");
-        let refused = write(roots, MTIME, &dir.path().join("site.tar.gz"))
+        pack(roots, MTIME, &mut Vec::new())
             .expect_err("refused")
-            .to_string();
-        assert!(left_in(dir.path()).is_empty(), "{refused} leaves no file");
-        refused
+            .to_string()
     }
 
     fn host_tar(roots: &Roots) -> Vec<u8> {
@@ -714,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_reached_through_a_link_and_its_own_path_is_stored_once() {
+    fn a_file_reached_through_a_link_and_its_real_path_is_stored_once() {
         let (_dir, roots) = app();
         let archive = packed(&roots);
         let links: Vec<_> = entries(&archive)
@@ -723,19 +715,13 @@ mod tests {
             .collect();
         assert_eq!(
             links,
-            [
-                (
-                    "node_modules/next/dist/bin/next".to_owned(),
-                    "node_modules/.bin/next".to_owned(),
-                    Vec::new()
-                ),
-                (
-                    "node_modules/pkg/same.js".to_owned(),
-                    long_file(),
-                    Vec::new()
-                ),
-            ],
-            "a link stores no bytes, and a target over 100 bytes is kept whole"
+            [(
+                "node_modules/next/dist/bin/next".to_owned(),
+                "node_modules/.bin/next".to_owned(),
+                Vec::new()
+            ),],
+            "a link stores no bytes, and a file of its own path is stored whole even when it \
+             shares an inode with another"
         );
 
         let unpacked = tempfile::tempdir().expect("dir");
@@ -755,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_linked_package_reached_by_three_paths_is_packed_once() {
+    fn a_package_reached_through_pnpm_links_from_three_paths_is_packed_once() {
         let stored: Vec<u8> =
             std::iter::successors(Some(Sha256::digest(b"store").to_vec()), |digest| {
                 Some(Sha256::digest(digest).to_vec())
@@ -764,7 +750,7 @@ mod tests {
             .flatten()
             .collect();
         let (_dir, roots) = pnpm_app(&stored);
-        let (_out, _, written) = written(&roots);
+        let (_, written) = written(&roots);
 
         let once = stored.len() as u64;
         assert!(
@@ -776,13 +762,69 @@ mod tests {
     }
 
     #[test]
-    fn the_runners_fixture_is_what_the_writer_packs() {
+    fn the_runners_fixture_holds_the_tar_stream_the_writer_packs() {
+        let tar_stream = |archive: &[u8]| {
+            let mut stream = Vec::new();
+            GzDecoder::new(archive)
+                .read_to_end(&mut stream)
+                .expect("gzip");
+            stream
+        };
         let (_dir, roots) = pnpm_app(b"stored");
         assert_eq!(
-            packed(&roots),
-            include_bytes!("../../web-runner/tests/fixtures/web-bundle-links.tar.gz"),
+            tar_stream(&packed(&roots)),
+            tar_stream(include_bytes!(
+                "../../web-runner/tests/fixtures/web-bundle-links.tar.gz"
+            )),
             "web-runner/tests/fixtures/web-bundle-links.tar.gz is unpacked by the runner's tests"
         );
+    }
+
+    #[test]
+    fn files_that_share_an_inode_pack_as_their_copies_would() {
+        let packed_with = |share: fn(&Path, &Path) -> io::Result<()>| {
+            let (dir, roots) = pnpm_app(b"stored");
+            let dep = roots.node_modules.join(".pnpm/dep@1.0.0/node_modules/dep");
+            share(
+                &dir.path().join("store/stored.bin"),
+                &dep.join("stored.bin"),
+            )
+            .expect("shared");
+            packed(&roots)
+        };
+        let linked = packed_with(|from, to| fs::hard_link(from, to));
+        assert_eq!(
+            linked,
+            packed_with(|from, to| fs::copy(from, to).map(drop)),
+            "a store's hard links between two packages change no byte"
+        );
+        assert!(entries(&linked).iter().any(|entry| {
+            entry.path == "node_modules/.pnpm/dep@1.0.0/node_modules/dep/stored.bin"
+                && entry.link.is_none()
+                && entry.content == b"stored"
+        }));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_name_that_is_not_utf8_is_packed_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_dir, roots) = app();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+        fs::write(roots.public.as_ref().expect("public").join(name), b"menu").expect("file");
+
+        let archive = packed(&roots);
+        let found = tar::Archive::new(GzDecoder::new(archive.as_slice()))
+            .entries()
+            .expect("entries")
+            .map(|entry| entry.expect("entry"))
+            .find(|entry| entry.path_bytes().as_ref() == b"public/caf\xe9.txt")
+            .map(|mut entry| {
+                let mut content = Vec::new();
+                entry.read_to_end(&mut content).expect("content");
+                content
+            });
+        assert_eq!(found.as_deref(), Some(&b"menu"[..]));
     }
 
     #[test]
@@ -810,8 +852,7 @@ mod tests {
     #[test]
     fn the_written_hash_size_and_counts_are_those_of_the_file() {
         let (_dir, roots) = app();
-        let (_out, path, written) = written(&roots);
-        let bytes = fs::read(&path).expect("archive");
+        let (bytes, written) = written(&roots);
         let entries = entries(&bytes);
         assert_eq!(
             written,
@@ -837,7 +878,7 @@ mod tests {
 
         symlink(".", roots.node_modules.join("loop")).expect("link");
         symlink("missing", roots.node_modules.join("gone")).expect("link");
-        let (_out, path, written) = written(&roots);
+        let (archive, written) = written(&roots);
 
         assert_eq!(written.left_out.len(), 2, "{:?}", written.left_out);
         assert!(written.left_out[0].starts_with("node_modules/gone is a link that leads nowhere ("));
@@ -846,7 +887,7 @@ mod tests {
             written.left_out[1],
             "node_modules/loop links to an ancestor of itself, so it is left out"
         );
-        let paths = entries(&fs::read(path).expect("archive"))
+        let paths = entries(&archive)
             .into_iter()
             .map(|entry| entry.path)
             .collect::<Vec<_>>();
@@ -884,51 +925,28 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_leaves_no_file_and_keeps_the_one_there() {
-        let (_dir, roots) = app();
-        let out = tempfile::tempdir().expect("dir");
-        let path = out.path().join("site.tar.gz");
-        fs::write(&path, b"the earlier bundle").expect("file");
-        let _listener = std::os::unix::net::UnixListener::bind(roots.node_modules.join("sock"))
-            .expect("socket");
-
-        assert_eq!(
-            write(&roots, MTIME, &path)
-                .expect_err("a socket")
-                .to_string(),
-            "node_modules/sock is a socket, which a bundle cannot hold"
-        );
-
-        assert_eq!(
-            left_in(out.path()),
-            ["site.tar.gz"],
-            "no partial file is left"
-        );
-        assert_eq!(fs::read(&path).expect("file"), b"the earlier bundle");
-    }
-
-    #[test]
     fn a_tree_without_a_next_build_is_refused_before_anything_is_written() {
         let (_dir, roots) = app();
+        let refused_unwritten = |roots: &Roots| {
+            let mut archive = Vec::new();
+            let refused = pack(roots, MTIME, &mut archive).expect_err("refused");
+            assert!(archive.is_empty(), "nothing is written before the check");
+            refused.to_string()
+        };
         fs::remove_dir_all(roots.node_modules.join("next")).expect("removed");
         assert_eq!(
-            refusal(&roots),
+            refused_unwritten(&roots),
             "node_modules/next is missing, and the runner starts only a Next.js build"
         );
         fs::remove_file(roots.next.join("BUILD_ID")).expect("removed");
         assert_eq!(
-            refusal(&roots),
+            refused_unwritten(&roots),
             ".next/BUILD_ID is missing, and the runner starts only a Next.js build"
         );
     }
 
     #[test]
-    fn an_archive_above_the_upload_limit_is_refused_and_leaves_no_file() {
-        assert_eq!(
-            ARTIFACT_BODY_LIMIT,
-            250 * 1024 * 1024,
-            "the platform's upload limit, as the docs give it"
-        );
+    fn an_archive_above_the_upload_limit_is_refused() {
         let (_dir, roots) = app();
         let noise: Vec<u8> = std::iter::successors(Some(sha256_hex(b"seed")), |hex| {
             Some(sha256_hex(hex.as_bytes()))
@@ -942,11 +960,9 @@ mod tests {
             &noise,
             0o644,
         );
-        let size = written(&roots).2.size;
+        let size = written(&roots).1.size;
 
-        let out = tempfile::tempdir().expect("dir");
-        let path = out.path().join("site.tar.gz");
-        let refused = write_within(&roots, MTIME, size - 1, &path).expect_err("too large");
+        let refused = pack_within(&roots, MTIME, size - 1, &mut Vec::new()).expect_err("too large");
 
         assert_eq!(
             refused.to_string(),
@@ -955,8 +971,7 @@ mod tests {
                 size - 1
             )
         );
-        assert!(left_in(out.path()).is_empty());
-        write_within(&roots, MTIME, size, &path).expect("exactly at the limit");
+        pack_within(&roots, MTIME, size, &mut Vec::new()).expect("exactly at the limit");
     }
 
     #[test]

@@ -2,12 +2,12 @@
 
 Accepted 2026-11-09, as amended in section 15 (D1 to D7 and the
 corrections after them). #67, the archive writer, is implemented for
-v0.43.0; #61 follows; #66 shipped as `--skip-script` in v0.38.1; the
-platform's record (`web_bundles`) and the `deploy_checks` policy are
-deferred (D4, D7). Covers issues #61 (build once and deploy the artifact),
-#66 (an opt-in flag to skip the in-deploy checks) and #67 (leave
-`.next/cache` out of the artifact). Section 14 holds the questions for the maintainer, each with
-a proposed default. It builds on the web deploy lifecycle design
+v0.43.0; #61 and D1 to D6 are implemented with `--bundle`; #66 shipped as
+`--skip-script` in v0.38.1; the platform's record (`web_bundles`) and the
+`deploy_checks` policy are deferred (D4, D7). Covers issues #61 (build once
+and deploy the artifact), #66 (an opt-in flag to skip the in-deploy
+checks) and #67 (leave `.next/cache` out of the artifact). Section 14
+holds the questions for the maintainer, each with a proposed default. It builds on the web deploy lifecycle design
 (`docs/design-notes/web-deploy-lifecycle.md`, #62, #63, #64), proposed in
 parallel, which owns storage, registration and rollback; section 8 says
 where the two meet.
@@ -1112,7 +1112,8 @@ Decided 2026-11-09: the maintainer accepted every recommended default below.
 Since section 14 was decided, the lifecycle design shipped as
 `web_releases` (v0.38.0, with `V9__web_uploads.sql`; `V10` is now
 `web_upload_parts`), #66 shipped as `--skip-script`, and uploads stream and
-fall back to parts. The maintainer accepted these amendments:
+fall back to parts. The maintainer accepted these amendments. D1 to D6
+are implemented with `--bundle`, after the archive writer:
 
 | # | Amendment | Reason |
 |---|---|---|
@@ -1128,30 +1129,29 @@ fall back to parts. The maintainer accepted these amendments:
 directories and regular files. Both GNU tar and bsdtar store a second path
 to an inode they have already written, with more than one link, as a hard
 link member, and `h` makes a path reached through a symbolic link such a
-path. In pnpm's isolated layout, whose packages are hard links into its
-store and are reached through symbolic links from every package that
-depends on them, the host's tar therefore stored each package's bytes
-once. A writer that stored every path whole would pack a package once per
-path, and could take a bundle past the 250 MiB upload limit. So the writer
-keys every regular file on its device and inode, and a file reached again
-is a hard link entry to the first path it was packed at, with no bytes:
+path. In pnpm's isolated layout, whose package directories are symbolic
+links into `node_modules/.pnpm` from every package that depends on them,
+the host's tar therefore stored each package's bytes once. A writer that
+stored every path whole would pack a package once per path: on one
+isolated workspace, following every link reaches 4.3 GiB of files whose
+real paths hold 226 MiB. So the writer keys every regular file on its real
+path, and a file reached again is a hard link entry to the first path it
+was packed at, with no bytes:
 
-- on every repeat, not only for a file with more than one link, so a
-  file reached through several symbolic links is packed once whether its
-  store cloned or linked it;
+- the real path is the real path of the directory the file is in, which
+  the writer already resolves, joined with the file's name, or the
+  resolved path of a file that is itself a symbolic link;
+- two distinct files that share an inode, as a store's hard links do, are
+  each stored whole, so whether a store hard-linked or copied its files
+  changes no byte, and the same tree packed with one time by one CLI
+  version gives the same bytes on every host. Files are not deduplicated
+  by content;
 - the target always comes earlier in the archive, since it is the path
-  the file was packed at, and is never a left-out path: a cache is never
-  descended into, so a file that shares its inode with one is stored whole;
+  the file was packed at, and is never a left-out path, since a cache is
+  never descended into;
 - a target over 100 bytes is written with the GNU long-link record;
 - the runner already unpacks a hard link whose target stays inside the
   app, and counts it as no bytes against `WEB_ARTIFACT_MAX_BYTES`.
-
-The archive's bytes therefore follow the links on disk, not only the
-files' contents: a store that hard-links identical files of two packages
-on one file system and clones them on another gives two archives of one
-tree. The same tree with the same links on disk, packed with one time by
-one CLI version, gives the same bytes. Files are not deduplicated by
-content.
 
 **Correction to sections 2.2 and 2.3, accepted.**
 

@@ -1529,19 +1529,19 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
 - **The CLI packs a web app's bundle itself.** `cufflink deploy` in a web
   project no longer runs the host's `tar czfh`: it writes the archive in
   process, with one entry order, no owners and one modification time
-  (`SOURCE_DATE_EPOCH` when set), so the same tree with the same links on
-  disk, packed with one time by one CLI version, gives one SHA-256
+  (`SOURCE_DATE_EPOCH` when set), so the same tree packed with one time by
+  one CLI version gives one SHA-256 on every host
   ([web releases](deployment.md#web-releases)). Apart from the caches and
   links below, the archive holds the directories, files, contents and
   executable bits it held before. What differs:
   - **Modes** are `0755` for directories and executable files and `0644`
     for every other file, rather than each file's own;
   - **owners** are 0 with no names, and **every entry carries one time**;
-  - a file reached again, through a symbolic link or a hard link, is a
-    hard link to the first path it was packed at, as the host's tar did
-    for a file with more than one link; the writer does it for every
-    repeat, so a file one store cloned rather than linked is packed once
-    too;
+  - a file reached again through symbolic links is a hard link to the
+    first path it was packed at, found by its real path, so a package that
+    pnpm links into many places is packed once, as the host's tar packed a
+    file with more than one link; two distinct files that share an inode,
+    which the host's tar linked, are each stored whole;
   - **every `node_modules/.cache`** is left out, at any depth, as every
     `.next/cache` already was. Nothing reads either at run time;
   - **a link that leads nowhere, or back to a directory it is under**, is

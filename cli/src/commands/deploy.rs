@@ -1763,7 +1763,7 @@ async fn deploy_web(
     let platform = verify_platform_version(config, &client).await?;
     web_release::require_web_releases(&platform)?;
 
-    let pkg_json = read_package_json()?;
+    let pkg_json = read_package_json(&std::env::current_dir()?)?;
     let scripts = pkg_json["scripts"].as_object();
     web_checks(
         |script| scripts.is_some_and(|scripts| scripts.contains_key(script)),
@@ -1838,14 +1838,15 @@ async fn built_web_app(
     println!("  Build complete");
 
     println!("Creating the bundle...");
-    let node_modules = resolve_node_modules()?;
-    packed_app(&std::env::current_dir()?, node_modules.path(), mtime)
+    let app = std::env::current_dir()?;
+    let node_modules = resolve_node_modules(&app, || Command::new("pnpm"))?;
+    packed_app(&app, &node_modules, mtime)
 }
 
-fn packed_app(app: &Path, node_modules: PathBuf, mtime: u64) -> eyre::Result<Vec<u8>> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("bundle.tar.gz");
-    let written = web_bundle::write(&web_bundle::Roots::of_app(app, node_modules), mtime, &path)
+fn packed_app(app: &Path, node_modules: &NodeModules, mtime: u64) -> eyre::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let roots = web_bundle::Roots::of_app(app, node_modules.path());
+    let written = web_bundle::pack(&roots, mtime, &mut bytes)
         .map_err(|e| eyre::eyre!("Cannot pack the bundle: {e}"))?;
     written
         .left_out
@@ -1855,7 +1856,7 @@ fn packed_app(app: &Path, node_modules: PathBuf, mtime: u64) -> eyre::Result<Vec
         "  Packed {} entries ({} bytes extracted) into {} bytes, SHA-256 {}",
         written.entries, written.extracted_bytes, written.size, written.sha256
     );
-    Ok(std::fs::read(&path)?)
+    Ok(bytes)
 }
 
 fn check_pnpm_workspace() -> eyre::Result<()> {
@@ -1881,9 +1882,9 @@ fn check_pnpm_workspace() -> eyre::Result<()> {
     Ok(())
 }
 
-fn read_package_json() -> eyre::Result<serde_json::Value> {
-    let content = std::fs::read_to_string("package.json")
-        .map_err(|_| eyre::eyre!("package.json not found in current directory"))?;
+fn read_package_json(dir: &Path) -> eyre::Result<serde_json::Value> {
+    let content = std::fs::read_to_string(dir.join("package.json"))
+        .map_err(|_| eyre::eyre!("package.json not found in {}", dir.display()))?;
     serde_json::from_str(&content).map_err(|e| eyre::eyre!("Failed to parse package.json: {}", e))
 }
 
@@ -1944,23 +1945,27 @@ impl NodeModules {
     }
 }
 
-fn resolve_node_modules() -> eyre::Result<NodeModules> {
-    if let Some(root) = find_pnpm_workspace_root() {
+fn resolve_node_modules(app: &Path, pnpm: impl FnOnce() -> Command) -> eyre::Result<NodeModules> {
+    if let Some(root) = find_pnpm_workspace_root(app) {
         println!("  Detected pnpm monorepo, creating pruned node_modules...");
-        match pnpm_deploy_node_modules(&root) {
+        match pnpm_deploy_node_modules(pnpm, &root, app) {
             Ok(deployed) => return Ok(NodeModules::Pruned(deployed)),
             Err(err) => eprintln!("  {err}\n  Falling back to nearest node_modules..."),
         }
     }
 
-    find_node_modules().map(NodeModules::Nearest)
+    find_node_modules_from(app).map(NodeModules::Nearest)
 }
 
-fn pnpm_deploy_node_modules(root: &Path) -> eyre::Result<tempfile::TempDir> {
-    let pkg_name = read_package_name()?;
+fn pnpm_deploy_node_modules(
+    pnpm: impl FnOnce() -> Command,
+    root: &Path,
+    app: &Path,
+) -> eyre::Result<tempfile::TempDir> {
+    let pkg_name = read_package_name(app)?;
     let deployed = tempfile::tempdir()?;
 
-    let output = Command::new("pnpm")
+    let output = pnpm()
         .args(["--filter", &pkg_name, "deploy", "--prod"])
         .arg(deployed.path())
         .current_dir(root)
@@ -1978,29 +1983,18 @@ fn pnpm_deploy_node_modules(root: &Path) -> eyre::Result<tempfile::TempDir> {
     eyre::bail!("pnpm deploy failed:\n{}", format_command_output(&output));
 }
 
-fn read_package_name() -> eyre::Result<String> {
-    read_package_json()?
+fn read_package_name(app: &Path) -> eyre::Result<String> {
+    read_package_json(app)?
         .get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| eyre::eyre!("package.json missing 'name' field"))
 }
 
-fn find_pnpm_workspace_root() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("pnpm-lock.yaml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
-}
-
-fn find_node_modules() -> eyre::Result<std::path::PathBuf> {
-    find_node_modules_from(&std::env::current_dir()?)
+fn find_pnpm_workspace_root(app: &Path) -> Option<PathBuf> {
+    app.ancestors()
+        .find(|dir| dir.join("pnpm-lock.yaml").exists())
+        .map(Path::to_path_buf)
 }
 
 fn find_node_modules_from(start: &Path) -> eyre::Result<std::path::PathBuf> {
@@ -4294,6 +4288,79 @@ mod tests {
         install_package(&app_nm, REQUIRED_PACKAGE);
 
         assert_eq!(find_node_modules_from(&app).unwrap(), app_nm);
+    }
+
+    fn workspace_app() -> (tempfile::TempDir, PathBuf) {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("pnpm-lock.yaml"), "").unwrap();
+        install_package(&workspace.path().join("node_modules"), REQUIRED_PACKAGE);
+        let app = workspace.path().join("apps").join("site");
+        std::fs::create_dir_all(app.join(".next")).unwrap();
+        std::fs::write(app.join(".next/BUILD_ID"), "build-1").unwrap();
+        std::fs::write(app.join("package.json"), r#"{"name":"site"}"#).unwrap();
+        (workspace, app)
+    }
+
+    fn fake_pnpm(dir: &Path, script: &str) -> impl FnOnce() -> Command {
+        let path = dir.join("pnpm.sh");
+        std::fs::write(&path, script).unwrap();
+        move || {
+            let mut sh = Command::new("sh");
+            sh.arg(path);
+            sh
+        }
+    }
+
+    const PRUNING_PNPM: &str = r#"[ "$1 $2 $3 $4" = "--filter site deploy --prod" ] || exit 3
+mkdir -p "$5/node_modules/next" && echo pruned > "$5/node_modules/next/package.json"
+"#;
+
+    #[test]
+    fn a_pruned_node_modules_lives_until_the_app_is_packed_and_goes_with_it() {
+        let (workspace, app) = workspace_app();
+        let node_modules =
+            resolve_node_modules(&app, fake_pnpm(workspace.path(), PRUNING_PNPM)).unwrap();
+        let pruned = node_modules.path();
+        assert!(matches!(node_modules, NodeModules::Pruned(_)));
+
+        let archive = packed_app(&app, &node_modules, 1_762_646_400).unwrap();
+        let mut packed = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
+        let next = packed
+            .entries()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().unwrap() == Path::new("node_modules/next/package.json"));
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut next.expect("the pruned package"), &mut content)
+            .unwrap();
+        assert_eq!(
+            content, "pruned\n",
+            "the pruned node_modules, not the workspace's"
+        );
+
+        assert!(pruned.exists());
+        drop(node_modules);
+        assert!(!pruned.exists(), "the pruned copy goes with its owner");
+    }
+
+    #[test]
+    fn a_failed_pnpm_deploy_falls_back_to_the_nearest_node_modules() {
+        let (workspace, app) = workspace_app();
+        let node_modules =
+            resolve_node_modules(&app, fake_pnpm(workspace.path(), "exit 1\n")).unwrap();
+        assert!(matches!(
+            &node_modules,
+            NodeModules::Nearest(path) if *path == workspace.path().join("node_modules")
+        ));
+    }
+
+    #[test]
+    fn outside_a_pnpm_workspace_the_nearest_node_modules_is_used_without_pnpm() {
+        let (workspace, app) = workspace_app();
+        std::fs::remove_file(workspace.path().join("pnpm-lock.yaml")).unwrap();
+        let node_modules =
+            resolve_node_modules(&app, || panic!("pnpm is not run outside a workspace")).unwrap();
+        assert_eq!(node_modules.path(), workspace.path().join("node_modules"));
     }
 
     #[test]
