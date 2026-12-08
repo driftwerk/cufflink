@@ -2,7 +2,7 @@ use crate::digest::sha256_hex;
 use cufflink_types::ServiceMode;
 use flate2::{bufread::GzDecoder, Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
@@ -56,10 +56,15 @@ fn partial(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_whole<T>(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> eyre::Result<T>,
+) -> eyre::Result<T> {
     let partial = partial(path);
-    std::fs::write(&partial, bytes)
-        .and_then(|()| std::fs::rename(&partial, path))
+    std::fs::File::create(&partial)
+        .map_err(eyre::Report::from)
+        .and_then(|mut file| write(&mut file))
+        .and_then(|written| Ok(std::fs::rename(&partial, path).map(|()| written)?))
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&partial);
         })
@@ -125,7 +130,7 @@ impl Bundle {
 
     pub(crate) fn write(&self, path: &Path) -> eyre::Result<File> {
         let bytes = self.encoded()?;
-        write_whole(path, &bytes)
+        write_whole(path, |file| Ok(file.write_all(&bytes)?))
             .map_err(|e| eyre::eyre!("Cannot write the bundle {}: {e}", path.display()))?;
         Ok(File::of(&bytes))
     }

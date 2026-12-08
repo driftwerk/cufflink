@@ -3,18 +3,17 @@ use crate::commands::services::{self, Status};
 use crate::commands::{native, version, web_release};
 use crate::config::CliConfig;
 use crate::project_config::{Declaring, ProjectConfig};
+use crate::web_bundle::{self, REQUIRED_PACKAGE};
 use cufflink_types::manifest::validate::{active_refusal, inactive_refusal};
 use cufflink_types::ServiceMode;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 const CLI_DEPLOY_API_VERSION: u32 = 1;
-
-const REQUIRED_PACKAGE: &str = "next";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeployFlags {
@@ -1810,6 +1809,7 @@ async fn built_web_app(
     project: Option<&ProjectConfig>,
     env: Option<&str>,
 ) -> eyre::Result<Vec<u8>> {
+    let mtime = web_bundle::entry_time(SystemTime::now())?;
     println!("Resolving service configs...");
     let local_envs = resolve_local_build_envs(project, env)?;
     let mut build_envs: HashMap<String, String> = fetch_service_configs(config, service_id)
@@ -1837,12 +1837,21 @@ async fn built_web_app(
     }
     println!("  Build complete");
 
-    if !Path::new(".next").exists() {
-        eyre::bail!("Next.js build output not found at .next/");
-    }
-
     println!("Creating the bundle...");
-    create_web_tarball()
+    let node_modules = resolve_node_modules()?;
+    packed_app(&std::env::current_dir()?, node_modules.path(), mtime)
+}
+
+fn packed_app(app: &Path, node_modules: PathBuf, mtime: u64) -> eyre::Result<Vec<u8>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bundle.tar.gz");
+    let written = web_bundle::write(&web_bundle::Roots::of_app(app, node_modules), mtime, &path)
+        .map_err(|e| eyre::eyre!("Cannot pack the bundle: {e}"))?;
+    println!(
+        "  Packed {} entries ({} bytes extracted) into {} bytes, SHA-256 {}",
+        written.entries, written.extracted_bytes, written.size, written.sha256
+    );
+    Ok(std::fs::read(&path)?)
 }
 
 fn check_pnpm_workspace() -> eyre::Result<()> {
@@ -1917,93 +1926,48 @@ fn format_command_output(output: &std::process::Output) -> String {
         .join("\n")
 }
 
-fn create_web_tarball() -> eyre::Result<Vec<u8>> {
-    let cwd = std::env::current_dir()?;
-    let nm_dir = resolve_node_modules()?;
+enum NodeModules {
+    Pruned(tempfile::TempDir),
+    Nearest(PathBuf),
+}
 
-    let staging = tempfile::tempdir()?;
-    let stage = staging.path();
-
-    let next_dir = cwd.join(".next");
-    if next_dir.exists() {
-        std::os::unix::fs::symlink(&next_dir, stage.join(".next"))?;
-    }
-
-    std::os::unix::fs::symlink(&nm_dir, stage.join("node_modules"))?;
-
-    std::os::unix::fs::symlink(cwd.join("package.json"), stage.join("package.json"))?;
-
-    let public_dir = cwd.join("public");
-    let has_public = public_dir.exists();
-    if has_public {
-        std::os::unix::fs::symlink(&public_dir, stage.join("public"))?;
-    }
-
-    let output = Command::new("tar")
-        .args(web_tarball_args(has_public))
-        .current_dir(stage)
-        .output()?;
-
-    if !output.status.success() {
-        eyre::bail!("tar command failed:\n{}", format_command_output(&output));
-    }
-
-    if let Some(parent) = nm_dir.parent() {
-        if parent.starts_with(std::env::temp_dir()) {
-            let _ = std::fs::remove_dir_all(parent);
+impl NodeModules {
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Pruned(deployed) => deployed.path().join("node_modules"),
+            Self::Nearest(path) => path.clone(),
         }
     }
-
-    Ok(output.stdout)
 }
 
-fn web_tarball_args(has_public: bool) -> impl Iterator<Item = &'static str> {
-    [
-        "czfh",
-        "-",
-        "--exclude=.next/cache",
-        ".next",
-        "node_modules",
-        "package.json",
-    ]
-    .into_iter()
-    .chain(has_public.then_some("public"))
-}
-
-fn resolve_node_modules() -> eyre::Result<std::path::PathBuf> {
+fn resolve_node_modules() -> eyre::Result<NodeModules> {
     if let Some(root) = find_pnpm_workspace_root() {
         println!("  Detected pnpm monorepo, creating pruned node_modules...");
         match pnpm_deploy_node_modules(&root) {
-            Ok(node_modules) => return Ok(node_modules),
+            Ok(deployed) => return Ok(NodeModules::Pruned(deployed)),
             Err(err) => eprintln!("  {err}\n  Falling back to nearest node_modules..."),
         }
     }
 
-    find_node_modules()
+    find_node_modules().map(NodeModules::Nearest)
 }
 
-fn pnpm_deploy_node_modules(root: &Path) -> eyre::Result<std::path::PathBuf> {
+fn pnpm_deploy_node_modules(root: &Path) -> eyre::Result<tempfile::TempDir> {
     let pkg_name = read_package_name()?;
-    let deploy_dir = tempfile::tempdir()?.keep();
+    let deployed = tempfile::tempdir()?;
 
     let output = Command::new("pnpm")
-        .args([
-            "--filter",
-            &pkg_name,
-            "deploy",
-            "--prod",
-            &deploy_dir.display().to_string(),
-        ])
+        .args(["--filter", &pkg_name, "deploy", "--prod"])
+        .arg(deployed.path())
         .current_dir(root)
         .output()?;
 
-    let node_modules = deploy_dir.join("node_modules");
-    if output.status.success() && node_modules.join(REQUIRED_PACKAGE).exists() {
+    let pruned = deployed.path().join("node_modules").join(REQUIRED_PACKAGE);
+    if output.status.success() && pruned.exists() {
         println!("  Pruned node_modules ready");
-        return Ok(node_modules);
+        return Ok(deployed);
     }
 
-    let _ = std::fs::remove_dir_all(&deploy_dir);
     if output.status.success() {
         eyre::bail!("pnpm deploy succeeded but produced no `{REQUIRED_PACKAGE}` package");
     }
@@ -4352,26 +4316,5 @@ mod tests {
             format_command_output(&output(0, "", "only stderr\n")),
             "only stderr"
         );
-    }
-
-    #[test]
-    fn web_tarball_args_exclude_the_build_cache() {
-        assert_eq!(
-            web_tarball_args(false).collect::<Vec<_>>(),
-            [
-                "czfh",
-                "-",
-                "--exclude=.next/cache",
-                ".next",
-                "node_modules",
-                "package.json"
-            ]
-        );
-    }
-
-    #[test]
-    fn web_tarball_args_add_public_only_when_present() {
-        assert_eq!(web_tarball_args(true).last(), Some("public"));
-        assert_eq!(web_tarball_args(false).last(), Some("package.json"));
     }
 }
