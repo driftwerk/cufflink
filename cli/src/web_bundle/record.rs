@@ -167,7 +167,8 @@ impl Mismatch {
 
 impl Checks {
     pub(crate) fn line(&self) -> String {
-        let names = |scripts: &[WebScript]| listed(&scripts.iter().map(|s| s.name()).collect::<Vec<_>>());
+        let names =
+            |scripts: &[WebScript]| listed(&scripts.iter().map(|s| s.name()).collect::<Vec<_>>());
         let ran = (!self.ran.is_empty()).then(|| format!("{} passed", names(&self.ran)));
         let skipped = (!self.skipped.is_empty()).then(|| {
             let flags = self
@@ -323,7 +324,11 @@ mod tests {
     #[test]
     fn the_first_entry_is_the_record_and_it_reads_as_it_was_written() {
         let dir = tempfile::tempdir().expect("dir");
-        let written = record("site", "staging", &[("NEXT_PUBLIC_API_URL", "https://api.example.com")]);
+        let written = record(
+            "site",
+            "staging",
+            &[("NEXT_PUBLIC_API_URL", "https://api.example.com")],
+        );
         let (path, _) = testing::bundle(dir.path(), &written);
         let bytes = std::fs::read(&path).expect("bundle");
 
@@ -346,8 +351,9 @@ mod tests {
             json!(["NEXT_PUBLIC_API_URL"]),
             "names, never values"
         );
-        assert!(!String::from_utf8_lossy(&written.encoded().expect("json"))
-            .contains("api.example.com"));
+        assert!(
+            !String::from_utf8_lossy(&written.encoded().expect("json")).contains("api.example.com")
+        );
     }
 
     #[test]
@@ -374,9 +380,12 @@ mod tests {
             refusal(&with("service", json!("other"))),
             "it says it is other (mode: web), and its manifest is of site (mode: web)"
         );
-        assert!(refusal(&json!({"service": "site"})).starts_with("its record is not a web bundle's ("));
-        assert!(refusal(&with("checks", json!("all")))
-            .starts_with("it is not a format 1 web bundle ("));
+        assert!(
+            refusal(&json!({"service": "site"})).starts_with("its record is not a web bundle's (")
+        );
+        assert!(
+            refusal(&with("checks", json!("all"))).starts_with("it is not a format 1 web bundle (")
+        );
 
         let large = vec![b' '; RECORD_LIMIT as usize + 1];
         assert_eq!(
@@ -422,12 +431,15 @@ mod tests {
 
     #[test]
     fn a_build_env_digest_covers_names_and_values_and_records_no_value() {
-        let digest = |pairs: &[(&str, &str)]| {
-            BuildEnv::of(None, &values(pairs), BTreeSet::new()).digest
-        };
+        let digest =
+            |pairs: &[(&str, &str)]| BuildEnv::of(None, &values(pairs), BTreeSet::new()).digest;
         let one = digest(&[("AB", "C")]);
         assert_eq!(one, digest(&[("AB", "C")]));
-        assert_ne!(one, digest(&[("A", "BC")]), "bytes moved between name and value");
+        assert_ne!(
+            one,
+            digest(&[("A", "BC")]),
+            "bytes moved between name and value"
+        );
         assert_ne!(one, digest(&[("AB", "D")]));
         assert_ne!(digest(&[("A", "1"), ("B", "2")]), digest(&[("A", "12")]));
         assert_eq!(
@@ -435,8 +447,14 @@ mod tests {
             crate::digest::sha256_hex(b""),
             "no values, one digest"
         );
-        let env = BuildEnv::of(Some("staging".into()), &values(&[("A", "secret-ish")]), BTreeSet::new());
-        assert!(!serde_json::to_string(&env).expect("json").contains("secret-ish"));
+        let env = BuildEnv::of(
+            Some("staging".into()),
+            &values(&[("A", "secret-ish")]),
+            BTreeSet::new(),
+        );
+        assert!(!serde_json::to_string(&env)
+            .expect("json")
+            .contains("secret-ish"));
     }
 
     #[test]
@@ -477,7 +495,10 @@ mod tests {
             .refusal(None)
             .contains("\n  NEXT_PUBLIC_API_URL is set for both, and its value differs\n"));
         assert!(built
-            .mismatch(&env(&[("NEXT_PUBLIC_API_URL", "b"), ("NEXT_PUBLIC_OLD", "x")]))
+            .mismatch(&env(&[
+                ("NEXT_PUBLIC_API_URL", "b"),
+                ("NEXT_PUBLIC_OLD", "x")
+            ]))
             .expect("differs")
             .refusal(None)
             .contains(

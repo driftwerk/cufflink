@@ -277,7 +277,7 @@ All commands accept `--env/-e <name>` to pick an `[environments.<name>]` block f
 | `cufflink install <source>` | Install a package from GitHub or a local path |
 | `cufflink deploy-package <name> [--skip a,b]` | Deploy every component of an installed package |
 | `cufflink deploy [--plan] [--allow-destructive] [--accept-drift] [--purge] [--inactive] [--commit-hash <sha>] [--tenant <slug>] [--bundle <file>]` | Build and deploy the service in the current directory (`--bundle`: deploy [a bundle](docs/deployment.md#bundles) and build nothing; `--plan`: say what it would do and deploy nothing; `--accept-drift`, `--purge`: under an enforced [schema guard](docs/schema-ownership.md#the-schema-guard); `--inactive`: [without starting it](docs/deployment.md#deploying-a-service-inactive)) |
-| `cufflink build --bundle <file> [--commit-hash <sha>]` | Build the service into [a bundle](docs/deployment.md#bundles) and send nothing |
+| `cufflink build --bundle <file> [--commit-hash <sha>] [--skip-script <script>]...` | Build the service or web app into [a bundle](docs/deployment.md#bundles) and send nothing (a web app with the build-time values of `--env`: [web apps](docs/deployment.md#web-apps)) |
 | `cufflink rollback [--version N \| --commit <sha>] [--service <name>] [--allow-destructive]` | Roll back to a previous deployment, by its version or [its commit](docs/deployment.md#rolling-back-to-a-commit) |
 | `cufflink status` | Show service status |
 | `cufflink logs [--follow] [--since 1h] [--search text] [--level warn] [-n 100]` | Query or tail service logs |

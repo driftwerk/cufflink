@@ -135,7 +135,6 @@ impl Bundle {
             .map_err(|e| eyre::eyre!("Cannot write the bundle {}: {e}", path.display()))?;
         Ok(File::of(&bytes))
     }
-
 }
 
 /// A bundle file, told apart by what its gzip stream begins with: the JSON
@@ -143,14 +142,16 @@ impl Bundle {
 #[derive(Debug)]
 pub(crate) enum Read {
     Wasm(Bundle, File),
-    Web(Record, Vec<u8>, File),
+    Web(Box<Record>, Vec<u8>, File),
 }
 
 impl Read {
     fn of(bytes: Vec<u8>) -> eyre::Result<Self> {
         let file = File::of(&bytes);
         match is_archive(&bytes) {
-            true => Record::of_archive(&bytes).map(|record| Self::Web(record, bytes, file)),
+            true => {
+                Record::of_archive(&bytes).map(|record| Self::Web(Box::new(record), bytes, file))
+            }
             false => Bundle::decoded(&bytes).map(|bundle| Self::Wasm(bundle, file)),
         }
     }
@@ -391,7 +392,7 @@ mod tests {
         assert!(matches!(
             read(&web).expect("read"),
             Read::Web(read, held, file)
-                if read == record && held == bytes
+                if *read == record && held == bytes
                     && file == File { size: bytes.len(), sha256: written.sha256.clone() }
         ));
 

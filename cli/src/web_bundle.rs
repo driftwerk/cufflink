@@ -786,7 +786,12 @@ mod tests {
 
     #[test]
     fn the_runners_fixture_is_what_the_writer_packs() {
+        let record = Record {
+            cli_version: "0.34.0".into(),
+            ..testing::record("site", "staging", &[])
+        };
         let (_dir, roots) = pnpm_app(b"stored");
+        let roots = roots.recording(&record).expect("recorded");
         assert_eq!(
             packed(&roots),
             include_bytes!("../../web-runner/tests/fixtures/web-bundle-links.tar.gz"),

@@ -510,7 +510,7 @@ pub async fn run_bundle(
         crate::bundle::Read::Web(record, bytes, file) => {
             let bundle = WebBundle {
                 path,
-                record,
+                record: *record,
                 bytes,
                 file,
             };
@@ -3809,8 +3809,7 @@ mod tests {
                 sha256: built.sha256.clone(),
             },
         };
-        let ended =
-            deploy_web_bundle(&config, flags, Some(project), Some(env), bundle, None).await;
+        let ended = deploy_web_bundle(&config, flags, Some(project), Some(env), bundle, None).await;
         (ended, asked)
     }
 
@@ -3876,7 +3875,10 @@ mod tests {
         );
         let release = &asked.bodies()[5];
         assert_eq!(release["manifest"], built.record.manifest);
-        assert_eq!(release["commit_hash"], "4f2a9c1", "the commit the bundle records");
+        assert_eq!(
+            release["commit_hash"], "4f2a9c1",
+            "the commit the bundle records"
+        );
         assert_eq!(
             release["web_artifact"],
             serde_json::json!({"sha256": built.sha256, "size": built.bytes.len()}),
@@ -3931,7 +3933,11 @@ mod tests {
              Upgrade the platform, or deploy with a CLI older than v0.38.0",
             "past the comparison, refused by the platform's features alone"
         );
-        assert_eq!(asked.requests(), ["GET /api/version"], "nothing is uploaded");
+        assert_eq!(
+            asked.requests(),
+            ["GET /api/version"],
+            "nothing is uploaded"
+        );
     }
 
     #[tokio::test]
@@ -4054,18 +4060,25 @@ mod tests {
             []
         );
         let unread = |refused: eyre::Report| refused.to_string();
-        let down = unread(platform_configs(&config, "7", "site").await.expect_err("down"));
+        let down = unread(
+            platform_configs(&config, "7", "site")
+                .await
+                .expect_err("down"),
+        );
         assert!(
             down.starts_with(&format!(
                 "Cannot read site's configs on {} (500 Internal Server Error: ",
                 config.api_url
-            )) && down.ends_with(
-                "): the build would be given only the values Cufflink.toml declares"
-            ),
+            )) && down
+                .ends_with("): the build would be given only the values Cufflink.toml declares"),
             "{down}"
         );
-        assert!(unread(platform_configs(&config, "7", "site").await.expect_err("garbled"))
-            .contains("(an answer that is not its configs: "));
+        assert!(unread(
+            platform_configs(&config, "7", "site")
+                .await
+                .expect_err("garbled")
+        )
+        .contains("(an answer that is not its configs: "));
         assert_eq!(asked.count(), 4);
     }
 

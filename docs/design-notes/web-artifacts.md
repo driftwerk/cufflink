@@ -1,7 +1,7 @@
 # Web bundles: build once, deploy the bytes, and say when the checks were skipped
 
-Accepted 2026-11-09, as amended in section 15 (D1 to D7). #67, the
-archive writer, is implemented for v0.43.0; #61 follows; #66 shipped as
+Accepted 2026-11-09, as amended in section 15 (D1 to D7). #61 and #67
+are implemented for v0.43.0 as amended in section 15; #66 shipped as
 `--skip-script` in v0.38.1; the platform's record (`web_bundles`) and the
 `deploy_checks` policy are deferred (D4, D7). Covers issues #61 (build once and deploy the artifact), #66 (an
 opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out of

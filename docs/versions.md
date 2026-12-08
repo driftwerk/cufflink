@@ -448,6 +448,17 @@ The web runner is independent of both: a runner of any release reads the
 content keys as it reads the earlier ones, since they are opaque, and
 switches on the events of releases and rollbacks alike.
 
+A web app's bundle is deployed from v0.43.0 on, by the CLI alone:
+
+| CLI | Platform | Outcome |
+|-----|----------|---------|
+| v0.43.0 or newer | any with `web_releases` (v0.38.0 or newer) | `deploy --bundle` releases a web bundle as a deploy from source releases its archive; `build --bundle` asks no platform anything |
+| v0.43.0 or newer | without `web_releases` | refused before anything is sent beyond `/api/version` |
+| older | any | a web bundle is not a bundle to it (`it is not a bundle (…)`) |
+
+A web runner of any release unpacks a web bundle: its record is one more
+file under `.cufflink/`, which `next start` never serves.
+
 A web bundle above 32 MiB can go up in parts from v0.40.0 on (`web_bundle_parts`):
 
 | CLI | Platform | Outcome |
@@ -1551,6 +1562,38 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     is packed, before anything is sent;
   - a `SOURCE_DATE_EPOCH` that is not a non-negative whole number is
     refused before the build.
+
+- **Web apps are bundled.** `cufflink build --bundle <file> --env <env>`
+  in a web project runs the checks, builds the app and writes the archive
+  the platform stores, sending nothing and needing no platform
+  credential; `cufflink deploy --bundle <file>` releases that file with no
+  build ([web apps](deployment.md#web-apps)). The archive's first entry is
+  its record, `.cufflink/bundle.json`, in every web archive the CLI
+  writes, a deploy from source's included.
+  - **`[web].build_env`** in `Cufflink.toml` names the values a web build
+    is given. Absent, a build is given every value as before. The bundle
+    records the names and one digest of names and values, and `deploy
+    --bundle` refuses a bundle whose digest is not the target
+    environment's, computed from `Cufflink.toml` alone, before anything is
+    sent. An older CLI ignores the table.
+  - **`CUFFLINK_COMMIT_HASH`** is given to every web build: the commit the
+    bundle records.
+  - A shell's `NEXT_PUBLIC_*` variable that is not one of the build's
+    values is warned of, and its name, never its value, is recorded.
+  - **`cufflink build` takes `--skip-script`**, as `deploy` does, and the
+    record says which checks ran and which were skipped.
+  - **A deploy from source reads the platform's configs or stops.** A read
+    that fails is no longer a build with only the local values, and a
+    secret, answered as `***`, is no longer handed to the build.
+  - **`--skip-script` with `--bundle` is a usage error** (exit 2, from
+    clap) for a bundle of either kind; a WASM bundle's exited 1 before.
+  - **`--plan` is refused for a web app** (exit 1, before anything is
+    sent), from source or from a bundle: a web app has no schema to plan,
+    and the deploy used to release it.
+  - A failed build or config sync inside a web deploy says its own words,
+    then `; nothing was released`; the `the build failed;` prefix is gone.
+  - A web bundle cannot be deployed by a CLI before v0.43.0 (`it is not a
+    bundle`).
 
   The platform and the web runner are unchanged.
 

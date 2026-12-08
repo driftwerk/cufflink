@@ -59,10 +59,14 @@ impl SkippedScripts {
     pub(crate) const NONE: Self = Self([false; 3]);
 
     pub fn of(scripts: impl IntoIterator<Item = WebScript>) -> Self {
-        Self(scripts.into_iter().fold(Self::NONE.0, |mut skipped, script| {
-            skipped[script as usize] = true;
-            skipped
-        }))
+        Self(
+            scripts
+                .into_iter()
+                .fold(Self::NONE.0, |mut skipped, script| {
+                    skipped[script as usize] = true;
+                    skipped
+                }),
+        )
     }
 
     fn contains(self, script: WebScript) -> bool {
@@ -571,9 +575,8 @@ mod tests {
 
     #[test]
     fn build_values_narrow_before_opening_the_vault() {
-        let (_dir, narrowed) = project(
-            "\n[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\", \"NEXT_PUBLIC_SITE_NAME\"]\n",
-        );
+        let (_dir, narrowed) =
+            project("\n[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\", \"NEXT_PUBLIC_SITE_NAME\"]\n");
         assert_eq!(
             build_values(Some(&narrowed), Some("staging"), None).expect("no vault opened"),
             BuildValues {
@@ -623,9 +626,8 @@ mod tests {
                 key: "NEXT_PUBLIC_TOKEN".into(),
             },
         ];
-        let (_dir, narrowed) = project(
-            "\n[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\", \"NEXT_PUBLIC_REGION\"]\n",
-        );
+        let (_dir, narrowed) =
+            project("\n[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\", \"NEXT_PUBLIC_REGION\"]\n");
         assert_eq!(
             build_values(Some(&narrowed), Some("staging"), Some(&platform))
                 .expect("values")
@@ -677,14 +679,19 @@ mod tests {
         }];
         let dir = tempfile::tempdir().expect("dir");
         let unnarrowed = ProjectConfig::parsed(
-            &SITE.replace("[environments.staging.secrets]\nNEXT_PUBLIC_MAPS_KEY = \"maps:key\"\n", ""),
+            &SITE.replace(
+                "[environments.staging.secrets]\nNEXT_PUBLIC_MAPS_KEY = \"maps:key\"\n",
+                "",
+            ),
             dir.path(),
         )
         .expect("a project without vault secrets");
-        assert!(build_values(Some(&unnarrowed), Some("staging"), Some(&committed))
-            .expect_err("set by the CLI")
-            .to_string()
-            .starts_with("CUFFLINK_COMMIT_HASH is one of the build's values"));
+        assert!(
+            build_values(Some(&unnarrowed), Some("staging"), Some(&committed))
+                .expect_err("set by the CLI")
+                .to_string()
+                .starts_with("CUFFLINK_COMMIT_HASH is one of the build's values")
+        );
     }
 
     #[test]
@@ -720,7 +727,11 @@ mod tests {
                 .map(|(_, value)| value.map(|value| value.to_os_string()))
         };
         assert_eq!(commit(Some("4f2a9c1")), Some(Some("4f2a9c1".into())));
-        assert_eq!(commit(None), Some(None), "removed, not inherited from the shell");
+        assert_eq!(
+            commit(None),
+            Some(None),
+            "removed, not inherited from the shell"
+        );
     }
 
     #[test]
@@ -822,7 +833,10 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
         };
-        assert_eq!(output_of(&output("  out line  \n", "err line")), "out line\nerr line");
+        assert_eq!(
+            output_of(&output("  out line  \n", "err line")),
+            "out line\nerr line"
+        );
         assert_eq!(output_of(&output("", "only stderr\n")), "only stderr");
     }
 }

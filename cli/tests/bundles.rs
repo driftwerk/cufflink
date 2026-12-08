@@ -298,8 +298,16 @@ esac
         (bundle, built)
     }
 
-    async fn web_releases(&self) -> Vec<(i64, Value, Value)> {
-        let id = self.service_named("site").await.expect("the app is deployed");
+    async fn web_releases(&self) -> Vec<(Value, Value)> {
+        let id = self
+            .service_named("site")
+            .await
+            .expect("the app is deployed");
+        let (status, running) = self
+            .platform
+            .api_get(&self.tenant, &format!("/api/services/{id}/web/status"))
+            .await;
+        assert_eq!(status, 200, "{running}");
         let (status, body) = self
             .platform
             .api_get(&self.tenant, &format!("/api/services/{id}/deployments"))
@@ -310,9 +318,13 @@ esac
             .expect("deployments")
             .iter()
             .map(|deployment| {
+                let current = deployment["version"] == running["version"];
                 (
-                    deployment["version"].as_i64().expect("version"),
-                    deployment["web_artifact_hash"].clone(),
+                    if current {
+                        running["artifact_hash"].clone()
+                    } else {
+                        Value::Null
+                    },
                     deployment["commit_hash"].clone(),
                 )
             })
@@ -510,14 +522,23 @@ async fn cf8_a_web_bundle_is_built_without_the_platform_and_deployed_twice() {
     let (bundle, built) = world.web_bundle("site.bundle", COMMITS[0]);
     let sha256 = sha256_of(&bundle);
     assert!(
-        built.lines().any(|line| line == format!("  SHA-256:   {sha256}")),
+        built
+            .lines()
+            .any(|line| line == format!("  SHA-256:   {sha256}")),
         "{built}"
     );
     assert!(built.contains("  Checks:    lint passed"), "{built}");
-    assert_eq!(world.service_named("site").await, None, "a build sends nothing");
+    assert_eq!(
+        world.service_named("site").await,
+        None,
+        "a build sends nothing"
+    );
 
     let entries = archived(&bundle);
-    assert_eq!(entries[0].0, ".cufflink/bundle.json", "the record comes first");
+    assert_eq!(
+        entries[0].0, ".cufflink/bundle.json",
+        "the record comes first"
+    );
     let record: Value = serde_json::from_slice(&entries[0].1).expect("record");
     assert_eq!(
         (
@@ -556,7 +577,7 @@ async fn cf8_a_web_bundle_is_built_without_the_platform_and_deployed_twice() {
     assert!(deployed.contains("Released site v"), "{deployed}");
     assert_eq!(
         world.web_releases().await,
-        [(1, json!(sha256), json!(COMMITS[0]))],
+        [(json!(sha256), json!(COMMITS[0]))],
         "the platform records the file's hash and the bundle's commit"
     );
 
@@ -641,7 +662,7 @@ async fn cf8_a_web_bundle_and_its_source_deploy_release_the_same_way() {
 
     let (bundle, _) = world.web_bundle("site.bundle", COMMITS[0]);
     assert_eq!(
-        released[0].1,
+        released[0].0,
         json!(sha256_of(&bundle)),
         "one tree, one time and one commit give the deploy from source and the bundle one archive"
     );

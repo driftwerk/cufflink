@@ -31,21 +31,18 @@ pub struct WebConfig {
 
 impl WebConfig {
     fn refusal(&self) -> Option<String> {
-        self.build_env
-            .iter()
-            .flatten()
-            .find_map(|name| {
-                let why = if name.is_empty() {
-                    "is empty"
-                } else if name.contains(['=', '\0']) {
-                    "holds `=` or NUL, as no variable's name can"
-                } else if name == COMMIT_HASH_VARIABLE {
-                    "the CLI sets itself, to the commit each web build is of"
-                } else {
-                    return None;
-                };
-                Some(format!("[web].build_env lists {name:?}, which {why}"))
-            })
+        self.build_env.iter().flatten().find_map(|name| {
+            let why = if name.is_empty() {
+                "is empty"
+            } else if name.contains(['=', '\0']) {
+                "holds `=` or NUL, as no variable's name can"
+            } else if name == COMMIT_HASH_VARIABLE {
+                "the CLI sets itself, to the commit each web build is of"
+            } else {
+                return None;
+            };
+            Some(format!("[web].build_env lists {name:?}, which {why}"))
+        })
     }
 }
 

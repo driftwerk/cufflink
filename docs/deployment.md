@@ -565,11 +565,188 @@ before anything is sent:
 
 A bundle whose manifest needs a feature the platform lacks is refused as a
 deploy from source is, before upload. `cufflink build --bundle` refuses a
-native service, a web app and a container service: `bundles carry WASM
-services; deploy <mode> services from source`. `cufflink build` without
-`--bundle` is a usage error (exit 2). `cufflink workspace deploy` and
-`cufflink deploy-package` take no bundle. A v0.30 CLI deploys a bundle to
-an older platform too: the request is the one a deploy from source sends.
+native service and a container service: `bundles carry WASM services and
+web apps; deploy <mode> services from source`. `cufflink build` without
+`--bundle` is a usage error (exit 2), and so is `--skip-script` with
+`deploy --bundle`, for a bundle of either kind. `cufflink workspace deploy`
+and `cufflink deploy-package` take no bundle. A v0.30 CLI deploys a bundle
+to an older platform too: the request is the one a deploy from source
+sends.
+
+### Web apps
+
+A web app is bundled from v0.43.0 on. Its bundle is the archive the
+platform stores and the runner unpacks, byte for byte, so the SHA-256 the
+build prints is the hash the platform records, the hash `cufflink
+deployments list` shows and the name of the runner's directory for the
+app.
+
+```sh
+cufflink build --bundle out/site.bundle --env staging --commit-hash "$SHA"   # sends nothing, needs no credential
+cufflink deploy --bundle out/site.bundle --env staging                       # builds nothing
+```
+
+`cufflink build --bundle` in a project of mode `web` runs the package's
+`typecheck`, `lint` and `test` scripts, each when `package.json` defines
+it, except those named with `--skip-script` (repeatable); builds the app
+with the build-time values below; and writes the archive as
+[web releases](#web-releases) step 4 describes. It asks the platform
+nothing and needs no `CUFFLINK_API_KEY`; it needs the vault key only when
+the build is given a vault secret. In a pnpm workspace its `node_modules`
+is the pruned copy `pnpm --filter <name> deploy --prod` makes, and the
+build is refused when that fails, rather than packing the nearest
+`node_modules`, which carries development dependencies and links into the
+workspace. After the build's own lines it prints:
+
+```
+Wrote out/site.bundle (196044280 bytes, 74% of the 262144000 the platform takes in one bundle)
+  Service:   site (mode: web)
+  Commit:    4f2a9c1d8e…
+  Build env: staging (NEXT_PUBLIC_API_URL, NEXT_PUBLIC_SITE_NAME; digest 1c9e…)
+  Checks:    typecheck, lint passed; test skipped (--skip-script test)
+  Entries:   18204 (extracts to 712418560 bytes)
+  SHA-256:   9e8d7c6b5a…
+```
+
+A bundle above the platform's 250 MiB upload limit could never be
+uploaded, so it is refused while it is written, and no file is left.
+
+**The record.** The archive's first entry is `.cufflink/bundle.json`,
+which says what the archive is:
+
+```json
+{
+  "web_bundle": 1,
+  "service": "site",
+  "mode": "web",
+  "manifest": { "name": "site", "mode": "web", "version": "1.4.0", "tables": [] },
+  "commit_hash": "4f2a9c1d8e…",
+  "cli_version": "0.34.0",
+  "mtime": 1762646400,
+  "node_modules": "pruned",
+  "build_env": {
+    "environment": "staging",
+    "names": ["NEXT_PUBLIC_API_URL", "NEXT_PUBLIC_SITE_NAME"],
+    "digest": "1c9e…",
+    "inherited": ["NEXT_PUBLIC_DEBUG"]
+  },
+  "checks": { "ran": ["typecheck", "lint"], "skipped": ["test"] },
+  "toolchain": { "package_manager": "pnpm", "node": "v22.11.0", "next": "15.0.3",
+                 "os": "linux", "arch": "x86_64" }
+}
+```
+
+`manifest` is exactly what the release sends. `mtime` is the one
+modification time every entry carries. `node_modules` is `pruned` or, for
+a deploy from source that fell back to it, `nearest`. `toolchain` is for a
+person reading the record; nothing compares it. `.cufflink/` is reserved
+at the archive's root, and `next start` never serves it. A deploy from
+source writes the same record into the archive it uploads.
+
+The record is the builder's statement, not an attestation: `checks` says
+which scripts the CLI that built the bundle ran and which it was told to
+skip, and the platform cannot verify either.
+
+**Build-time values.** A Next.js build inlines `NEXT_PUBLIC_*` values into
+the browser's code and may read any other value it is given, so a bundle
+built with staging's values is a staging bundle. An optional table names
+the values a build is given:
+
+```toml
+[web]
+build_env = ["NEXT_PUBLIC_API_URL", "NEXT_PUBLIC_SITE_NAME"]
+```
+
+- Without it, a build is given every value the environment declares, its
+  vault secrets included, and a deploy from source the platform's
+  configs under them, as before.
+- With it, a build is given exactly those names, from
+  `[environments.<env>.config]` and `[environments.<env>.secrets]`, and
+  from the platform's configs in a deploy from source. A name with no
+  value is refused before anything is built: `[web].build_env lists
+  NEXT_PUBLIC_SITE_NAME, and [environments.production] in Cufflink.toml
+  has no value for it`. Only the vault secrets it names are read, so a
+  build whose list names none needs no vault key.
+- An empty list gives a build no values, so its bundle deploys to every
+  environment. A value outside the list still reaches the running app,
+  which the runner starts with every config.
+- A config the platform holds as a secret never reaches a build: its value
+  is never answered. A secret reaches a build only from the vault.
+- An unknown key in `[web]`, an empty name, one holding `=` or NUL, and
+  `CUFFLINK_COMMIT_HASH` are refused when `Cufflink.toml` is read.
+
+The record keeps the environment's name, the names, and one SHA-256 over
+every name and value, each length-framed, in sorted order. No value is
+recorded, and no value is hashed alone. Keep secrets out of build-time
+values altogether: whoever holds a bundle holds what its build compiled
+in.
+
+`cufflink deploy --bundle` works out the values the target environment
+would give a build, from `Cufflink.toml` alone, as `build --bundle` does,
+and compares their digest with the bundle's before it asks the platform
+anything. The environment's name is shown, never compared:
+
+```
+Cannot deploy the bundle out/site.bundle: it was built with other build-time values than production would build it with:
+  NEXT_PUBLIC_FLAGS is set for production and was not when the bundle was built
+Build it for production (`cufflink build --bundle … --env production`), or give production the values it was built with; values only the running app needs belong out of [web].build_env
+```
+
+When the names are the same it says `… are set for both, and at least one
+of their values differs`. No flag deploys past the comparison.
+
+**The commit.** Every web build, from source or into a bundle, is given
+`CUFFLINK_COMMIT_HASH`, the commit the bundle records, and none when it
+records none. It is not a build-time value and not in the digest. A
+Next.js app shows it to the browser with:
+
+```js
+// next.config.js
+module.exports = { env: { NEXT_PUBLIC_COMMIT_SHA: process.env.CUFFLINK_COMMIT_HASH } };
+```
+
+**The shell.** A build still inherits the CLI's environment (`PATH`,
+Node's settings), which nothing can record; the values the CLI gives
+override inherited ones of the same name. For each inherited
+`NEXT_PUBLIC_*` variable that is not one of the build's values the CLI
+warns: `warning: NEXT_PUBLIC_DEBUG is set in this shell and is not one of
+the build's values; the bundle records its name, not its value, and no
+deploy compares it`, and the record lists it in `build_env.inherited`.
+
+**Deploying.** `cufflink deploy --bundle <file>` reads the whole file,
+refuses it as below, and prints:
+
+```
+Deploying site (mode: web) from the bundle out/site.bundle (built by cufflink v0.34.0)...
+  Commit:    4f2a9c1d8e…
+  Build env: staging (NEXT_PUBLIC_API_URL, NEXT_PUBLIC_SITE_NAME; digest 1c9e…)
+  Inherited: NEXT_PUBLIC_DEBUG (from the build's shell; not compared)
+  Checks:    typecheck, lint passed; test skipped (--skip-script test)
+  SHA-256:   9e8d7c6b5a…
+```
+
+It then compares the build-time values, refuses `--inactive` and `--plan`
+as a deploy from source does, and releases the file as
+[web releases](#web-releases) does from step 2, its config step included:
+on a platform that already runs that bundle it is a reservation and a
+skipped release, and on a platform without `web_releases` it is refused
+before anything is uploaded. `--commit-hash` labels the release as for a
+WASM bundle. Every refusal is `Cannot deploy the bundle <file>: …`, exit
+1, before anything is sent:
+
+| A web bundle | Is refused as |
+|---|---|
+| that is truncated, or whose archive does not end | `it is not a whole web bundle (…)` |
+| with bytes after its end | `it has bytes after its end` |
+| whose first entry is not the record | `its first entry is not .cufflink/bundle.json` |
+| whose record is larger than 64 KiB | `its record is larger than 64 KiB` |
+| of another format (`"web_bundle": 2`) | `it is web bundle format 2, and this CLI (v…) reads format 1: …` |
+| whose record is not of mode `web`, or not its manifest's | `its record is of mode …, and a web bundle carries a web app`; `it says it is …, and its manifest is of …` |
+| deployed where `Cufflink.toml` names another service | `it is of site, and the Cufflink.toml here is of …` |
+| whose build-time values are not the target's | as above |
+
+A CLI before v0.43.0 reads a web bundle as `it is not a bundle (expected
+value at line 1 column 1)`.
 
 ## Rolling back to a commit
 
@@ -1050,18 +1227,25 @@ steps, and only the last one changes what runs:
    building: `platform v0.37.1 cannot release a web app with its bundle
    (needs web_releases)`. Pin the CLI to a release before v0.38.0 to
    deploy to such a platform.
-2. It runs the app's `typecheck`, `lint` and `test` scripts, when
+2. It reserves the app and reads what it runs
+   (`GET /api/services/{id}/web/status`). The reservation's
+   `current_version` is not a release: an app reserved but never released
+   runs nothing.
+3. It syncs the project's configs, then reads the service's configs
+   (`GET /api/services/{id}/config`). A read that fails, or an answer that
+   is not the configs, stops the deploy before anything is built: `Cannot
+   read site's configs on staging (…): the build would be given only the
+   values Cufflink.toml declares`. A `404` is a service with none, and a
+   secret, whose value is never answered, is never a build's value.
+4. It runs the app's `typecheck`, `lint` and `test` scripts, when
    `package.json` has them. `--skip-script <name>`, repeatable and naming
    `typecheck`, `lint` or `test`, leaves one out for a caller that has
    already run it on the same commit, and the deploy says so:
    `Skipping tests (--skip-script test)`. Any other name is refused, and
-   so is the flag in a deploy that is not of a web app.
-3. It reserves the app and reads what it runs
-   (`GET /api/services/{id}/web/status`). The reservation's
-   `current_version` is not a release: an app reserved but never released
-   runs nothing.
-4. It syncs the project's configs, builds the app with the service's
-   configs, and packs `.next`, `node_modules`, `package.json` and `public`
+   so is the flag in a deploy that is not of a web app. It then builds the
+   app with its [build-time values](#web-apps) and `CUFFLINK_COMMIT_HASH`,
+   and packs `.next`, `node_modules`, `package.json` and `public`, after
+   the record `.cufflink/bundle.json`,
    into a gzip-compressed tar itself, without the host's `tar`:
    - each directory before its contents, and each directory's names in
      the order of their bytes;
@@ -1084,8 +1268,9 @@ steps, and only the last one changes what runs:
      anything is packed, and an archive above the platform's 250 MiB limit
      refused while it is packed.
 
-   One tree packed with one time by one CLI version gives the same bytes,
-   so the same SHA-256, on every host.
+   One tree packed with one time, one record and one CLI version gives the
+   same bytes, so the same SHA-256, on every host: `cufflink build
+   --bundle` of a tree packs what a deploy from source of it uploads.
 5. It uploads the bundle by its SHA-256, unless the running version
    already records that bundle. It sends the bundle in one request first,
    which the platform receives whole, hashes and stores once. On a

@@ -223,6 +223,8 @@ pub(crate) mod tests {
             CAPS,
         );
         extracted.expect("extracted");
+        let record = std::fs::read(root.path().join("app/.cufflink/bundle.json")).expect("record");
+        assert!(record.starts_with(br#"{"web_bundle":1,"service":"site","mode":"web""#));
 
         let module = format!("lib/{}.js", "c".repeat(100));
         let dep = "node_modules/.pnpm/dep@1.0.0/node_modules";
@@ -255,6 +257,8 @@ pub(crate) mod tests {
             ]
         }))
         .chain([
+            (".cufflink".to_owned(), None),
+            file(".cufflink/bundle.json".into(), &record),
             file(".next/BUILD_ID".into(), b"build-1"),
             file(format!("{dep}/dep/index.js"), b"require('pkg');\n"),
             file("node_modules/next/package.json".into(), b"{}"),
