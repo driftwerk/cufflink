@@ -1560,7 +1560,9 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     `.next/cache` already was. Nothing reads either at run time;
   - **a link that leads nowhere, or back to a directory it is under**, is
     left out with a warning naming it, where bsdtar stored it as a link
-    and GNU tar failed on a link to nothing;
+    and GNU tar failed on a link to nothing; a link that cannot be read
+    through for any other reason, such as a denied permission, is
+    refused;
   - a socket, a FIFO or a device in the app is refused with its path, and
     a tree without `.next/BUILD_ID` or `node_modules/next` is refused
     before upload rather than by the runner;

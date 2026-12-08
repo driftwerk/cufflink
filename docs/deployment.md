@@ -1266,9 +1266,10 @@ steps, and only the last one changes what runs:
      `next start` writes into, and for empty files, only paths that
      resolve, through symbolic links, to one real path are linked;
    - a file that shrinks or grows while it is packed refused;
-   - a link to an ancestor of itself and a link that leads nowhere left
-     out, with a warning naming each; a socket, a FIFO and a device
-     refused with their path;
+   - a link to an ancestor of itself, a link to nothing and a link loop
+     left out, with a warning naming each; a link that cannot be read
+     through for any other reason, a socket, a FIFO and a device refused
+     with their path;
    - every `.next/cache` and `node_modules/.cache`, at any depth, left out;
    - a tree without `.next/BUILD_ID` or `node_modules/next` refused before
      anything is packed, and an archive above the platform's 250 MiB limit
