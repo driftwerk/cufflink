@@ -1542,7 +1542,8 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     many places, or that its store holds once for many packages, is
     packed once, as the host's tar packed a file with more than one link.
     This also links identical files the host's tar stored twice; under
-    `.next`, which `next start` writes into, only paths to one file are
+    `.next`, which `next start` writes into, and for empty files, only
+    paths that resolve, through symbolic links, to one real path are
     linked;
   - **every `node_modules/.cache`** is left out, at any depth, as every
     `.next/cache` already was. Nothing reads either at run time;

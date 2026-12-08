@@ -18,7 +18,8 @@ pub(crate) const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 /// `next start` writes its incremental cache under `.next`, and a write
 /// through one hard link changes every path to it, so files there are
-/// linked only when they are one file, never for sharing their content.
+/// linked only when their paths resolve, through symbolic links, to one
+/// real path, never for sharing their content.
 const WRITTEN_AT_RUN_TIME: &str = ".next";
 
 pub(crate) struct Roots {
@@ -258,7 +259,7 @@ impl<W: Write> Packer<W> {
         } else {
             0o755
         };
-        let packed = if self.sharing {
+        let packed = if self.sharing && metadata.len() > 0 {
             Packed::Content(self.digest(name, source, real)?, mode)
         } else {
             Packed::File(real)
@@ -404,10 +405,18 @@ struct Exactly<R>(io::Take<R>);
 impl<R: Read> Read for Exactly<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf)? {
-            0 if !buf.is_empty() && self.0.limit() > 0 => Err(io::Error::new(
+            0 if buf.is_empty() => Ok(0),
+            0 if self.0.limit() > 0 => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "it shrank while it was packed",
             )),
+            0 => match self.0.get_mut().read(&mut [0])? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "it grew while it was packed",
+                )),
+            },
             read => Ok(read),
         }
     }
@@ -911,6 +920,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn empty_files_are_shared_only_between_paths_to_one_real_path() {
+        let (_dir, roots) = app();
+        put(&roots.node_modules, "one/empty", b"", 0o644);
+        put(&roots.node_modules, "two/empty", b"", 0o644);
+        std::os::unix::fs::symlink(
+            roots.node_modules.join("one/empty"),
+            roots.node_modules.join("one/linked"),
+        )
+        .expect("symlink");
+        let entries = entries(&packed(&roots));
+        let link = |path: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .expect(path)
+                .link
+                .clone()
+        };
+        assert_eq!(link("node_modules/one/empty"), None);
+        assert_eq!(
+            link("node_modules/two/empty"),
+            None,
+            "two empty files stay two files"
+        );
+        assert_eq!(
+            link("node_modules/one/linked").as_deref(),
+            Some("node_modules/one/empty")
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_name_that_is_not_utf8_is_packed_byte_for_byte() {
@@ -1133,17 +1173,23 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_shrinks_while_it_is_packed_is_refused() {
-        let mut read = Vec::new();
-        let shrunk = Exactly(io::Cursor::new(b"abc").take(5)).read_to_end(&mut read);
+    fn a_file_that_shrinks_or_grows_while_it_is_packed_is_refused() {
+        let read = |bytes: &[u8]| {
+            let mut read = Vec::new();
+            Exactly(io::Cursor::new(bytes).take(5))
+                .read_to_end(&mut read)
+                .map(|_| read)
+        };
         assert_eq!(
-            shrunk.expect_err("shorter than its header").kind(),
+            read(b"abc").expect_err("shorter than its header").kind(),
             io::ErrorKind::UnexpectedEof
         );
-        let mut read = Vec::new();
-        Exactly(io::Cursor::new(b"abcdef").take(5))
-            .read_to_end(&mut read)
-            .expect("as long as its header, or longer");
-        assert_eq!(read, b"abcde");
+        assert_eq!(
+            read(b"abcdef")
+                .expect_err("longer than its header")
+                .to_string(),
+            "it grew while it was packed"
+        );
+        assert_eq!(read(b"abcde").expect("as long as its header"), b"abcde");
     }
 }

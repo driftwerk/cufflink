@@ -263,9 +263,10 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   level, as `bundle.rs` writes a WASM bundle.
 - **Links.** Every symbolic link is followed, as `tar h` does today. A
   file whose content and mode an earlier path holds is a hard link to that
-  path (section 15, corrections). Preserving links would make pnpm's layouts smaller, but
-  would also change how Node resolves modules (`--preserve-symlinks`
-  behaviour against real paths) for every app at once; it is left out
+  path (section 15, corrections). Preserving links would make pnpm's
+  layouts smaller, but would also change how Node resolves modules
+  (`--preserve-symlinks` behaviour against real paths) for every app at
+  once; it is left out
   (section 13). A link that leads back into a directory it is under, and a
   link to nothing, are left out with a warning that names them (section
   15, corrections).
@@ -1164,6 +1165,8 @@ entry to the first path that holds them, with no bytes:
   writes its incremental cache there, and a write through one hard link
   changes every path to it, so two files there that only share their
   content stay two files;
+- empty files are keyed on their real path too, so files that only share
+  being empty never become one inode;
 - the target always comes earlier in the archive, since it is the first
   path that held the content, and is never a left-out path, since a cache
   is never descended into;
