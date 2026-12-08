@@ -711,18 +711,13 @@ impl WebApp<'_> {
     pub(crate) async fn deploy(
         &self,
         request: Value,
-        build: impl AsyncFnOnce(&str) -> eyre::Result<Vec<u8>>,
+        bundle: impl AsyncFnOnce(&str) -> eyre::Result<Vec<u8>>,
     ) -> eyre::Result<()> {
         let reserved = self.reserve().await?;
-        let bundle = build(&reserved.service_id)
+        let bundle = bundle(&reserved.service_id)
             .await
             .map(Bundle::of)
-            .map_err(|failed| {
-                failed.wrap_err(format!(
-                    "the build failed; {}",
-                    reserved.unreleased(self.name)
-                ))
-            })?;
+            .map_err(|failed| eyre::eyre!("{failed:#}; {}", reserved.unreleased(self.name)))?;
         self.say(format!(
             "  Bundle {}: {} bytes ({:.1} MB)",
             short(&bundle.sha256),
@@ -1007,8 +1002,8 @@ mod tests {
         let failed = format!("{:#}", ended.expect_err("the build failed"));
         assert_eq!(
             failed,
-            "the build failed; nothing was released; site still runs v7 (bundle 3f3f3f3f3f3f): \
-             Build failed:\nType error"
+            "Build failed:\nType error; nothing was released; site still runs v7 (bundle \
+             3f3f3f3f3f3f)"
         );
         assert_eq!(asked.requests(), [RESERVE, STATUS]);
     }
@@ -1022,10 +1017,7 @@ mod tests {
         .await;
 
         let failed = format!("{:#}", ended.expect_err("the build failed"));
-        assert_eq!(
-            failed,
-            "the build failed; nothing was released: Build failed"
-        );
+        assert_eq!(failed, "Build failed; nothing was released");
         assert_eq!(asked.count(), 2);
     }
 

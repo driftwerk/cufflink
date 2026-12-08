@@ -1809,6 +1809,25 @@ mod tests {
     }
 
     #[test]
+    fn a_build_skips_named_web_checks_and_a_bundle_deploy_takes_none() {
+        use web_bundle::WebScript;
+        let parsed = |arguments: &[&str]| {
+            Cli::try_parse_from(["cufflink"].iter().chain(arguments)).map(|cli| cli.command)
+        };
+        assert!(matches!(
+            parsed(&["build", "--bundle", "site.bundle", "--skip-script", "test", "--skip-script", "lint"]),
+            Ok(Commands::Build { skip_script, .. }) if skip_script == [WebScript::Test, WebScript::Lint]
+        ));
+        assert_eq!(
+            parsed(&["deploy", "--bundle", "site.bundle", "--skip-script", "test"])
+                .err()
+                .map(|usage| (usage.kind(), usage.exit_code())),
+            Some((clap::error::ErrorKind::ArgumentConflict, 2)),
+            "a bundle records the checks it was built with"
+        );
+    }
+
+    #[test]
     fn a_rollback_is_to_a_version_or_a_commit_and_never_both() {
         let rollback = |arguments: &[&str]| {
             Cli::try_parse_from(["cufflink", "rollback"].iter().chain(arguments))

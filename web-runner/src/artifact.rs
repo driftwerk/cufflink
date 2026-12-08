@@ -394,6 +394,31 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_archive_that_begins_with_its_record_installs() {
+        let record = r#"{"web_bundle":1,"service":"site","mode":"web"}"#;
+        let root = TempDir::new().expect("temp dir");
+        let target = root.path().join("site");
+        ArtifactStore::new(CAPS)
+            .install(
+                "site v1",
+                tarball(&[
+                    (".cufflink/bundle.json", record),
+                    (".next/BUILD_ID", "build-1"),
+                    ("node_modules/next/package.json", "{}"),
+                ]),
+                &target,
+                None,
+            )
+            .await
+            .expect("a Next.js build whose first entry is its record");
+        assert_eq!(
+            std::fs::read_to_string(target.join(".cufflink/bundle.json")).expect("record"),
+            record
+        );
+        assert!(target.join(".next/BUILD_ID").is_file());
+    }
+
+    #[tokio::test]
     async fn a_bundle_past_the_byte_cap_or_of_another_hash_is_not_installed() {
         let artifact = tarball(&[(".next/BUILD_ID", "build-1")]);
         let small = ArchiveCaps {

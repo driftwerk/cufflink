@@ -2235,14 +2235,22 @@ mod tests {
         assert!(bundled(&ServiceMode::Crud).is_ok());
         for (mode, named) in [
             (ServiceMode::Native, "native"),
-            (ServiceMode::Web, "web"),
             (ServiceMode::Container, "container"),
         ] {
             assert_eq!(
                 bundled(&mode).expect_err("no bundle").to_string(),
-                format!("bundles carry WASM services; deploy {named} services from source")
+                format!(
+                    "bundles carry WASM services and web apps; deploy {named} services from source"
+                )
             );
         }
+        assert_eq!(
+            bundled(&ServiceMode::Web)
+                .expect_err("not in this format")
+                .to_string(),
+            "it is a web app, whose bundle is the archive `cufflink build --bundle` writes in a \
+             project of mode web"
+        );
     }
 
     #[test]
@@ -2307,7 +2315,7 @@ mod tests {
             refused(bundle_of(
                 serde_json::json!({"name": "ext", "mode": "native", "tables": []})
             )),
-            "bundles carry WASM services; deploy native services from source"
+            "bundles carry WASM services and web apps; deploy native services from source"
         );
         assert_eq!(
             refused(bundle_of(serde_json::json!({
@@ -3734,6 +3742,331 @@ mod tests {
              secrets store. Check the password or key file and verify the store has not been \
              tampered with."
         );
+    }
+
+    const SITE_STAGING: &str = "[service]\nname = \"site\"\nmode = \"web\"\n\n\
+        [web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\"]\n\n\
+        [environments.staging]\napi_url = \"https://api.example.com\"\ntenant = \"acme\"\n\n\
+        [environments.staging.config]\nNEXT_PUBLIC_API_URL = \"https://staging.example.com\"\n\n\
+        [environments.production]\napi_url = \"https://api.example.com\"\ntenant = \"acme\"\n\n\
+        [environments.production.config]\nNEXT_PUBLIC_API_URL = \"https://example.com\"\n";
+
+    fn site_project(toml: &str) -> ProjectConfig {
+        ProjectConfig::parsed(toml, Path::new("/nowhere")).expect("a project")
+    }
+
+    fn web_platform(supports: &[&str]) -> Option<(u16, serde_json::Value)> {
+        Some((
+            200,
+            serde_json::json!({"api_version": 1, "platform_version": "0.42.0",
+                               "supports": supports}),
+        ))
+    }
+
+    struct Built {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        record: web_bundle::Record,
+        bytes: Vec<u8>,
+        sha256: String,
+    }
+
+    fn built_for(environment: &str, values: &[(&str, &str)]) -> Built {
+        let dir = tempfile::tempdir().expect("dir");
+        let record = web_bundle::testing::record("site", environment, values);
+        let (path, written) = web_bundle::testing::bundle(dir.path(), &record);
+        let bytes = std::fs::read(&path).expect("bundle");
+        Built {
+            _dir: dir,
+            path,
+            record,
+            bytes,
+            sha256: written.sha256,
+        }
+    }
+
+    fn staging_bundle() -> Built {
+        built_for(
+            "staging",
+            &[("NEXT_PUBLIC_API_URL", "https://staging.example.com")],
+        )
+    }
+
+    async fn deployed_bundle(
+        built: &Built,
+        project: &ProjectConfig,
+        env: &str,
+        flags: DeployFlags,
+        answers: Vec<Option<(u16, serde_json::Value)>>,
+    ) -> (eyre::Result<()>, crate::commands::stub::Asked) {
+        let (config, asked) = answering(answers).await;
+        let bundle = WebBundle {
+            path: &built.path,
+            record: built.record.clone(),
+            bytes: built.bytes.clone(),
+            file: crate::bundle::File {
+                size: built.bytes.len(),
+                sha256: built.sha256.clone(),
+            },
+        };
+        let ended =
+            deploy_web_bundle(&config, flags, Some(project), Some(env), bundle, None).await;
+        (ended, asked)
+    }
+
+    fn web_released(built: &Built, skipped: bool) -> Option<(u16, serde_json::Value)> {
+        Some((
+            200,
+            serde_json::json!({"service_id": "7", "name": "site", "version": 2,
+                               "skipped": skipped, "deployment_id": "d", "tenant_slug": "acme",
+                               "web_artifact": {"sha256": built.sha256,
+                                                "size": built.bytes.len()},
+                               "runners_told": true}),
+        ))
+    }
+
+    fn web_reserved() -> Option<(u16, serde_json::Value)> {
+        Some((
+            200,
+            serde_json::json!({"service_id": "7", "name": "site", "current_version": 1}),
+        ))
+    }
+
+    fn web_running(sha256: Option<&str>) -> Option<(u16, serde_json::Value)> {
+        Some((
+            200,
+            serde_json::json!({"service_id": "7", "version": 1, "artifact_hash": sha256}),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_web_bundle_deploy_reserves_syncs_uploads_and_releases_the_file_without_building() {
+        let built = staging_bundle();
+        let (ended, asked) = deployed_bundle(
+            &built,
+            &site_project(SITE_STAGING),
+            "staging",
+            DeployFlags::default(),
+            vec![
+                web_platform(&["web_releases"]),
+                web_reserved(),
+                web_running(None),
+                Some((200, serde_json::json!({}))),
+                Some((
+                    200,
+                    serde_json::json!({"sha256": built.sha256, "size": built.bytes.len(),
+                                       "stored": "uploaded"}),
+                )),
+                web_released(&built, false),
+            ],
+        )
+        .await;
+
+        ended.expect("released");
+        assert_eq!(
+            asked.requests(),
+            [
+                "GET /api/version".to_string(),
+                "POST /api/services/web".to_string(),
+                "GET /api/services/7/web/status".to_string(),
+                "PUT /api/services/7/config".to_string(),
+                format!("PUT /api/services/7/web/artifacts/{}", built.sha256),
+                "POST /api/services/deploy".to_string(),
+            ]
+        );
+        let release = &asked.bodies()[5];
+        assert_eq!(release["manifest"], built.record.manifest);
+        assert_eq!(release["commit_hash"], "4f2a9c1", "the commit the bundle records");
+        assert_eq!(
+            release["web_artifact"],
+            serde_json::json!({"sha256": built.sha256, "size": built.bytes.len()}),
+            "the file, byte for byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_web_bundle_with_other_build_time_values_is_refused_before_anything_is_sent() {
+        let built = staging_bundle();
+        let (ended, asked) = deployed_bundle(
+            &built,
+            &site_project(SITE_STAGING),
+            "production",
+            DeployFlags::default(),
+            Vec::new(),
+        )
+        .await;
+
+        assert_eq!(
+            ended.expect_err("refused").to_string(),
+            format!(
+                "Cannot deploy the bundle {}: it was built with other build-time values than \
+                 production would build it with:\n  NEXT_PUBLIC_API_URL is set for both, and its \
+                 value differs\nBuild it for production (`cufflink build --bundle … --env \
+                 production`), or give production the values it was built with; values only the \
+                 running app needs belong out of [web].build_env",
+                built.path.display()
+            )
+        );
+        assert_eq!(asked.count(), 0, "nothing is sent");
+    }
+
+    #[tokio::test]
+    async fn a_portable_bundle_deploys_to_any_environment_with_web_releases() {
+        let portable = built_for("staging", &[]);
+        let project = site_project(
+            &SITE_STAGING.replace("build_env = [\"NEXT_PUBLIC_API_URL\"]", "build_env = []"),
+        );
+        let (ended, asked) = deployed_bundle(
+            &portable,
+            &project,
+            "production",
+            DeployFlags::default(),
+            vec![web_platform(&["db_v2"])],
+        )
+        .await;
+
+        assert_eq!(
+            ended.expect_err("no web releases").to_string(),
+            "platform v0.42.0 cannot release a web app with its bundle (needs web_releases). \
+             Upgrade the platform, or deploy with a CLI older than v0.38.0",
+            "past the comparison, refused by the platform's features alone"
+        );
+        assert_eq!(asked.requests(), ["GET /api/version"], "nothing is uploaded");
+    }
+
+    #[tokio::test]
+    async fn a_web_bundle_of_another_service_is_refused_before_anything_is_sent() {
+        let built = staging_bundle();
+        let (ended, asked) = deployed_bundle(
+            &built,
+            &site_project(&SITE_STAGING.replace("name = \"site\"", "name = \"shop\"")),
+            "staging",
+            DeployFlags::default(),
+            Vec::new(),
+        )
+        .await;
+        assert!(ended
+            .expect_err("foreign")
+            .to_string()
+            .starts_with(&format!(
+                "Cannot deploy the bundle {}: it is of site, and the Cufflink.toml here is of shop",
+                built.path.display()
+            )));
+        assert_eq!(asked.count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_web_bundle_the_platform_runs_is_not_uploaded_again() {
+        let built = staging_bundle();
+        let (ended, asked) = deployed_bundle(
+            &built,
+            &site_project(SITE_STAGING),
+            "staging",
+            DeployFlags::default(),
+            vec![
+                web_platform(&["web_releases"]),
+                web_reserved(),
+                web_running(Some(&built.sha256)),
+                Some((200, serde_json::json!({}))),
+                web_released(&built, true),
+            ],
+        )
+        .await;
+
+        ended.expect("skipped");
+        assert_eq!(
+            asked.requests(),
+            [
+                "GET /api/version",
+                "POST /api/services/web",
+                "GET /api/services/7/web/status",
+                "PUT /api/services/7/config",
+                "POST /api/services/deploy",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_web_bundle_deploy_refuses_inactive_and_plan() {
+        let built = staging_bundle();
+        for (flags, refusal) in [
+            (
+                DeployFlags {
+                    inactive: true,
+                    ..DeployFlags::default()
+                },
+                "deploy it without --inactive",
+            ),
+            (
+                DeployFlags {
+                    plan: true,
+                    ..DeployFlags::default()
+                },
+                "--plan prints what a deploy would do to a service's schema, and a web app has \
+                 none. Deploy it without the flag",
+            ),
+        ] {
+            let (ended, asked) = deployed_bundle(
+                &built,
+                &site_project(SITE_STAGING),
+                "staging",
+                flags,
+                Vec::new(),
+            )
+            .await;
+            let refused = ended.expect_err("refused").to_string();
+            assert!(refused.contains(refusal), "{refused}");
+            assert_eq!(asked.count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_config_read_stops_a_deploy_from_source_and_a_missing_service_has_none() {
+        let (config, asked) = answering(vec![
+            Some((
+                200,
+                serde_json::json!({"configs": [
+                    {"key": "NEXT_PUBLIC_API_URL", "value": "https://api.example.com",
+                     "is_secret": false},
+                    {"key": "NEXT_PUBLIC_TOKEN", "value": "***", "is_secret": true},
+                ]}),
+            )),
+            Some((404, serde_json::json!({"error": "Service not found"}))),
+            Some((500, serde_json::json!({"error": "down"}))),
+            Some((200, serde_json::json!({"unexpected": true}))),
+        ])
+        .await;
+        assert_eq!(
+            platform_configs(&config, "7", "site").await.expect("read"),
+            [
+                web_bundle::PlatformConfig::Value {
+                    key: "NEXT_PUBLIC_API_URL".into(),
+                    value: "https://api.example.com".into(),
+                },
+                web_bundle::PlatformConfig::Secret {
+                    key: "NEXT_PUBLIC_TOKEN".into(),
+                },
+            ],
+            "a secret's masked value is never kept"
+        );
+        assert_eq!(
+            platform_configs(&config, "7", "site").await.expect("none"),
+            []
+        );
+        let unread = |refused: eyre::Report| refused.to_string();
+        let down = unread(platform_configs(&config, "7", "site").await.expect_err("down"));
+        assert!(
+            down.starts_with(&format!(
+                "Cannot read site's configs on {} (500 Internal Server Error: ",
+                config.api_url
+            )) && down.ends_with(
+                "): the build would be given only the values Cufflink.toml declares"
+            ),
+            "{down}"
+        );
+        assert!(unread(platform_configs(&config, "7", "site").await.expect_err("garbled"))
+            .contains("(an answer that is not its configs: "));
+        assert_eq!(asked.count(), 4);
     }
 
     #[tokio::test]

@@ -199,4 +199,40 @@ mod tests {
                 under_a_file.display()
             )));
     }
+
+    #[test]
+    fn a_web_build_says_what_it_wrote_its_share_of_the_upload_limit_and_its_record() {
+        let mut record = crate::web_bundle::testing::record(
+            "site",
+            "staging",
+            &[("NEXT_PUBLIC_API_URL", "https://api.example.com")],
+        );
+        record.checks.ran = vec![crate::web_bundle::WebScript::Lint];
+        let written = Written {
+            size: UPLOAD_LIMIT / 4,
+            sha256: "9e8d7c".into(),
+            entries: 18204,
+            extracted_bytes: 712418560,
+        };
+        let lines = web_report(Path::new("out/site.bundle"), &record, &written);
+        assert_eq!(
+            lines,
+            [
+                "Wrote out/site.bundle (65536000 bytes, 25% of the 262144000 the platform takes \
+                 in one bundle)"
+                    .to_string(),
+                "  Service:   site (mode: web)".to_string(),
+                "  Commit:    4f2a9c1".to_string(),
+                format!("  Build env: {}", record.build_env.line()),
+                "  Checks:    lint passed".to_string(),
+                "  Entries:   18204 (extracts to 712418560 bytes)".to_string(),
+                "  SHA-256:   9e8d7c".to_string(),
+            ]
+        );
+        record.build_env.inherited = ["NEXT_PUBLIC_DEBUG".to_string()].into();
+        assert_eq!(
+            web_report(Path::new("out/site.bundle"), &record, &written)[4],
+            "  Inherited: NEXT_PUBLIC_DEBUG (from this shell; not compared)"
+        );
+    }
 }

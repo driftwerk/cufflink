@@ -97,6 +97,10 @@ impl World {
         self.root.path().join("web-app")
     }
 
+    fn release(&self) -> PathBuf {
+        self.root.path().join("release")
+    }
+
     fn built(&self) -> PathBuf {
         self.root
             .path()
@@ -122,12 +126,47 @@ impl World {
             std::fs::create_dir_all(&dir).expect("directory");
             std::fs::write(dir.join("Cufflink.toml"), &project).expect("Cufflink.toml");
         }
-        std::fs::create_dir_all(self.web_app()).expect("directory");
-        std::fs::write(
-            self.web_app().join("Cufflink.toml"),
+        let site = format!(
+            "{}\n[environments.test.config]\nNEXT_PUBLIC_SITE_NAME = \"Site\"\nMAIL_FROM = \
+             \"site@example.com\"\n\n[environments.other]\napi_url = \"{}\"\ntenant = \"{}\"\n\n\
+             [environments.other.config]\nNEXT_PUBLIC_SITE_NAME = \"Other\"\n\n\
+             [web]\nbuild_env = [\"NEXT_PUBLIC_SITE_NAME\"]\n",
             project.replace("[service]", "[service]\nname = \"site\"\nmode = \"web\""),
-        )
-        .expect("Cufflink.toml");
+            self.platform.base_url,
+            self.tenant.slug
+        );
+        for dir in [self.web_app(), self.release()] {
+            std::fs::create_dir_all(&dir).expect("directory");
+            std::fs::write(dir.join("Cufflink.toml"), &site).expect("Cufflink.toml");
+        }
+        for (file, content) in [
+            (
+                "package.json",
+                r#"{"name":"site","version":"1.4.0","scripts":{"build":"next build","lint":"next lint"}}"#,
+            ),
+            ("pnpm-lock.yaml", ""),
+        ] {
+            std::fs::write(self.web_app().join(file), content).expect("web app");
+        }
+        let node = root.join("node");
+        std::fs::create_dir_all(&node).expect("directory");
+        executable(
+            &node.join("pnpm"),
+            r#"#!/bin/sh
+case "$1 $2" in
+  "run build")
+    mkdir -p .next/static .next/cache
+    printf build-1 > .next/BUILD_ID
+    printf '%s|%s' "$NEXT_PUBLIC_SITE_NAME" "${CUFFLINK_COMMIT_HASH-none}" > .next/static/values.txt
+    printf cached > .next/cache/webpack ;;
+  "run lint") ;;
+  "--filter site")
+    mkdir -p "$5/node_modules/next"
+    printf '{"version":"15.0.3"}' > "$5/node_modules/next/package.json" ;;
+  *) exit 1 ;;
+esac
+"#,
+        );
         std::fs::create_dir_all(self.built().parent().expect("parent")).expect("directory");
         let manifest = common::wasm_manifest(SERVICE, &[("echo", "/echo")]);
         std::fs::write(root.join("manifest.json"), manifest.to_string()).expect("manifest");
@@ -161,25 +200,37 @@ esac
             "#!/bin/sh\necho \"$0 $*\" >> \"{}\"\nexit 1\n",
             self.ran_a_build().display()
         );
-        for tool in ["cargo", "rustup"] {
+        for tool in ["cargo", "rustup", "pnpm"] {
             executable(&failing.join(tool), &says_it_ran);
         }
     }
 
     fn run(&self, dir: &Path, tools: &str, arguments: &[&str]) -> Ran {
+        let mut command = self.command(dir, tools, arguments);
+        command.env("CUFFLINK_API_KEY", &self.tenant.api_key);
+        Self::ran(command)
+    }
+
+    fn command(&self, dir: &Path, tools: &str, arguments: &[&str]) -> Command {
         let path = format!(
             "{}:{}",
             self.root.path().join(tools).display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let output = Command::new(env!("CARGO_BIN_EXE_cufflink"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cufflink"));
+        command
             .args(arguments)
             .current_dir(dir)
             .env("PATH", path)
             .env("HOME", self.root.path())
-            .env("CUFFLINK_API_KEY", &self.tenant.api_key)
-            .output()
-            .expect("the cufflink binary runs");
+            .env("SOURCE_DATE_EPOCH", "1762646400")
+            .env_remove("CUFFLINK_API_KEY")
+            .env_remove("CUFFLINK_SECRETS_KEY");
+        command
+    }
+
+    fn ran(mut command: Command) -> Ran {
+        let output = command.output().expect("the cufflink binary runs");
         Ran {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -216,14 +267,56 @@ esac
     }
 
     async fn service_id(&self) -> Option<String> {
+        self.service_named(SERVICE).await
+    }
+
+    async fn service_named(&self, name: &str) -> Option<String> {
         let (status, body) = self.platform.api_get(&self.tenant, "/api/services").await;
         assert_eq!(status, 200, "{body}");
         body["services"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|service| service["name"] == SERVICE)
+            .find(|service| service["name"] == name)
             .and_then(|service| service["id"].as_str().map(str::to_string))
+    }
+
+    fn web_bundle(&self, name: &str, commit: &str) -> (PathBuf, String) {
+        let bundle = self.bundle(name);
+        let built = Self::ran(self.command(
+            &self.web_app(),
+            "node",
+            &[
+                "build",
+                "--bundle",
+                bundle.to_str().expect("path"),
+                "--commit-hash",
+                commit,
+            ],
+        ))
+        .ok("build --bundle of a web app, with no platform credential");
+        (bundle, built)
+    }
+
+    async fn web_releases(&self) -> Vec<(i64, Value, Value)> {
+        let id = self.service_named("site").await.expect("the app is deployed");
+        let (status, body) = self
+            .platform
+            .api_get(&self.tenant, &format!("/api/services/{id}/deployments"))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body["deployments"]
+            .as_array()
+            .expect("deployments")
+            .iter()
+            .map(|deployment| {
+                (
+                    deployment["version"].as_i64().expect("version"),
+                    deployment["web_artifact_hash"].clone(),
+                    deployment["commit_hash"].clone(),
+                )
+            })
+            .collect()
     }
 
     async fn versions(&self) -> Vec<(i64, Value, Value, Value)> {
@@ -389,43 +482,178 @@ async fn cf8_a_bundle_deploys_without_sources() {
     world.no_build_ran();
 }
 
+fn archived(bundle: &Path) -> Vec<(String, Vec<u8>)> {
+    tar::Archive::new(flate2::read::GzDecoder::new(
+        std::fs::File::open(bundle).expect("bundle"),
+    ))
+    .entries()
+    .expect("entries")
+    .map(|entry| {
+        let mut entry = entry.expect("entry");
+        let path = entry.path().expect("path").to_string_lossy().into_owned();
+        let mut content = Vec::new();
+        entry.read_to_end(&mut content).expect("content");
+        (path, content)
+    })
+    .collect()
+}
+
+fn sha256_of(bundle: &Path) -> String {
+    hex::encode(Sha256::digest(std::fs::read(bundle).expect("bundle")))
+}
+
 #[tokio::test]
-async fn cf8_a_bundle_is_not_built_or_deployed_from_a_web_project() {
+async fn cf8_a_web_bundle_is_built_without_the_platform_and_deployed_twice() {
     let Some(world) = World::start().await else {
         return;
     };
-    let bundle = world.bundled("notes.bundle", 1, COMMITS[0]);
-    let never = world.bundle("never.bundle");
-
-    let unbuilt = world
-        .run(
-            &world.web_app(),
-            "failing",
-            &["build", "--bundle", never.to_str().expect("path")],
-        )
-        .failed("build --bundle of a web app");
+    let (bundle, built) = world.web_bundle("site.bundle", COMMITS[0]);
+    let sha256 = sha256_of(&bundle);
     assert!(
-        unbuilt.contains("bundles carry WASM services; deploy web services from source"),
-        "{unbuilt}"
+        built.lines().any(|line| line == format!("  SHA-256:   {sha256}")),
+        "{built}"
     );
-    assert!(!never.exists(), "a build that is refused leaves no file");
+    assert!(built.contains("  Checks:    lint passed"), "{built}");
+    assert_eq!(world.service_named("site").await, None, "a build sends nothing");
 
-    let foreign = world
+    let entries = archived(&bundle);
+    assert_eq!(entries[0].0, ".cufflink/bundle.json", "the record comes first");
+    let record: Value = serde_json::from_slice(&entries[0].1).expect("record");
+    assert_eq!(
+        (
+            &record["web_bundle"],
+            &record["commit_hash"],
+            &record["node_modules"],
+            &record["build_env"]["names"],
+        ),
+        (
+            &json!(1),
+            &json!(COMMITS[0]),
+            &json!("pruned"),
+            &json!(["NEXT_PUBLIC_SITE_NAME"]),
+        )
+    );
+    let held = |path: &str| {
+        entries
+            .iter()
+            .find(|(name, _)| name == path)
+            .map(|(_, content)| String::from_utf8_lossy(content).into_owned())
+    };
+    assert_eq!(
+        held(".next/static/values.txt"),
+        Some(format!("Site|{}", COMMITS[0])),
+        "the build is given its narrowed values and the commit"
+    );
+    assert_eq!(held(".next/cache/webpack"), None, "no build cache");
+
+    let deployed = world
         .run(
-            &world.web_app(),
+            &world.release(),
             "failing",
             &["deploy", "--bundle", bundle.to_str().expect("path")],
+        )
+        .ok("deploy --bundle of a web app");
+    assert!(deployed.contains("Released site v"), "{deployed}");
+    assert_eq!(
+        world.web_releases().await,
+        [(1, json!(sha256), json!(COMMITS[0]))],
+        "the platform records the file's hash and the bundle's commit"
+    );
+
+    let again = world
+        .run(
+            &world.release(),
+            "failing",
+            &["deploy", "--bundle", bundle.to_str().expect("path")],
+        )
+        .ok("deploy --bundle again");
+    assert!(again.contains("already runs bundle"), "{again}");
+    assert_eq!(world.web_releases().await.len(), 1);
+    world.no_build_ran();
+}
+
+#[tokio::test]
+async fn cf8_a_web_bundle_is_refused_where_its_build_time_values_differ() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let (bundle, _) = world.web_bundle("site.bundle", COMMITS[0]);
+    let path = bundle.to_str().expect("path");
+
+    let refused = world
+        .run(
+            &world.release(),
+            "failing",
+            &["deploy", "--bundle", path, "--env", "other"],
+        )
+        .failed("deploy --bundle where the values differ");
+    assert!(
+        refused.contains(&format!(
+            "Cannot deploy the bundle {path}: it was built with other build-time values than \
+             other would build it with:\n  NEXT_PUBLIC_SITE_NAME is set for both, and its value \
+             differs"
+        )),
+        "{refused}"
+    );
+
+    let skipping = world.run(
+        &world.release(),
+        "failing",
+        &["deploy", "--bundle", path, "--skip-script", "test"],
+    );
+    assert_eq!(skipping.code, Some(2), "{}", skipping.stderr);
+
+    let wasm = world.bundled("notes.bundle", 1, COMMITS[0]);
+    let foreign = world
+        .run(
+            &world.release(),
+            "failing",
+            &["deploy", "--bundle", wasm.to_str().expect("path")],
         )
         .failed("deploy --bundle from another service's project");
     assert!(
         foreign.contains(&format!(
             "Cannot deploy the bundle {}: it is of notes, and the Cufflink.toml here is of site",
-            bundle.display()
+            wasm.display()
         )),
         "{foreign}"
     );
-    assert_eq!(world.service_id().await, None, "nothing was sent");
+    assert_eq!(world.service_named("site").await, None, "nothing was sent");
+    assert_eq!(world.service_id().await, None);
     world.no_build_ran();
+}
+
+#[tokio::test]
+async fn cf8_a_web_bundle_and_its_source_deploy_release_the_same_way() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let mut source = world.command(
+        &world.web_app(),
+        "node",
+        &["deploy", "--commit-hash", COMMITS[0]],
+    );
+    source.env("CUFFLINK_API_KEY", &world.tenant.api_key);
+    let deployed = World::ran(source).ok("deploy from source");
+    assert!(deployed.contains("  Checks:    lint passed"), "{deployed}");
+    let released = world.web_releases().await;
+    assert_eq!(released.len(), 1);
+
+    let (bundle, _) = world.web_bundle("site.bundle", COMMITS[0]);
+    assert_eq!(
+        released[0].1,
+        json!(sha256_of(&bundle)),
+        "one tree, one time and one commit give the deploy from source and the bundle one archive"
+    );
+    let again = world
+        .run(
+            &world.release(),
+            "failing",
+            &["deploy", "--bundle", bundle.to_str().expect("path")],
+        )
+        .ok("deploy --bundle of what runs");
+    assert!(again.contains("already runs bundle"), "{again}");
+    assert_eq!(world.web_releases().await.len(), 1);
 }
 
 #[tokio::test]

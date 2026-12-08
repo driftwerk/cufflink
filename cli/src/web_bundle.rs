@@ -11,6 +11,8 @@ use tar::{EntryType, Header};
 
 mod record;
 mod sources;
+#[cfg(test)]
+pub(crate) mod testing;
 
 pub(crate) use record::{is_archive, Record};
 pub(crate) use sources::{
@@ -31,6 +33,7 @@ pub(crate) struct Roots {
     pub node_modules: PathBuf,
     pub package_json: PathBuf,
     pub public: Option<PathBuf>,
+    record: Option<Vec<u8>>,
 }
 
 impl Roots {
@@ -40,7 +43,15 @@ impl Roots {
             node_modules,
             package_json: app.join("package.json"),
             public: Some(app.join("public")).filter(|public| public.exists()),
+            record: None,
         }
+    }
+
+    pub(crate) fn recording(self, record: &Record) -> eyre::Result<Self> {
+        Ok(Self {
+            record: Some(record.encoded()?),
+            ..self
+        })
     }
 
     fn named(&self) -> impl Iterator<Item = (&'static str, &Path)> {
@@ -101,30 +112,16 @@ fn entry_time_of(epoch: Option<OsString>, started: SystemTime) -> eyre::Result<u
     }
 }
 
-pub(crate) fn write(roots: &Roots, record: &Record, path: &Path) -> eyre::Result<Written> {
-    write_within(roots, record, UPLOAD_LIMIT, path)
+pub(crate) fn write(roots: &Roots, mtime: u64, path: &Path) -> eyre::Result<Written> {
+    write_within(roots, mtime, UPLOAD_LIMIT, path)
 }
 
-fn write_within(
-    roots: &Roots,
-    record: &Record,
-    limit: u64,
-    path: &Path,
-) -> eyre::Result<Written> {
+fn write_within(roots: &Roots, mtime: u64, limit: u64, path: &Path) -> eyre::Result<Written> {
     roots.next_build_present()?;
-    let encoded = record.encoded()?;
-    write_whole(path, |file| pack(roots, &encoded, record.mtime, limit, file))
+    write_whole(path, |file| pack(roots, mtime, limit, file))
 }
 
-/// The record is the first entry, so a reader finds it in the archive's
-/// first bytes without reading the rest.
-fn pack(
-    roots: &Roots,
-    record: &[u8],
-    mtime: u64,
-    limit: u64,
-    sink: impl Write,
-) -> eyre::Result<Written> {
+fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     let gzip = GzBuilder::new().mtime(0).write(
         Tally {
             sink,
@@ -140,15 +137,10 @@ fn pack(
         entries: 0,
         extracted_bytes: 0,
     };
-    let record_size = record.len() as u64;
-    packer.append(
-        Path::new(record::RECORD),
-        EntryType::Regular,
-        0o644,
-        record_size,
-        record,
-    )?;
-    packer.extracted_bytes += record_size;
+    roots
+        .record
+        .as_deref()
+        .map_or(Ok(()), |record| packer.record(record))?;
     roots
         .named()
         .try_for_each(|(name, path)| packer.entry(Path::new(name), path, None))?;
@@ -244,6 +236,21 @@ impl<W: Write> Packer<W> {
             .map(|child| (name.join(child), source.join(child)))
             .filter(|(name, _)| !EXCLUDED.iter().any(|excluded| name == Path::new(excluded)))
             .try_for_each(|(name, source)| self.entry(&name, &source, Some(&here)))
+    }
+
+    /// The record is the first entry, so a reader finds it in the archive's
+    /// first bytes without reading the rest.
+    fn record(&mut self, record: &[u8]) -> eyre::Result<()> {
+        let size = record.len() as u64;
+        self.append(
+            Path::new(record::RECORD),
+            EntryType::Regular,
+            0o644,
+            size,
+            record,
+        )?;
+        self.extracted_bytes += size;
+        Ok(())
     }
 
     fn file(&mut self, name: &Path, source: &Path, metadata: &fs::Metadata) -> eyre::Result<()> {

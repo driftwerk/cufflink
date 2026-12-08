@@ -377,4 +377,40 @@ mod tests {
             .starts_with(&format!("Cannot write the bundle {}: ", nowhere.display())));
         assert!(!nowhere.exists());
     }
+
+    #[test]
+    fn a_bundle_is_recognised_by_what_its_gzip_stream_holds() {
+        let dir = tempfile::tempdir().expect("dir");
+        let wasm = dir.path().join("notes.bundle");
+        bundle().write(&wasm).expect("written");
+        assert!(matches!(read(&wasm).expect("read"), Read::Wasm(..)));
+
+        let record = crate::web_bundle::testing::record("site", "staging", &[]);
+        let (web, written) = crate::web_bundle::testing::bundle(dir.path(), &record);
+        let bytes = std::fs::read(&web).expect("bundle");
+        assert!(matches!(
+            read(&web).expect("read"),
+            Read::Web(read, held, file)
+                if read == record && held == bytes
+                    && file == File { size: bytes.len(), sha256: written.sha256.clone() }
+        ));
+
+        let other = dir.path().join("other.bundle");
+        std::fs::write(&other, gzip(&json!("a tarball, say"))).expect("file");
+        assert!(read(&other)
+            .expect_err("neither")
+            .to_string()
+            .starts_with(&format!(
+                "Cannot deploy the bundle {}: it is not a bundle (",
+                other.display()
+            )));
+        std::fs::write(&other, &bytes[..bytes.len() - 4]).expect("file");
+        assert!(read(&other)
+            .expect_err("truncated")
+            .to_string()
+            .starts_with(&format!(
+                "Cannot deploy the bundle {}: it is not a whole web bundle (",
+                other.display()
+            )));
+    }
 }

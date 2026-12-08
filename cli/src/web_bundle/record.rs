@@ -288,3 +288,233 @@ fn recorded(mut entry: tar::Entry<'_, impl Read>) -> eyre::Result<Record> {
     entry.read_to_end(&mut json).map_err(unwhole)?;
     Record::decoded(&json)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{self, record, values};
+    use super::*;
+    use flate2::{write::GzEncoder, Compression};
+    use serde_json::json;
+
+    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        entries.iter().for_each(|(path, content)| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, path, *content).expect("entry");
+        });
+        tar.into_inner()
+            .and_then(GzEncoder::finish)
+            .expect("archive")
+    }
+
+    fn refusal(record: &serde_json::Value) -> String {
+        let json = serde_json::to_vec(record).expect("json");
+        Record::of_archive(&archive(&[(RECORD, &json), (".next/BUILD_ID", b"1")]))
+            .expect_err("refused")
+            .to_string()
+    }
+
+    fn numbered(record: &Record) -> serde_json::Value {
+        serde_json::from_slice(&record.encoded().expect("encoded")).expect("json")
+    }
+
+    #[test]
+    fn the_first_entry_is_the_record_and_it_reads_as_it_was_written() {
+        let dir = tempfile::tempdir().expect("dir");
+        let written = record("site", "staging", &[("NEXT_PUBLIC_API_URL", "https://api.example.com")]);
+        let (path, _) = testing::bundle(dir.path(), &written);
+        let bytes = std::fs::read(&path).expect("bundle");
+
+        assert!(is_archive(&bytes));
+        assert_eq!(Record::of_archive(&bytes).expect("read"), written);
+        let first = tar::Archive::new(GzDecoder::new(bytes.as_slice()))
+            .entries()
+            .expect("entries")
+            .next()
+            .expect("an entry")
+            .expect("entry")
+            .path()
+            .expect("path")
+            .into_owned();
+        assert_eq!(first, std::path::Path::new(RECORD));
+        let json = numbered(&written);
+        assert_eq!(json["web_bundle"], 1);
+        assert_eq!(
+            json["build_env"]["names"],
+            json!(["NEXT_PUBLIC_API_URL"]),
+            "names, never values"
+        );
+        assert!(!String::from_utf8_lossy(&written.encoded().expect("json"))
+            .contains("api.example.com"));
+    }
+
+    #[test]
+    fn a_record_of_another_format_or_mode_or_larger_than_64_kib_is_refused() {
+        let site = numbered(&record("site", "staging", &[]));
+        let with = |field: &str, value: serde_json::Value| {
+            let mut changed = site.clone();
+            changed[field] = value;
+            changed
+        };
+        assert_eq!(
+            refusal(&with("web_bundle", json!(2))),
+            format!(
+                "it is web bundle format 2, and this CLI (v{}) reads format 1: deploy it with the \
+                 CLI that built it, or build it again with this one",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert_eq!(
+            refusal(&with("mode", json!("wasm"))),
+            "its record is of mode wasm, and a web bundle carries a web app"
+        );
+        assert_eq!(
+            refusal(&with("service", json!("other"))),
+            "it says it is other (mode: web), and its manifest is of site (mode: web)"
+        );
+        assert!(refusal(&json!({"service": "site"})).starts_with("its record is not a web bundle's ("));
+        assert!(refusal(&with("checks", json!("all")))
+            .starts_with("it is not a format 1 web bundle ("));
+
+        let large = vec![b' '; RECORD_LIMIT as usize + 1];
+        assert_eq!(
+            Record::of_archive(&archive(&[(RECORD, &large)]))
+                .expect_err("too large")
+                .to_string(),
+            "its record is larger than 64 KiB"
+        );
+        assert_eq!(
+            Record::of_archive(&archive(&[(".next/BUILD_ID", b"1")]))
+                .expect_err("no record")
+                .to_string(),
+            format!("its first entry is not {RECORD}")
+        );
+        let names = (0..4000).map(|n| format!("NEXT_PUBLIC_{n:020}")).collect();
+        let mut oversized = record("site", "staging", &[]);
+        oversized.build_env.inherited = names;
+        assert!(oversized
+            .encoded()
+            .expect_err("never written")
+            .to_string()
+            .starts_with("its record is "));
+    }
+
+    #[test]
+    fn a_web_bundle_that_is_truncated_or_has_trailing_bytes_is_refused() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (path, _) = testing::bundle(dir.path(), &record("site", "staging", &[]));
+        let whole = std::fs::read(path).expect("bundle");
+        for cut in [whole.len() / 2, whole.len() - 4] {
+            assert!(Record::of_archive(&whole[..cut])
+                .expect_err("truncated")
+                .to_string()
+                .starts_with("it is not a whole web bundle ("));
+        }
+        assert_eq!(
+            Record::of_archive(&[whole.as_slice(), b"more"].concat())
+                .expect_err("trailing")
+                .to_string(),
+            "it has bytes after its end"
+        );
+    }
+
+    #[test]
+    fn a_build_env_digest_covers_names_and_values_and_records_no_value() {
+        let digest = |pairs: &[(&str, &str)]| {
+            BuildEnv::of(None, &values(pairs), BTreeSet::new()).digest
+        };
+        let one = digest(&[("AB", "C")]);
+        assert_eq!(one, digest(&[("AB", "C")]));
+        assert_ne!(one, digest(&[("A", "BC")]), "bytes moved between name and value");
+        assert_ne!(one, digest(&[("AB", "D")]));
+        assert_ne!(digest(&[("A", "1"), ("B", "2")]), digest(&[("A", "12")]));
+        assert_eq!(
+            digest(&[]),
+            crate::digest::sha256_hex(b""),
+            "no values, one digest"
+        );
+        let env = BuildEnv::of(Some("staging".into()), &values(&[("A", "secret-ish")]), BTreeSet::new());
+        assert!(!serde_json::to_string(&env).expect("json").contains("secret-ish"));
+    }
+
+    #[test]
+    fn a_mismatch_names_the_names_and_says_when_only_values_differ() {
+        let env = |pairs: &[(&str, &str)]| {
+            BuildEnv::of(Some("staging".into()), &values(pairs), BTreeSet::new())
+        };
+        let built = env(&[("NEXT_PUBLIC_API_URL", "a"), ("NEXT_PUBLIC_OLD", "x")]);
+        assert_eq!(built.mismatch(&built.clone()), None);
+        let target = BuildEnv {
+            environment: Some("production".into()),
+            inherited: BTreeSet::from(["NEXT_PUBLIC_DEBUG".to_string()]),
+            ..built.clone()
+        };
+        assert_eq!(
+            built.mismatch(&target),
+            None,
+            "the environment's name and the shell's names are never compared"
+        );
+
+        let flagged = env(&[("NEXT_PUBLIC_API_URL", "a"), ("NEXT_PUBLIC_FLAGS", "on")]);
+        assert_eq!(
+            built
+                .mismatch(&flagged)
+                .expect("differs")
+                .refusal(Some("production")),
+            "it was built with other build-time values than production would build it with:\n  \
+             NEXT_PUBLIC_FLAGS is set for production and was not when the bundle was built\n  \
+             NEXT_PUBLIC_OLD was set when the bundle was built and is not for production\n\
+             Build it for production (`cufflink build --bundle … --env production`), or give \
+             production the values it was built with; values only the running app needs belong \
+             out of [web].build_env"
+        );
+        let one = env(&[("NEXT_PUBLIC_API_URL", "a")]);
+        assert!(one
+            .mismatch(&env(&[("NEXT_PUBLIC_API_URL", "b")]))
+            .expect("differs")
+            .refusal(None)
+            .contains("\n  NEXT_PUBLIC_API_URL is set for both, and its value differs\n"));
+        assert!(built
+            .mismatch(&env(&[("NEXT_PUBLIC_API_URL", "b"), ("NEXT_PUBLIC_OLD", "x")]))
+            .expect("differs")
+            .refusal(None)
+            .contains(
+                "  NEXT_PUBLIC_API_URL, NEXT_PUBLIC_OLD are set for both, and at least one of \
+                 their values differs"
+            ));
+    }
+
+    #[test]
+    fn a_record_says_its_values_and_checks_in_one_line_each() {
+        let env = BuildEnv::of(
+            Some("staging".into()),
+            &values(&[("NEXT_PUBLIC_API_URL", "a"), ("NEXT_PUBLIC_SITE_NAME", "b")]),
+            BTreeSet::new(),
+        );
+        assert_eq!(
+            env.line(),
+            format!(
+                "staging (NEXT_PUBLIC_API_URL, NEXT_PUBLIC_SITE_NAME; digest {})",
+                &env.digest[..12]
+            )
+        );
+        assert!(BuildEnv::of(None, &BTreeMap::new(), BTreeSet::new())
+            .line()
+            .starts_with("no environment (no values; digest "));
+        let checks = Checks {
+            ran: vec![WebScript::Typecheck, WebScript::Lint],
+            skipped: vec![WebScript::Test],
+        };
+        assert_eq!(
+            checks.line(),
+            "typecheck, lint passed; test skipped (--skip-script test)"
+        );
+        assert_eq!(Checks::default().line(), "none defined");
+        assert_eq!(
+            serde_json::to_value(&checks).expect("json"),
+            json!({"ran": ["typecheck", "lint"], "skipped": ["test"]})
+        );
+    }
+}

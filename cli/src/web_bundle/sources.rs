@@ -382,7 +382,9 @@ pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Re
         checks,
         toolchain: toolchain(&app.dir, program, &resolved.path()),
     };
-    let written = write(&Roots::of_app(&app.dir, resolved.path()), &record, path)
+    let written = Roots::of_app(&app.dir, resolved.path())
+        .recording(&record)
+        .and_then(|roots| write(&roots, mtime, path))
         .map_err(|why| purpose.refused(path, why))?;
     Ok((record, written))
 }
@@ -542,4 +544,285 @@ fn nearest_node_modules(start: &Path) -> eyre::Result<PathBuf> {
                 start.display()
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    const SITE: &str = "[service]\nname = \"site\"\nmode = \"web\"\n\n\
+        [environments.staging]\napi_url = \"https://api.example.com\"\ntenant = \"acme\"\n\n\
+        [environments.staging.config]\nNEXT_PUBLIC_API_URL = \"https://api.example.com\"\n\
+        NEXT_PUBLIC_SITE_NAME = \"Site\"\nMAIL_FROM = \"site@example.com\"\n\n\
+        [environments.staging.secrets]\nNEXT_PUBLIC_MAPS_KEY = \"maps:key\"\n";
+
+    fn project(web: &str) -> (tempfile::TempDir, ProjectConfig) {
+        let dir = tempfile::tempdir().expect("dir");
+        let project =
+            ProjectConfig::parsed(&format!("{SITE}{web}"), dir.path()).expect("a project");
+        (dir, project)
+    }
+
+    fn named(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        super::super::testing::values(pairs)
+    }
+
+    #[test]
+    fn build_values_narrow_before_opening_the_vault() {
+        let (_dir, narrowed) = project(
+            "\n[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\", \"NEXT_PUBLIC_SITE_NAME\"]\n",
+        );
+        assert_eq!(
+            build_values(Some(&narrowed), Some("staging"), None).expect("no vault opened"),
+            BuildValues {
+                environment: Some("staging".into()),
+                values: named(&[
+                    ("NEXT_PUBLIC_API_URL", "https://api.example.com"),
+                    ("NEXT_PUBLIC_SITE_NAME", "Site"),
+                ]),
+            }
+        );
+        let (_dir, empty) = project("\n[web]\nbuild_env = []\n");
+        assert_eq!(
+            build_values(Some(&empty), Some("staging"), None)
+                .expect("nothing")
+                .values,
+            BTreeMap::new()
+        );
+        let (_dir, every) = project("");
+        assert!(
+            build_values(Some(&every), Some("staging"), None)
+                .expect_err("every value, the vault's included")
+                .to_string()
+                .starts_with("Secrets vault not found"),
+            "without [web].build_env a build is given every value, as before"
+        );
+        assert_eq!(
+            build_values(None, Some("staging"), None).expect("no project"),
+            BuildValues {
+                environment: None,
+                values: BTreeMap::new()
+            }
+        );
+    }
+
+    #[test]
+    fn platform_secrets_never_reach_a_build() {
+        let platform = [
+            PlatformConfig::Value {
+                key: "NEXT_PUBLIC_API_URL".into(),
+                value: "https://old.example.com".into(),
+            },
+            PlatformConfig::Value {
+                key: "NEXT_PUBLIC_REGION".into(),
+                value: "eu".into(),
+            },
+            PlatformConfig::Secret {
+                key: "NEXT_PUBLIC_TOKEN".into(),
+            },
+        ];
+        let (_dir, narrowed) = project(
+            "\n[web]\nbuild_env = [\"NEXT_PUBLIC_API_URL\", \"NEXT_PUBLIC_REGION\"]\n",
+        );
+        assert_eq!(
+            build_values(Some(&narrowed), Some("staging"), Some(&platform))
+                .expect("values")
+                .values,
+            named(&[
+                ("NEXT_PUBLIC_API_URL", "https://api.example.com"),
+                ("NEXT_PUBLIC_REGION", "eu"),
+            ]),
+            "the platform's values under Cufflink.toml's"
+        );
+        let (_dir, secret) = project("\n[web]\nbuild_env = [\"NEXT_PUBLIC_TOKEN\"]\n");
+        assert_eq!(
+            build_values(Some(&secret), Some("staging"), Some(&platform))
+                .expect_err("a secret")
+                .to_string(),
+            "[web].build_env lists NEXT_PUBLIC_TOKEN, and [environments.staging] in Cufflink.toml \
+             has no value for it; site's configs on the platform hold it as a secret, whose value \
+             never reaches a build: map it from the vault in [environments.staging.secrets]"
+        );
+    }
+
+    #[test]
+    fn a_build_env_name_with_no_value_is_refused_before_anything_is_built() {
+        let (_dir, project) = project("\n[web]\nbuild_env = [\"NEXT_PUBLIC_FLAGS\"]\n");
+        assert_eq!(
+            build_values(Some(&project), Some("staging"), None)
+                .expect_err("no value")
+                .to_string(),
+            "[web].build_env lists NEXT_PUBLIC_FLAGS, and [environments.staging] in Cufflink.toml \
+             has no value for it"
+        );
+        assert_eq!(
+            build_values(Some(&project), Some("staging"), Some(&[]))
+                .expect_err("no value")
+                .to_string(),
+            "[web].build_env lists NEXT_PUBLIC_FLAGS, and [environments.staging] in Cufflink.toml \
+             has no value for it, nor do site's configs on the platform"
+        );
+        assert_eq!(
+            build_values(Some(&project), None, None)
+                .expect_err("no environment")
+                .to_string(),
+            "[web].build_env lists NEXT_PUBLIC_FLAGS, and Cufflink.toml names no environment \
+             (--env or [service].default_env) to give it a value"
+        );
+        let committed = [PlatformConfig::Value {
+            key: COMMIT_HASH_VARIABLE.into(),
+            value: "x".into(),
+        }];
+        let dir = tempfile::tempdir().expect("dir");
+        let unnarrowed = ProjectConfig::parsed(
+            &SITE.replace("[environments.staging.secrets]\nNEXT_PUBLIC_MAPS_KEY = \"maps:key\"\n", ""),
+            dir.path(),
+        )
+        .expect("a project without vault secrets");
+        assert!(build_values(Some(&unnarrowed), Some("staging"), Some(&committed))
+            .expect_err("set by the CLI")
+            .to_string()
+            .starts_with("CUFFLINK_COMMIT_HASH is one of the build's values"));
+    }
+
+    #[test]
+    fn inherited_public_names_are_warned_and_recorded_and_declared_ones_override_the_shell() {
+        let shell = [
+            ("NEXT_PUBLIC_DEBUG", "1"),
+            ("NEXT_PUBLIC_API_URL", "https://shell.example.com"),
+            ("PATH", "/bin"),
+        ]
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let values = named(&[("NEXT_PUBLIC_API_URL", "https://api.example.com")]);
+        let inherited = inherited(shell, &values);
+        assert_eq!(inherited, BTreeSet::from(["NEXT_PUBLIC_DEBUG".to_string()]));
+        assert_eq!(
+            inherited_warning("NEXT_PUBLIC_DEBUG"),
+            "warning: NEXT_PUBLIC_DEBUG is set in this shell and is not one of the build's \
+             values; the bundle records its name, not its value, and no deploy compares it"
+        );
+        let command = built_command("pnpm", Path::new("/app"), &values, Some("4f2a9c1"));
+        let set: Vec<_> = command.get_envs().collect();
+        assert!(set.contains(&(
+            std::ffi::OsStr::new("NEXT_PUBLIC_API_URL"),
+            Some(std::ffi::OsStr::new("https://api.example.com"))
+        )));
+    }
+
+    #[test]
+    fn the_build_is_given_the_bundles_commit_and_none_when_the_bundle_names_no_commit() {
+        let commit = |commit| {
+            built_command("pnpm", Path::new("/app"), &BTreeMap::new(), commit)
+                .get_envs()
+                .find(|(name, _)| *name == COMMIT_HASH_VARIABLE)
+                .map(|(_, value)| value.map(|value| value.to_os_string()))
+        };
+        assert_eq!(commit(Some("4f2a9c1")), Some(Some("4f2a9c1".into())));
+        assert_eq!(commit(None), Some(None), "removed, not inherited from the shell");
+    }
+
+    #[test]
+    fn a_web_build_runs_every_defined_check_unless_it_is_skipped() {
+        use WebCheck::{Run, Skip};
+        use WebScript::{Lint, Test, Typecheck};
+        let every = |_: &str| true;
+
+        assert_eq!(
+            web_checks(every, SkippedScripts::default()),
+            [Run(Typecheck), Run(Lint), Run(Test)]
+        );
+        assert_eq!(
+            web_checks(every, SkippedScripts::of([Test])),
+            [Run(Typecheck), Run(Lint), Skip(Test)]
+        );
+        assert_eq!(
+            web_checks(every, SkippedScripts::of([Test, Typecheck, Test])),
+            [Skip(Typecheck), Run(Lint), Skip(Test)]
+        );
+        assert_eq!(
+            web_checks(|script| script == "lint", SkippedScripts::of([Test])),
+            [Run(Lint)]
+        );
+        assert_eq!(web_checks(|_| false, SkippedScripts::default()), []);
+    }
+
+    #[test]
+    fn only_the_web_checks_can_be_skipped() {
+        use clap::ValueEnum;
+        assert_eq!(
+            WebScript::value_variants()
+                .iter()
+                .filter_map(|script| script.to_possible_value())
+                .map(|value| value.get_name().to_string())
+                .collect::<Vec<_>>(),
+            WebScript::ALL.map(WebScript::name)
+        );
+        assert!(WebScript::from_str("build", false).is_err());
+        assert_eq!(WebScript::from_str("test", false), Ok(WebScript::Test));
+    }
+
+    #[test]
+    fn skip_script_is_refused_outside_a_web_app() {
+        assert_eq!(
+            outside_web(SkippedScripts::of([WebScript::Lint]))
+                .expect_err("refused")
+                .to_string(),
+            "--skip-script skips a web app's checks, and this is not a web app. Run it without \
+             the flag"
+        );
+        assert!(outside_web(SkippedScripts::NONE).is_ok());
+    }
+
+    fn install_package(node_modules: &Path, name: &str) {
+        std::fs::create_dir_all(node_modules.join(name)).expect("package");
+    }
+
+    #[test]
+    fn the_nearest_node_modules_is_the_first_holding_next() {
+        let root = tempfile::tempdir().expect("dir");
+        let root_modules = root.path().join("node_modules");
+        install_package(&root_modules, REQUIRED_PACKAGE);
+        let app = root.path().join("apps").join("site");
+        install_package(&app.join("node_modules"), "@scope-only");
+        assert_eq!(nearest_node_modules(&app).expect("hoisted"), root_modules);
+
+        install_package(&app.join("node_modules"), REQUIRED_PACKAGE);
+        assert_eq!(
+            nearest_node_modules(&app).expect("its own"),
+            app.join("node_modules")
+        );
+
+        let bare = tempfile::tempdir().expect("dir");
+        install_package(&bare.path().join("node_modules"), "other");
+        assert!(nearest_node_modules(bare.path())
+            .expect_err("no next")
+            .to_string()
+            .contains(REQUIRED_PACKAGE));
+    }
+
+    #[test]
+    fn the_package_manager_is_named_by_the_nearest_lock_file() {
+        let root = tempfile::tempdir().expect("dir");
+        let app = root.path().join("apps").join("site");
+        std::fs::create_dir_all(&app).expect("dir");
+        assert_eq!(package_manager(&app), "npm");
+        std::fs::write(root.path().join("pnpm-lock.yaml"), "").expect("lock");
+        assert_eq!(package_manager(&app), "pnpm");
+        assert_eq!(pnpm_workspace_root(&app), Some(root.path()));
+        std::fs::write(app.join("yarn.lock"), "").expect("lock");
+        assert_eq!(package_manager(&app), "yarn");
+    }
+
+    #[test]
+    fn a_commands_output_is_its_trimmed_streams_that_hold_anything() {
+        let output = |stdout: &str, stderr: &str| Output {
+            status: ExitStatus::from_raw(0),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        assert_eq!(output_of(&output("  out line  \n", "err line")), "out line\nerr line");
+        assert_eq!(output_of(&output("", "only stderr\n")), "only stderr");
+    }
 }
