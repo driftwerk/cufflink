@@ -1253,6 +1253,11 @@ mod tests {
         let packed = pack(&roots, MTIME, io::sink());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
         if readable {
+            let _ = writeln!(
+                io::stderr(),
+                "skipped a_link_that_cannot_be_read_is_refused_not_left_out: this user reads a \
+                 directory of mode 000 (root, or CAP_DAC_OVERRIDE), so no read is denied"
+            );
             return;
         }
         let err = packed.expect_err("a link that cannot be read");
