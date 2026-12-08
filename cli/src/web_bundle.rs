@@ -99,25 +99,7 @@ pub(crate) fn pack(roots: &Roots, mtime: u64, sink: impl Write) -> eyre::Result<
 
 fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     roots.next_build_present()?;
-    let gzip = GzBuilder::new().mtime(0).write(
-        Tally {
-            sink,
-            hasher: Sha256::new(),
-            size: 0,
-            limit,
-        },
-        Compression::default(),
-    );
-    let mut packer = Packer {
-        tar: tar::Builder::new(gzip),
-        mtime,
-        entries: 0,
-        extracted_bytes: 0,
-        sharing: false,
-        digests: HashMap::new(),
-        packed: HashMap::new(),
-        left_out: Vec::new(),
-    };
+    let mut packer = Packer::new(sink, mtime, limit);
     roots.named().try_for_each(|(name, path)| {
         packer.sharing = name != WRITTEN_AT_RUN_TIME;
         packer.entry(Path::new(name), path, None)
@@ -172,6 +154,28 @@ impl Ancestor<'_> {
 }
 
 impl<W: Write> Packer<W> {
+    fn new(sink: W, mtime: u64, limit: u64) -> Self {
+        let gzip = GzBuilder::new().mtime(0).write(
+            Tally {
+                sink,
+                hasher: Sha256::new(),
+                size: 0,
+                limit,
+            },
+            Compression::default(),
+        );
+        Packer {
+            tar: tar::Builder::new(gzip),
+            mtime,
+            entries: 0,
+            extracted_bytes: 0,
+            sharing: false,
+            digests: HashMap::new(),
+            packed: HashMap::new(),
+            left_out: Vec::new(),
+        }
+    }
+
     fn entry(
         &mut self,
         name: &Path,
@@ -266,13 +270,15 @@ impl<W: Write> Packer<W> {
         }
         let size = metadata.len();
         let file = fs::File::open(source).map_err(|e| failed(name, e))?;
-        self.append(
-            name,
-            EntryType::Regular,
-            mode,
-            size,
-            Exactly(file.take(size)),
-        )?;
+        let mut read = Hashed {
+            read: Exactly(file.take(size)),
+            hasher: Sha256::new(),
+        };
+        self.append(name, EntryType::Regular, mode, size, &mut read)?;
+        let hashed: [u8; 32] = read.hasher.finalize().into();
+        if matches!(packed, Packed::Content(digest, _) if digest != hashed) {
+            eyre::bail!("{} changed while it was packed", name.display());
+        }
         self.extracted_bytes += size;
         self.packed.insert(packed, name.to_path_buf());
         Ok(())
@@ -377,6 +383,19 @@ impl<W: Write> Write for Tally<W> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.sink.flush()
+    }
+}
+
+struct Hashed<R> {
+    read: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.read.read(buf)?;
+        self.hasher.update(&buf[..read]);
+        Ok(read)
     }
 }
 
@@ -1091,6 +1110,26 @@ mod tests {
                 )
             );
         });
+    }
+
+    #[test]
+    fn a_file_that_changes_after_its_content_is_read_is_refused() {
+        let dir = TempDir::new().expect("tempdir");
+        let file = dir.path().join("shared.js");
+        fs::write(&file, b"after").expect("write");
+        let mut packer = Packer::new(Vec::new(), MTIME, u64::MAX);
+        packer.sharing = true;
+        packer.digests.insert(
+            fs::canonicalize(&file).expect("real path"),
+            Sha256::digest(b"first").into(),
+        );
+        let err = packer
+            .entry(Path::new("node_modules/shared.js"), &file, None)
+            .expect_err("bytes that are not the content it was keyed on");
+        assert_eq!(
+            err.to_string(),
+            "node_modules/shared.js changed while it was packed"
+        );
     }
 
     #[test]
