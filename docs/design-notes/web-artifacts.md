@@ -1,9 +1,14 @@
 # Web bundles: build once, deploy the bytes, and say when the checks were skipped
 
-Proposed. Covers issues #61 (build once and deploy the artifact), #66 (an
-opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out of
-the artifact). Section 14 holds the questions for the maintainer, each with
-a proposed default. It builds on the web deploy lifecycle design
+Accepted 2026-11-09, as amended in section 15 (D1 to D7 and the
+corrections after them). #67, the archive writer, is implemented for
+v0.43.0; #61 and D1 to D6 are to be implemented in the follow-up PR, with
+`--bundle`; #66 shipped as `--skip-script` in v0.38.1; the platform's
+record (`web_bundles`) and the `deploy_checks` policy are deferred (D4,
+D7). Covers issues #61 (build once and deploy the artifact), #66 (an
+opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out
+of the artifact). Section 14 holds the questions for the maintainer, each
+with a proposed default. It builds on the web deploy lifecycle design
 (`docs/design-notes/web-deploy-lifecycle.md`, #62, #63, #64), proposed in
 parallel, which owns storage, registration and rollback; section 8 says
 where the two meet.
@@ -246,28 +251,31 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   set-id or sticky bit.
 - **Time.** Every entry carries the same modification time: the
   `SOURCE_DATE_EPOCH` variable when it is set (the reproducible-builds
-  convention), and otherwise the time the build started, recorded as
+  convention), and otherwise the time the deploy started, recorded as
   `mtime`. A fixed `0` would be simpler and is rejected: Next.js's static
   serving of `public/` sends `Last-Modified` and, through `send`, a weak
-  ETag made of the file's size and modification time, so with one time for every release a changed file of
-  the same size would keep its ETag and browsers would keep the old one.
+  ETag made of the file's size and modification time, so with one time
+  for every release a changed file of the same size would keep its ETag
+  and browsers would keep the old one.
   One time per build gives every release new validators, and
   `SOURCE_DATE_EPOCH` gives a pipeline identical bytes from identical trees.
 - **Compression.** `GzBuilder::new().mtime(0)`, no file name, the default
   level, as `bundle.rs` writes a WASM bundle.
-- **Links.** Every symbolic link is followed, as `tar h` does today, so the
-  archive holds only directories and regular files and the runner's link
-  rules never fire on a bundle the CLI wrote. Preserving links would make
-  pnpm's layouts smaller, but would also change how Node resolves modules
+- **Links.** Every symbolic link is followed, as `tar h` does today. A
+  file whose content and mode an earlier path holds is a hard link to that
+  path (section 15, corrections). Preserving links would make pnpm's
+  layouts smaller, but would also change how Node resolves modules
   (`--preserve-symlinks` behaviour against real paths) for every app at
   once; it is left out (section 13). A link that leads back into a
-  directory it is under is refused: `node_modules/x links to an ancestor of
-  itself`. A link to nothing is refused with its path.
+  directory it is under, and a link to nothing, are left out with a
+  warning that names them (section 15, corrections).
 - **Other files.** A socket, FIFO or device file is refused with its path.
-- **Writing.** The archive is written to `<file>.<pid>.partial` beside the
-  destination and renamed into place, as `bundle.rs` does, so a failed build
-  leaves no file and a file that was there stays as it was. The SHA-256 and
-  size are computed while writing, not by reading the file again.
+- **Writing.** The writer writes into any sink and computes the SHA-256
+  and size as it writes, not by reading the archive again. A deploy from
+  source packs into memory. With `--bundle`, which the follow-up PR is to
+  implement, the bundle is to be written to `<file>.<pid>.partial` beside
+  the destination and renamed into place, as `bundle.rs` does, so a failed
+  build leaves no file and a file that was there stays as it was.
 
 Whether two runs of `next build` on one tree give one tree is Next.js's
 business (its build id, its manifests), not the bundle's: the writer gives
@@ -285,19 +293,20 @@ runner sets for itself; the runner's refusal names its setting
 
 The roots are those of today's archive: `.next`, `node_modules`,
 `package.json` and, when there is one, `public`. Paths are excluded by one
-constant, anchored at the archive's root:
+constant, matched as the last components of a path at any depth (section
+15, corrections):
 
 ```rust
-pub(crate) const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
+const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
 
 fn excluded(path: &Path) -> bool {
-    EXCLUDED.iter().any(|excluded| path == Path::new(excluded))
+    EXCLUDED.iter().any(|excluded| path.ends_with(excluded))
 }
 ```
 
 An excluded directory is not descended into. The rule is the writer's own,
-so it holds on every host, and anchoring keeps it from touching a package
-that ships a directory called `cache` deeper in `node_modules`.
+so it holds on every host, and matching whole components keeps it from
+touching a package that ships a directory called `cache`.
 `.next/cache` holds the build's incremental and image caches, which `next
 start` rebuilds as needed. `node_modules/.cache` holds bundler plugins'
 caches, which nothing reads at run time. `.next/trace`, the build's trace
@@ -904,6 +913,10 @@ the per-service key it chose is kept and this note adds nothing beside it.
 ## 10. Tests
 
 Named as the repository names its tests: a sentence of what is proved.
+The archive writer implements the `cli/src/web_bundle.rs` tests not
+marked otherwise. The tests of `bundle.rs` and `deploy.rs` are to be
+implemented in the follow-up PR, with `--bundle`; those of the platform
+and the web runner, with the platform half (D7).
 
 **CLI, `cli/src/web_bundle.rs`** (unit, temporary directories, no Node):
 
@@ -911,19 +924,23 @@ Named as the repository names its tests: a sentence of what is proved.
   `.next/cache/images/x`, `node_modules/.cache/babel/y` and
   `node_modules/pkg/cache/z`; the archive read back with `tar::Archive`
   lacks the first two and holds the third.
-- `the_first_entry_is_the_bundle_record_and_is_read_alone`: the record is
-  entry 0 and `first_entry` reads it from a prefix of the file.
+- `the_first_entry_is_the_bundle_record_and_is_read_alone` (in the
+  follow-up PR, with `--bundle`): the record is entry 0 and `first_entry`
+  reads it from a prefix of the file.
 - `two_writes_of_one_tree_and_one_time_are_byte_identical`: same tree,
   same `mtime`, two files, one SHA-256; the gzip header's time is zero.
 - `entries_are_sorted_and_carry_no_owner_and_one_time`: order, ids, names,
   `mtime`, modes `0755`/`0644`.
-- `a_link_is_followed_and_a_loop_or_dangling_link_is_refused`.
+- `a_link_is_followed_and_a_loop_or_dangling_link_is_left_out_and_named`.
 - `a_socket_or_fifo_is_refused_with_its_path` (Unix).
-- `a_failed_write_leaves_no_file_and_keeps_the_one_there`.
-- `a_build_env_digest_covers_names_and_values_and_records_no_value`: the
-  serialised `BuildEnv` contains no value; changing a value or moving bytes
-  between a name and a value changes the digest.
-- `a_mismatch_names_the_names_and_says_the_values_differ`.
+- `a_failed_write_leaves_no_file_and_keeps_the_one_there` (in the
+  follow-up PR, with `--bundle`).
+- `a_build_env_digest_covers_names_and_values_and_records_no_value` (in
+  the follow-up PR, with `--bundle`): the serialised `BuildEnv` contains
+  no value; changing a value or moving bytes between a name and a value
+  changes the digest.
+- `a_mismatch_names_the_names_and_says_the_values_differ` (in the
+  follow-up PR, with `--bundle`).
 - `the_written_hash_is_the_hash_of_the_file`.
 
 **CLI, `cli/src/bundle.rs` and `deploy.rs`**:
@@ -1101,3 +1118,81 @@ Decided 2026-11-09: the maintainer accepted every recommended default below.
    entry today. *Default: a skipped web deploy with a bundle writes
    `deploy.skipped`, so a skip of the checks is always recorded; other
    modes are unchanged.*
+
+## 15. Amendments, accepted
+
+Since section 14 was decided, the lifecycle design shipped as
+`web_releases` (v0.38.0, with `V9__web_uploads.sql`; `V10` is now
+`web_upload_parts`), #66 shipped as `--skip-script`, and uploads stream and
+fall back to parts. The maintainer accepted these amendments. D1 to D6
+are to be implemented in the follow-up PR, with `--bundle`, after the
+archive writer:
+
+| # | Amendment | Reason |
+|---|---|---|
+| D1 | `deploy --bundle` compares the bundle's build-time values with the target's from `Cufflink.toml` alone, never with the platform's configs laid under them | `build --bundle` reads no platform configs (question 1), so one function over one source on both sides is the only rule that never refuses a bundle in its own environment |
+| D2 | Every web build is given `CUFFLINK_COMMIT_HASH`, the commit the bundle records, and it is not part of the build-time values' digest | The commit is per build and already recorded; otherwise an app stamps it into the browser from the shell, an input the bundle cannot record |
+| D3 | `build_env.inherited` records the names, never the values, of the shell's `NEXT_PUBLIC_*` variables that are not among the build's values, and a deploy prints them | The build's warning is printed once; the record keeps the fact with the file for whoever deploys it |
+| D4 | The record's `checks` is `{ran, skipped}`, with no `deploy_checks` policy and no platform-side record of the checks | #66 shipped as `--skip-script` without a policy; the record states what shipped |
+| D5 | The record's `toolchain` adds `os` and `arch` | A bundle's native modules run only on the platform they were built for, so a reader needs to see where it was built |
+| D6 | `--skip-script` with `--bundle` is a usage error (exit 2) for every bundle, a WASM bundle's included, whose refusal exited 1 | A bundle's checks ran or were skipped when it was built, and it records which |
+| D7 | Deferred: the platform half (`web_bundles`: the record read at upload, the `HEAD` lookup, the manifest check at release, `bundle` in the listing) | #61 needs none of it: content storage, the skip of a bundle the app already runs and `"stored": "present"` exist since v0.38.0, so a CLI-only release needs no platform rollout. Its migration would also need a number past `V10` |
+
+**Correction to section 2.2, accepted.** `tar h` does not hold only
+directories and regular files. Both GNU tar and bsdtar store a second path
+to an inode they have already written, with more than one link, as a hard
+link member, and `h` makes a path reached through a symbolic link such a
+path. In pnpm's isolated layout, whose package directories are symbolic
+links into `node_modules/.pnpm` from every package that depends on them
+and whose files are hard links into its store, the host's tar therefore
+stored each package's bytes once. A writer that stored every path whole
+would pack a package once for every path that reaches it. So the writer
+keys every regular file outside `.next` on its content and mode,
+and a file whose content and mode were already packed is a hard link
+entry to the first path that holds them, with no bytes:
+
+- the content is the SHA-256 of the file's bytes, computed once for each
+  real path (the real path of the directory the file is in, which the
+  writer already resolves, joined with the file's name, or the resolved
+  path of a file that is itself a symbolic link), so a file reached by
+  many links is read twice at most: once to hash it, once to pack it;
+- the mode is part of the key, since hard links share one mode once
+  unpacked;
+- the bytes packed are hashed as they are written, and a file whose bytes
+  are not the content it was keyed on, because it changed after it was
+  hashed, is refused, so no link ever points at other bytes;
+- keying on content rather than on the inode makes the archive the same
+  whether a store hard-linked, cloned or copied its files, so the same
+  tree packed with one time by one CLI version gives the same bytes on
+  every host, and keeps what a store's hard links between packages saved;
+- files under `.next` are keyed on their real path alone: `next start`
+  writes its incremental cache there, and a write through one hard link
+  changes every path to it, so two files there that only share their
+  content stay two files;
+- empty files are keyed on their real path too, so files that only share
+  being empty never become one inode;
+- the target always comes earlier in the archive, since it is the first
+  path that held the content, and is never a left-out path, since a cache
+  is never descended into;
+- a target over 100 bytes is written with the GNU long-link record;
+- the runner already unpacks a hard link whose target stays inside the
+  app, and counts it as no bytes against `WEB_ARTIFACT_MAX_BYTES`.
+
+**Correction to sections 2.2 and 2.3, accepted.**
+
+- **Caches at any depth.** `--exclude=.next/cache` matched at any depth,
+  so the host's tar also left out the `.next/cache` of an app reached
+  through a link in `node_modules`, as a workspace's nearest
+  `node_modules` links its apps. Both entries of `EXCLUDED` are matched as
+  the last components of a path at any depth, which also leaves out a
+  nested package's `node_modules/.cache`.
+- **Links that cannot resolve are left out, not refused.** bsdtar stored a
+  link that leads nowhere, or back to a directory it is under, as a link
+  entry, which the runner accepts, so such a tree deployed. Nothing can
+  resolve either at run time, so the writer leaves it out and the deploy
+  prints a warning naming it (`node_modules/x links to an ancestor of
+  itself, so it is left out`). A link loop leads nowhere too; any other
+  error reading through a link, such as a denied permission, refuses the
+  bundle, as it does for any other path. Sockets, FIFOs and devices are
+  still refused.
+

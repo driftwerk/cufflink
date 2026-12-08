@@ -36,9 +36,9 @@ pub(crate) struct Bundle {
 }
 
 impl Bundle {
-    pub(crate) fn of(bytes: Vec<u8>) -> Self {
+    pub(crate) fn hashed(bytes: Vec<u8>, sha256: String) -> Self {
         Self {
-            sha256: crate::digest::sha256_hex(&bytes),
+            sha256,
             bytes: bytes.into(),
         }
     }
@@ -711,18 +711,15 @@ impl WebApp<'_> {
     pub(crate) async fn deploy(
         &self,
         request: Value,
-        build: impl AsyncFnOnce(&str) -> eyre::Result<Vec<u8>>,
+        build: impl AsyncFnOnce(&str) -> eyre::Result<Bundle>,
     ) -> eyre::Result<()> {
         let reserved = self.reserve().await?;
-        let bundle = build(&reserved.service_id)
-            .await
-            .map(Bundle::of)
-            .map_err(|failed| {
-                failed.wrap_err(format!(
-                    "the build failed; {}",
-                    reserved.unreleased(self.name)
-                ))
-            })?;
+        let bundle = build(&reserved.service_id).await.map_err(|failed| {
+            failed.wrap_err(format!(
+                "the build failed; {}",
+                reserved.unreleased(self.name)
+            ))
+        })?;
         self.say(format!(
             "  Bundle {}: {} bytes ({:.1} MB)",
             short(&bundle.sha256),
@@ -827,6 +824,13 @@ mod tests {
 
     const BUNDLE: &[u8] = b"a gzip tarball of site";
 
+    impl Bundle {
+        fn of(bytes: Vec<u8>) -> Self {
+            let sha256 = crate::digest::sha256_hex(&bytes);
+            Self::hashed(bytes, sha256)
+        }
+    }
+
     fn sha() -> String {
         crate::digest::sha256_hex(BUNDLE)
     }
@@ -930,7 +934,7 @@ mod tests {
         let ended = app
             .deploy(request(), async |service_id: &str| {
                 built = Some((service_id.to_string(), asked.count()));
-                build
+                build.map(Bundle::of)
             })
             .await;
         let said = said

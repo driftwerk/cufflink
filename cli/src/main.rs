@@ -10,6 +10,7 @@ mod github;
 mod package_manifest;
 mod pnpm;
 mod project_config;
+mod web_bundle;
 mod workspace_config;
 
 use commands::services::Status;

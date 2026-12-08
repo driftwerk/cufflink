@@ -18,7 +18,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::trace::{DefaultOnRequest, MakeSpan, TraceLayer};
 use tracing::info;
 
-pub(crate) const ARTIFACT_BODY_LIMIT: usize = 250 * 1024 * 1024;
+pub(crate) use cufflink_types::ARTIFACT_BODY_LIMIT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpProfile {

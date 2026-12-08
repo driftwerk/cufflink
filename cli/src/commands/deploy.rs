@@ -3,18 +3,17 @@ use crate::commands::services::{self, Status};
 use crate::commands::{native, version, web_release};
 use crate::config::CliConfig;
 use crate::project_config::{Declaring, ProjectConfig};
+use crate::web_bundle::{self, REQUIRED_PACKAGE};
 use cufflink_types::manifest::validate::{active_refusal, inactive_refusal};
 use cufflink_types::ServiceMode;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use zeroize::Zeroizing;
 
 const CLI_DEPLOY_API_VERSION: u32 = 1;
-
-const REQUIRED_PACKAGE: &str = "next";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeployFlags {
@@ -438,6 +437,7 @@ pub async fn run_with(
             commit_hash.as_deref(),
             env,
             flags.skip_scripts,
+            std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
         )
         .await
     } else {
@@ -1755,6 +1755,7 @@ async fn deploy_web(
     commit_hash: Option<&str>,
     env: Option<&str>,
     skipped: SkippedScripts,
+    source_date_epoch: Option<std::ffi::OsString>,
 ) -> eyre::Result<()> {
     if let Some((env, _)) = project.and_then(|project| project.declaration(env)) {
         eyre::bail!(keeps_no_role(&env, &ServiceMode::Web));
@@ -1763,8 +1764,9 @@ async fn deploy_web(
     let client = config.http_client();
     let platform = verify_platform_version(config, &client).await?;
     web_release::require_web_releases(&platform)?;
+    let mtime = web_bundle::entry_time(source_date_epoch, SystemTime::now())?;
 
-    let pkg_json = read_package_json()?;
+    let pkg_json = read_package_json(&std::env::current_dir()?)?;
     let scripts = pkg_json["scripts"].as_object();
     web_checks(
         |script| scripts.is_some_and(|scripts| scripts.contains_key(script)),
@@ -1799,7 +1801,7 @@ async fn deploy_web(
     };
     app.deploy(request, async |service_id: &str| {
         maybe_sync_configs(config, service_id, project, env, Some(&platform)).await?;
-        built_web_app(config, service_id, project, env).await
+        built_web_app(config, service_id, project, env, mtime).await
     })
     .await
 }
@@ -1809,7 +1811,8 @@ async fn built_web_app(
     service_id: &str,
     project: Option<&ProjectConfig>,
     env: Option<&str>,
-) -> eyre::Result<Vec<u8>> {
+    mtime: u64,
+) -> eyre::Result<web_release::Bundle> {
     println!("Resolving service configs...");
     let local_envs = resolve_local_build_envs(project, env)?;
     let mut build_envs: HashMap<String, String> = fetch_service_configs(config, service_id)
@@ -1837,12 +1840,31 @@ async fn built_web_app(
     }
     println!("  Build complete");
 
-    if !Path::new(".next").exists() {
-        eyre::bail!("Next.js build output not found at .next/");
-    }
-
     println!("Creating the bundle...");
-    create_web_tarball()
+    let app = std::env::current_dir()?;
+    let node_modules = resolve_node_modules(&app, || Command::new("pnpm"))?;
+    let (bytes, written) = packed_app(&app, &node_modules, mtime)?;
+    Ok(web_release::Bundle::hashed(bytes, written.sha256))
+}
+
+fn packed_app(
+    app: &Path,
+    node_modules: &NodeModules,
+    mtime: u64,
+) -> eyre::Result<(Vec<u8>, web_bundle::Written)> {
+    let mut bytes = Vec::new();
+    let roots = web_bundle::Roots::of_app(app, node_modules.path());
+    let written = web_bundle::pack(&roots, mtime, &mut bytes)
+        .map_err(|e| eyre::eyre!("Cannot pack the bundle: {e}"))?;
+    written
+        .left_out
+        .iter()
+        .for_each(|left_out| eprintln!("  warning: {left_out}"));
+    println!(
+        "  Packed {} entries ({} bytes extracted) into {} bytes, SHA-256 {}",
+        written.entries, written.extracted_bytes, written.size, written.sha256
+    );
+    Ok((bytes, written))
 }
 
 fn check_pnpm_workspace() -> eyre::Result<()> {
@@ -1868,9 +1890,9 @@ fn check_pnpm_workspace() -> eyre::Result<()> {
     Ok(())
 }
 
-fn read_package_json() -> eyre::Result<serde_json::Value> {
-    let content = std::fs::read_to_string("package.json")
-        .map_err(|_| eyre::eyre!("package.json not found in current directory"))?;
+fn read_package_json(dir: &Path) -> eyre::Result<serde_json::Value> {
+    let content = std::fs::read_to_string(dir.join("package.json"))
+        .map_err(|_| eyre::eyre!("package.json not found in {}", dir.display()))?;
     serde_json::from_str(&content).map_err(|e| eyre::eyre!("Failed to parse package.json: {}", e))
 }
 
@@ -1917,122 +1939,70 @@ fn format_command_output(output: &std::process::Output) -> String {
         .join("\n")
 }
 
-fn create_web_tarball() -> eyre::Result<Vec<u8>> {
-    let cwd = std::env::current_dir()?;
-    let nm_dir = resolve_node_modules()?;
+enum NodeModules {
+    Pruned(tempfile::TempDir),
+    Nearest(PathBuf),
+}
 
-    let staging = tempfile::tempdir()?;
-    let stage = staging.path();
-
-    let next_dir = cwd.join(".next");
-    if next_dir.exists() {
-        std::os::unix::fs::symlink(&next_dir, stage.join(".next"))?;
-    }
-
-    std::os::unix::fs::symlink(&nm_dir, stage.join("node_modules"))?;
-
-    std::os::unix::fs::symlink(cwd.join("package.json"), stage.join("package.json"))?;
-
-    let public_dir = cwd.join("public");
-    let has_public = public_dir.exists();
-    if has_public {
-        std::os::unix::fs::symlink(&public_dir, stage.join("public"))?;
-    }
-
-    let output = Command::new("tar")
-        .args(web_tarball_args(has_public))
-        .current_dir(stage)
-        .output()?;
-
-    if !output.status.success() {
-        eyre::bail!("tar command failed:\n{}", format_command_output(&output));
-    }
-
-    if let Some(parent) = nm_dir.parent() {
-        if parent.starts_with(std::env::temp_dir()) {
-            let _ = std::fs::remove_dir_all(parent);
+impl NodeModules {
+    fn path(&self) -> PathBuf {
+        match self {
+            Self::Pruned(deployed) => deployed.path().join("node_modules"),
+            Self::Nearest(path) => path.clone(),
         }
     }
-
-    Ok(output.stdout)
 }
 
-fn web_tarball_args(has_public: bool) -> impl Iterator<Item = &'static str> {
-    [
-        "czfh",
-        "-",
-        "--exclude=.next/cache",
-        ".next",
-        "node_modules",
-        "package.json",
-    ]
-    .into_iter()
-    .chain(has_public.then_some("public"))
-}
-
-fn resolve_node_modules() -> eyre::Result<std::path::PathBuf> {
-    if let Some(root) = find_pnpm_workspace_root() {
+fn resolve_node_modules(app: &Path, pnpm: impl FnOnce() -> Command) -> eyre::Result<NodeModules> {
+    if let Some(root) = find_pnpm_workspace_root(app) {
         println!("  Detected pnpm monorepo, creating pruned node_modules...");
-        match pnpm_deploy_node_modules(&root) {
-            Ok(node_modules) => return Ok(node_modules),
+        match pnpm_deploy_node_modules(pnpm, &root, app) {
+            Ok(deployed) => return Ok(NodeModules::Pruned(deployed)),
             Err(err) => eprintln!("  {err}\n  Falling back to nearest node_modules..."),
         }
     }
 
-    find_node_modules()
+    find_node_modules_from(app).map(NodeModules::Nearest)
 }
 
-fn pnpm_deploy_node_modules(root: &Path) -> eyre::Result<std::path::PathBuf> {
-    let pkg_name = read_package_name()?;
-    let deploy_dir = tempfile::tempdir()?.keep();
+fn pnpm_deploy_node_modules(
+    pnpm: impl FnOnce() -> Command,
+    root: &Path,
+    app: &Path,
+) -> eyre::Result<tempfile::TempDir> {
+    let pkg_name = read_package_name(app)?;
+    let deployed = tempfile::tempdir()?;
 
-    let output = Command::new("pnpm")
-        .args([
-            "--filter",
-            &pkg_name,
-            "deploy",
-            "--prod",
-            &deploy_dir.display().to_string(),
-        ])
+    let output = pnpm()
+        .args(["--filter", &pkg_name, "deploy", "--prod"])
+        .arg(deployed.path())
         .current_dir(root)
         .output()?;
 
-    let node_modules = deploy_dir.join("node_modules");
-    if output.status.success() && node_modules.join(REQUIRED_PACKAGE).exists() {
+    let pruned = deployed.path().join("node_modules").join(REQUIRED_PACKAGE);
+    if output.status.success() && pruned.exists() {
         println!("  Pruned node_modules ready");
-        return Ok(node_modules);
+        return Ok(deployed);
     }
 
-    let _ = std::fs::remove_dir_all(&deploy_dir);
     if output.status.success() {
         eyre::bail!("pnpm deploy succeeded but produced no `{REQUIRED_PACKAGE}` package");
     }
     eyre::bail!("pnpm deploy failed:\n{}", format_command_output(&output));
 }
 
-fn read_package_name() -> eyre::Result<String> {
-    read_package_json()?
+fn read_package_name(app: &Path) -> eyre::Result<String> {
+    read_package_json(app)?
         .get("name")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .ok_or_else(|| eyre::eyre!("package.json missing 'name' field"))
 }
 
-fn find_pnpm_workspace_root() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("pnpm-lock.yaml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
-}
-
-fn find_node_modules() -> eyre::Result<std::path::PathBuf> {
-    find_node_modules_from(&std::env::current_dir()?)
+fn find_pnpm_workspace_root(app: &Path) -> Option<PathBuf> {
+    app.ancestors()
+        .find(|dir| dir.join("pnpm-lock.yaml").exists())
+        .map(Path::to_path_buf)
 }
 
 fn find_node_modules_from(start: &Path) -> eyre::Result<std::path::PathBuf> {
@@ -3308,9 +3278,17 @@ mod tests {
         ))])
         .await;
 
-        let refused = deploy_web(&config, "site", None, None, None, SkippedScripts::default())
-            .await
-            .expect_err("refused");
+        let refused = deploy_web(
+            &config,
+            "site",
+            None,
+            None,
+            None,
+            SkippedScripts::default(),
+            None,
+        )
+        .await
+        .expect_err("refused");
 
         assert_eq!(
             refused.to_string(),
@@ -3321,6 +3299,38 @@ mod tests {
             asked.requests(),
             ["GET /api/version"],
             "nothing is reserved, built or uploaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_source_date_epoch_is_refused_before_anything_is_reserved() {
+        let (config, asked) = answering(vec![Some((
+            200,
+            serde_json::json!({"api_version": 1, "platform_version": "0.42.0",
+                               "supports": ["web_releases"]}),
+        ))])
+        .await;
+
+        let refused = deploy_web(
+            &config,
+            "site",
+            None,
+            None,
+            None,
+            SkippedScripts::default(),
+            Some("soon".into()),
+        )
+        .await
+        .expect_err("refused");
+
+        assert_eq!(
+            refused.to_string(),
+            "SOURCE_DATE_EPOCH is \"soon\", and it must be a non-negative whole number of seconds"
+        );
+        assert_eq!(
+            asked.requests(),
+            ["GET /api/version"],
+            "nothing is reserved"
         );
     }
 
@@ -3973,6 +3983,7 @@ mod tests {
             None,
             Some("staging"),
             SkippedScripts::default(),
+            None,
         )
         .await
         .expect_err("refused");
@@ -4328,6 +4339,79 @@ mod tests {
         assert_eq!(find_node_modules_from(&app).unwrap(), app_nm);
     }
 
+    fn workspace_app() -> (tempfile::TempDir, PathBuf) {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("pnpm-lock.yaml"), "").unwrap();
+        install_package(&workspace.path().join("node_modules"), REQUIRED_PACKAGE);
+        let app = workspace.path().join("apps").join("site");
+        std::fs::create_dir_all(app.join(".next")).unwrap();
+        std::fs::write(app.join(".next/BUILD_ID"), "build-1").unwrap();
+        std::fs::write(app.join("package.json"), r#"{"name":"site"}"#).unwrap();
+        (workspace, app)
+    }
+
+    fn fake_pnpm(dir: &Path, script: &str) -> impl FnOnce() -> Command {
+        let path = dir.join("pnpm.sh");
+        std::fs::write(&path, script).unwrap();
+        move || {
+            let mut sh = Command::new("sh");
+            sh.arg(path);
+            sh
+        }
+    }
+
+    const PRUNING_PNPM: &str = r#"[ "$1 $2 $3 $4" = "--filter site deploy --prod" ] || exit 3
+mkdir -p "$5/node_modules/next" && echo pruned > "$5/node_modules/next/package.json"
+"#;
+
+    #[test]
+    fn a_pruned_node_modules_lives_until_the_app_is_packed_and_goes_with_it() {
+        let (workspace, app) = workspace_app();
+        let node_modules =
+            resolve_node_modules(&app, fake_pnpm(workspace.path(), PRUNING_PNPM)).unwrap();
+        let pruned = node_modules.path();
+        assert!(matches!(node_modules, NodeModules::Pruned(_)));
+
+        let (archive, _) = packed_app(&app, &node_modules, 1_762_646_400).unwrap();
+        let mut packed = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
+        let next = packed
+            .entries()
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.path().unwrap() == Path::new("node_modules/next/package.json"));
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut next.expect("the pruned package"), &mut content)
+            .unwrap();
+        assert_eq!(
+            content, "pruned\n",
+            "the pruned node_modules, not the workspace's"
+        );
+
+        assert!(pruned.exists());
+        drop(node_modules);
+        assert!(!pruned.exists(), "the pruned copy goes with its owner");
+    }
+
+    #[test]
+    fn a_failed_pnpm_deploy_falls_back_to_the_nearest_node_modules() {
+        let (workspace, app) = workspace_app();
+        let node_modules =
+            resolve_node_modules(&app, fake_pnpm(workspace.path(), "exit 1\n")).unwrap();
+        assert!(matches!(
+            &node_modules,
+            NodeModules::Nearest(path) if *path == workspace.path().join("node_modules")
+        ));
+    }
+
+    #[test]
+    fn outside_a_pnpm_workspace_the_nearest_node_modules_is_used_without_pnpm() {
+        let (workspace, app) = workspace_app();
+        std::fs::remove_file(workspace.path().join("pnpm-lock.yaml")).unwrap();
+        let node_modules =
+            resolve_node_modules(&app, || panic!("pnpm is not run outside a workspace")).unwrap();
+        assert_eq!(node_modules.path(), workspace.path().join("node_modules"));
+    }
+
     #[test]
     fn find_node_modules_errors_when_runtime_absent() {
         let root = tempfile::tempdir().unwrap();
@@ -4352,26 +4436,5 @@ mod tests {
             format_command_output(&output(0, "", "only stderr\n")),
             "only stderr"
         );
-    }
-
-    #[test]
-    fn web_tarball_args_exclude_the_build_cache() {
-        assert_eq!(
-            web_tarball_args(false).collect::<Vec<_>>(),
-            [
-                "czfh",
-                "-",
-                "--exclude=.next/cache",
-                ".next",
-                "node_modules",
-                "package.json"
-            ]
-        );
-    }
-
-    #[test]
-    fn web_tarball_args_add_public_only_when_present() {
-        assert_eq!(web_tarball_args(true).last(), Some("public"));
-        assert_eq!(web_tarball_args(false).last(), Some("package.json"));
     }
 }

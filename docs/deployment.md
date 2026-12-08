@@ -1061,7 +1061,37 @@ steps, and only the last one changes what runs:
    `current_version` is not a release: an app reserved but never released
    runs nothing.
 4. It syncs the project's configs, builds the app with the service's
-   configs, and tars `.next`, `node_modules`, `package.json` and `public`.
+   configs, and packs `.next`, `node_modules`, `package.json` and `public`
+   into a gzip-compressed tar itself, without the host's `tar`:
+   - each directory before its contents, and each directory's names in
+     the order of their bytes;
+   - owner and group 0 with no names, `0755` for directories and
+     executable files, `0644` for every other file;
+   - one modification time on every entry: `SOURCE_DATE_EPOCH` when set
+     (anything but a non-negative whole number of seconds is refused
+     before the app is reserved), otherwise the time the deploy started.
+     It is not zero, because `next start` serves `public/` with ETags
+     made of a file's size and time;
+   - symbolic links followed, so the archive holds directories, regular
+     files and hard links. Outside `.next`, a file whose content and mode
+     an earlier path already holds is stored as a hard link to that path,
+     so a package that pnpm links into many places, or that its store
+     holds once for many packages, is packed once. Under `.next`, which
+     `next start` writes into, and for empty files, only paths that
+     resolve, through symbolic links, to one real path are linked;
+   - a file that shrinks or grows while it is packed refused;
+   - a link to an ancestor of itself, a link to nothing and a link loop
+     left out, with a warning naming each; a link that cannot be read
+     through for any other reason, a socket, a FIFO and a device refused
+     with their path;
+   - every `.next/cache` and `node_modules/.cache`, at any depth, left out;
+   - a tree without `.next/BUILD_ID` or `node_modules/next` refused before
+     anything is packed, and an archive above the platform's 250 MiB limit
+     refused while it is packed.
+
+   The same tree packed with one time by one CLI version gives the same
+   bytes, so the same SHA-256, on every host, whether its package store
+   hard-linked, cloned or copied its files.
 5. It uploads the bundle by its SHA-256, unless the running version
    already records that bundle. It sends the bundle in one request first,
    which the platform receives whole, hashes and stores once. On a
