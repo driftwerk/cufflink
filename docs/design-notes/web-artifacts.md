@@ -7,7 +7,8 @@ v0.43.0; #61 and D1 to D6 are implemented with `--bundle`; #66 shipped as
 `deploy_checks` policy are deferred (D4, D7). Covers issues #61 (build once
 and deploy the artifact), #66 (an opt-in flag to skip the in-deploy
 checks) and #67 (leave `.next/cache` out of the artifact). Section 14
-holds the questions for the maintainer, each with a proposed default. It builds on the web deploy lifecycle design
+holds the questions for the maintainer, each with a proposed default. It
+builds on the web deploy lifecycle design
 (`docs/design-notes/web-deploy-lifecycle.md`, #62, #63, #64), proposed in
 parallel, which owns storage, registration and rollback; section 8 says
 where the two meet.
@@ -250,28 +251,31 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   set-id or sticky bit.
 - **Time.** Every entry carries the same modification time: the
   `SOURCE_DATE_EPOCH` variable when it is set (the reproducible-builds
-  convention), and otherwise the time the build started, recorded as
+  convention), and otherwise the time the deploy started, recorded as
   `mtime`. A fixed `0` would be simpler and is rejected: Next.js's static
   serving of `public/` sends `Last-Modified` and, through `send`, a weak
-  ETag made of the file's size and modification time, so with one time for every release a changed file of
-  the same size would keep its ETag and browsers would keep the old one.
+  ETag made of the file's size and modification time, so with one time
+  for every release a changed file of the same size would keep its ETag
+  and browsers would keep the old one.
   One time per build gives every release new validators, and
   `SOURCE_DATE_EPOCH` gives a pipeline identical bytes from identical trees.
 - **Compression.** `GzBuilder::new().mtime(0)`, no file name, the default
   level, as `bundle.rs` writes a WASM bundle.
 - **Links.** Every symbolic link is followed, as `tar h` does today. A
-  file reached again is a hard link to its first path (section 15,
-  corrections). Preserving links would make pnpm's layouts smaller, but
+  file whose content and mode an earlier path holds is a hard link to that
+  path (section 15, corrections). Preserving links would make pnpm's layouts smaller, but
   would also change how Node resolves modules (`--preserve-symlinks`
   behaviour against real paths) for every app at once; it is left out
   (section 13). A link that leads back into a directory it is under, and a
   link to nothing, are left out with a warning that names them (section
   15, corrections).
 - **Other files.** A socket, FIFO or device file is refused with its path.
-- **Writing.** The archive is written to `<file>.<pid>.partial` beside the
-  destination and renamed into place, as `bundle.rs` does, so a failed build
-  leaves no file and a file that was there stays as it was. The SHA-256 and
-  size are computed while writing, not by reading the file again.
+- **Writing.** The writer writes into any sink and computes the SHA-256
+  and size as it writes, not by reading the archive again. A deploy from
+  source packs into memory. With `--bundle`, the bundle is written to
+  `<file>.<pid>.partial` beside the destination and renamed into place, as
+  `bundle.rs` does, so a failed build leaves no file and a file that was
+  there stays as it was.
 
 Whether two runs of `next build` on one tree give one tree is Next.js's
 business (its build id, its manifests), not the bundle's: the writer gives
@@ -922,7 +926,7 @@ Named as the repository names its tests: a sentence of what is proved.
   same `mtime`, two files, one SHA-256; the gzip header's time is zero.
 - `entries_are_sorted_and_carry_no_owner_and_one_time`: order, ids, names,
   `mtime`, modes `0755`/`0644`.
-- `a_link_is_followed_and_a_loop_or_dangling_link_is_refused`.
+- `a_link_is_followed_and_a_loop_or_dangling_link_is_left_out_and_named`.
 - `a_socket_or_fifo_is_refused_with_its_path` (Unix).
 - `a_failed_write_leaves_no_file_and_keeps_the_one_there`.
 - `a_build_env_digest_covers_names_and_values_and_records_no_value`: the
@@ -1130,25 +1134,33 @@ directories and regular files. Both GNU tar and bsdtar store a second path
 to an inode they have already written, with more than one link, as a hard
 link member, and `h` makes a path reached through a symbolic link such a
 path. In pnpm's isolated layout, whose package directories are symbolic
-links into `node_modules/.pnpm` from every package that depends on them,
-the host's tar therefore stored each package's bytes once. A writer that
-stored every path whole would pack a package once per path: on one
-isolated workspace, following every link reaches 4.3 GiB of files whose
-real paths hold 226 MiB. So the writer keys every regular file on its real
-path, and a file reached again is a hard link entry to the first path it
-was packed at, with no bytes:
+links into `node_modules/.pnpm` from every package that depends on them
+and whose files are hard links into its store, the host's tar therefore
+stored each package's bytes once. A writer that stored every path whole
+would pack a package once per path: on one isolated workspace, following
+every link reaches 4.3 GiB of files whose real paths hold 226 MiB. So the
+writer keys every regular file outside `.next` on its content and mode,
+and a file whose content and mode were already packed is a hard link
+entry to the first path that holds them, with no bytes:
 
-- the real path is the real path of the directory the file is in, which
-  the writer already resolves, joined with the file's name, or the
-  resolved path of a file that is itself a symbolic link;
-- two distinct files that share an inode, as a store's hard links do, are
-  each stored whole, so whether a store hard-linked or copied its files
-  changes no byte, and the same tree packed with one time by one CLI
-  version gives the same bytes on every host. Files are not deduplicated
-  by content;
-- the target always comes earlier in the archive, since it is the path
-  the file was packed at, and is never a left-out path, since a cache is
-  never descended into;
+- the content is the SHA-256 of the file's bytes, computed once for each
+  real path (the real path of the directory the file is in, which the
+  writer already resolves, joined with the file's name, or the resolved
+  path of a file that is itself a symbolic link), so a file reached by
+  many links is read twice at most: once to hash it, once to pack it;
+- the mode is part of the key, since hard links share one mode once
+  unpacked;
+- keying on content rather than on the inode makes the archive the same
+  whether a store hard-linked, cloned or copied its files, so the same
+  tree packed with one time by one CLI version gives the same bytes on
+  every host, and keeps what a store's hard links between packages saved;
+- files under `.next` are keyed on their real path alone: `next start`
+  writes its incremental cache there, and a write through one hard link
+  changes every path to it, so two files there that only share their
+  content stay two files;
+- the target always comes earlier in the archive, since it is the first
+  path that held the content, and is never a left-out path, since a cache
+  is never descended into;
 - a target over 100 bytes is written with the GNU long-link record;
 - the runner already unpacks a hard link whose target stays inside the
   app, and counts it as no bytes against `WEB_ARTIFACT_MAX_BYTES`.

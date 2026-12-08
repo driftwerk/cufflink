@@ -1069,17 +1069,18 @@ steps, and only the last one changes what runs:
      executable files, `0644` for every other file;
    - one modification time on every entry: `SOURCE_DATE_EPOCH` when set
      (anything but a non-negative whole number of seconds is refused
-     before the build), otherwise the time the build started. It is not
-     zero, because `next start` serves `public/` with ETags made of a
+     before the app is reserved), otherwise the time the deploy started.
+     It is not zero, because `next start` serves `public/` with ETags made of a
      file's size and time;
    - symbolic links followed, so the archive holds directories, regular
-     files and hard links. A file reached again through symbolic links,
-     found by its real path, is stored as a hard link to the first path it
-     was packed at, so a package that pnpm links into many places is
-     packed once. Two distinct files that share an inode are each stored
-     whole. A link to an ancestor of itself and a link that
-     leads nowhere are left out, with a warning naming each; a socket, a
-     FIFO and a device are refused with their path;
+     files and hard links. Outside `.next`, a file whose content and mode
+     an earlier path already holds is stored as a hard link to that path,
+     so a package that pnpm links into many places, or that its store
+     holds once for many packages, is packed once. Under `.next`, which
+     `next start` writes into, only paths to one file are linked;
+   - a link to an ancestor of itself and a link that leads nowhere left
+     out, with a warning naming each; a socket, a FIFO and a device
+     refused with their path;
    - every `.next/cache` and `node_modules/.cache`, at any depth, left out;
    - a tree without `.next/BUILD_ID` or `node_modules/next` refused before
      anything is packed, and an archive above the platform's 250 MiB limit
@@ -1087,7 +1088,7 @@ steps, and only the last one changes what runs:
 
    The same tree packed with one time by one CLI version gives the same
    bytes, so the same SHA-256, on every host, whether its package store
-   hard-linked or copied its files.
+   hard-linked, cloned or copied its files.
 5. It uploads the bundle by its SHA-256, unless the running version
    already records that bundle. It sends the bundle in one request first,
    which the platform receives whole, hashes and stores once. On a

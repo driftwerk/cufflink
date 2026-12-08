@@ -437,6 +437,7 @@ pub async fn run_with(
             commit_hash.as_deref(),
             env,
             flags.skip_scripts,
+            std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
         )
         .await
     } else {
@@ -1754,6 +1755,7 @@ async fn deploy_web(
     commit_hash: Option<&str>,
     env: Option<&str>,
     skipped: SkippedScripts,
+    source_date_epoch: Option<std::ffi::OsString>,
 ) -> eyre::Result<()> {
     if let Some((env, _)) = project.and_then(|project| project.declaration(env)) {
         eyre::bail!(keeps_no_role(&env, &ServiceMode::Web));
@@ -1762,6 +1764,7 @@ async fn deploy_web(
     let client = config.http_client();
     let platform = verify_platform_version(config, &client).await?;
     web_release::require_web_releases(&platform)?;
+    let mtime = web_bundle::entry_time(source_date_epoch, SystemTime::now())?;
 
     let pkg_json = read_package_json(&std::env::current_dir()?)?;
     let scripts = pkg_json["scripts"].as_object();
@@ -1798,7 +1801,7 @@ async fn deploy_web(
     };
     app.deploy(request, async |service_id: &str| {
         maybe_sync_configs(config, service_id, project, env, Some(&platform)).await?;
-        built_web_app(config, service_id, project, env).await
+        built_web_app(config, service_id, project, env, mtime).await
     })
     .await
 }
@@ -1808,8 +1811,8 @@ async fn built_web_app(
     service_id: &str,
     project: Option<&ProjectConfig>,
     env: Option<&str>,
-) -> eyre::Result<Vec<u8>> {
-    let mtime = web_bundle::entry_time(SystemTime::now())?;
+    mtime: u64,
+) -> eyre::Result<web_release::Bundle> {
     println!("Resolving service configs...");
     let local_envs = resolve_local_build_envs(project, env)?;
     let mut build_envs: HashMap<String, String> = fetch_service_configs(config, service_id)
@@ -1840,10 +1843,15 @@ async fn built_web_app(
     println!("Creating the bundle...");
     let app = std::env::current_dir()?;
     let node_modules = resolve_node_modules(&app, || Command::new("pnpm"))?;
-    packed_app(&app, &node_modules, mtime)
+    let (bytes, written) = packed_app(&app, &node_modules, mtime)?;
+    Ok(web_release::Bundle::hashed(bytes, written.sha256))
 }
 
-fn packed_app(app: &Path, node_modules: &NodeModules, mtime: u64) -> eyre::Result<Vec<u8>> {
+fn packed_app(
+    app: &Path,
+    node_modules: &NodeModules,
+    mtime: u64,
+) -> eyre::Result<(Vec<u8>, web_bundle::Written)> {
     let mut bytes = Vec::new();
     let roots = web_bundle::Roots::of_app(app, node_modules.path());
     let written = web_bundle::pack(&roots, mtime, &mut bytes)
@@ -1856,7 +1864,7 @@ fn packed_app(app: &Path, node_modules: &NodeModules, mtime: u64) -> eyre::Resul
         "  Packed {} entries ({} bytes extracted) into {} bytes, SHA-256 {}",
         written.entries, written.extracted_bytes, written.size, written.sha256
     );
-    Ok(bytes)
+    Ok((bytes, written))
 }
 
 fn check_pnpm_workspace() -> eyre::Result<()> {
@@ -3270,9 +3278,17 @@ mod tests {
         ))])
         .await;
 
-        let refused = deploy_web(&config, "site", None, None, None, SkippedScripts::default())
-            .await
-            .expect_err("refused");
+        let refused = deploy_web(
+            &config,
+            "site",
+            None,
+            None,
+            None,
+            SkippedScripts::default(),
+            None,
+        )
+        .await
+        .expect_err("refused");
 
         assert_eq!(
             refused.to_string(),
@@ -3283,6 +3299,38 @@ mod tests {
             asked.requests(),
             ["GET /api/version"],
             "nothing is reserved, built or uploaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_source_date_epoch_is_refused_before_anything_is_reserved() {
+        let (config, asked) = answering(vec![Some((
+            200,
+            serde_json::json!({"api_version": 1, "platform_version": "0.42.0",
+                               "supports": ["web_releases"]}),
+        ))])
+        .await;
+
+        let refused = deploy_web(
+            &config,
+            "site",
+            None,
+            None,
+            None,
+            SkippedScripts::default(),
+            Some("soon".into()),
+        )
+        .await
+        .expect_err("refused");
+
+        assert_eq!(
+            refused.to_string(),
+            "SOURCE_DATE_EPOCH is \"soon\", and it must be a non-negative whole number of seconds"
+        );
+        assert_eq!(
+            asked.requests(),
+            ["GET /api/version"],
+            "nothing is reserved"
         );
     }
 
@@ -3935,6 +3983,7 @@ mod tests {
             None,
             Some("staging"),
             SkippedScripts::default(),
+            None,
         )
         .await
         .expect_err("refused");
@@ -4323,7 +4372,7 @@ mkdir -p "$5/node_modules/next" && echo pruned > "$5/node_modules/next/package.j
         let pruned = node_modules.path();
         assert!(matches!(node_modules, NodeModules::Pruned(_)));
 
-        let archive = packed_app(&app, &node_modules, 1_762_646_400).unwrap();
+        let (archive, _) = packed_app(&app, &node_modules, 1_762_646_400).unwrap();
         let mut packed = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()));
         let next = packed
             .entries()

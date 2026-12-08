@@ -4,6 +4,7 @@ use common::{PlatformProcess, Tenant, TestDb};
 use cufflink_platform::wasm_runtime::sha256_hex;
 use cufflink_storage::ObjectStorage;
 use cufflink_types::runner::WebSet;
+use cufflink_types::ARTIFACT_BODY_LIMIT;
 use futures_util::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -826,7 +827,6 @@ async fn an_upload_whose_bytes_are_not_its_hash_is_refused() {
 }
 
 const MIB: usize = 1024 * 1024;
-const ARTIFACT_BODY_LIMIT: usize = 250 * MIB;
 
 fn large(size: usize, seed: u8) -> Vec<u8> {
     (0..size).map(|at| (at % 251) as u8 ^ seed).collect()
