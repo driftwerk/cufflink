@@ -61,7 +61,9 @@ impl Roots {
         .into_iter()
         .find(|(path, _)| !path.exists())
         .map_or(Ok(()), |(_, name)| {
-            eyre::bail!("{name} is missing, and the runner starts only a Next.js build")
+            Err(eyre::eyre!(
+                "{name} is missing, and the runner starts only a Next.js build"
+            ))
         })
     }
 }
@@ -101,10 +103,9 @@ pub(crate) fn pack(roots: &Roots, mtime: u64, sink: impl Write) -> eyre::Result<
 fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     roots.next_build_present()?;
     let mut packer = Packer::new(sink, mtime, limit);
-    roots.named().try_for_each(|(name, path)| {
-        packer.sharing = name != WRITTEN_AT_RUN_TIME;
-        packer.entry(Path::new(name), path, None)
-    })?;
+    roots
+        .named()
+        .try_for_each(|(name, path)| packer.entry(Path::new(name), path, None))?;
     let Packer {
         tar,
         entries,
@@ -130,7 +131,6 @@ struct Packer<W: Write> {
     mtime: u64,
     entries: u64,
     extracted_bytes: u64,
-    sharing: bool,
     digests: HashMap<PathBuf, [u8; 32]>,
     packed: HashMap<Packed, PathBuf>,
     left_out: Vec<String>,
@@ -170,7 +170,6 @@ impl<W: Write> Packer<W> {
             mtime,
             entries: 0,
             extracted_bytes: 0,
-            sharing: false,
             digests: HashMap::new(),
             packed: HashMap::new(),
             left_out: Vec::new(),
@@ -188,10 +187,11 @@ impl<W: Write> Packer<W> {
         let metadata = match linked.then(|| fs::metadata(source)) {
             None => found,
             Some(Ok(metadata)) => metadata,
-            Some(Err(e)) => {
+            Some(Err(e)) if leads_nowhere(&e) => {
                 self.leave_out(name, format!("is a link that leads nowhere ({e})"));
                 return Ok(());
             }
+            Some(Err(e)) => return Err(failed(name, e)),
         };
         let real = match ancestors.zip(source.file_name()) {
             Some((parent, child)) if !linked => parent.path.join(child),
@@ -259,7 +259,8 @@ impl<W: Write> Packer<W> {
         } else {
             0o755
         };
-        let packed = if self.sharing && metadata.len() > 0 {
+        let shared = !name.starts_with(WRITTEN_AT_RUN_TIME) && metadata.len() > 0;
+        let packed = if shared {
             Packed::Content(self.digest(name, source, real)?, mode)
         } else {
             Packed::File(real)
@@ -270,15 +271,23 @@ impl<W: Write> Packer<W> {
             return self.counted(name, appended);
         }
         let size = metadata.len();
-        let file = fs::File::open(source).map_err(|e| failed(name, e))?;
-        let mut read = Hashed {
-            read: Exactly(file.take(size)),
-            hasher: Sha256::new(),
-        };
-        self.append(name, EntryType::Regular, mode, size, &mut read)?;
-        let hashed: [u8; 32] = read.hasher.finalize().into();
-        if matches!(packed, Packed::Content(digest, _) if digest != hashed) {
-            eyre::bail!("{} changed while it was packed", name.display());
+        let read = Exactly(
+            fs::File::open(source)
+                .map_err(|e| failed(name, e))?
+                .take(size),
+        );
+        match &packed {
+            Packed::Content(digest, _) => {
+                let mut read = Hashed {
+                    read,
+                    hasher: Sha256::new(),
+                };
+                self.append(name, EntryType::Regular, mode, size, &mut read)?;
+                if <[u8; 32]>::from(read.hasher.finalize()) != *digest {
+                    eyre::bail!("{} changed while it was packed", name.display());
+                }
+            }
+            Packed::File(_) => self.append(name, EntryType::Regular, mode, size, read)?,
         }
         self.extracted_bytes += size;
         self.packed.insert(packed, name.to_path_buf());
@@ -337,6 +346,10 @@ fn special(kind: &fs::FileType) -> &'static str {
     } else {
         "device"
     }
+}
+
+fn leads_nowhere(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ELOOP)
 }
 
 fn failed(name: &Path, error: io::Error) -> eyre::Report {
@@ -544,6 +557,15 @@ mod tests {
         let mut archive = Vec::new();
         let written = pack(roots, MTIME, &mut archive).expect("packed");
         (archive, written)
+    }
+
+    fn link(entries: &[Entry], path: &str) -> Option<String> {
+        entries
+            .iter()
+            .find(|entry| entry.path == path)
+            .expect(path)
+            .link
+            .clone()
     }
 
     fn packed(roots: &Roots) -> Vec<u8> {
@@ -900,21 +922,13 @@ mod tests {
         put(&roots.node_modules, "tool/run", b"#!/bin/sh\n", 0o644);
         put(&roots.next, "server/twin.js", b"page", 0o644);
         let entries = entries(&packed(&roots));
-        let link = |path: &str| {
-            entries
-                .iter()
-                .find(|entry| entry.path == path)
-                .expect(path)
-                .link
-                .clone()
-        };
         assert_eq!(
-            link("node_modules/tool/run"),
+            link(&entries, "node_modules/tool/run"),
             None,
             "another mode is another file"
         );
         assert_eq!(
-            link(".next/server/twin.js"),
+            link(&entries, ".next/server/twin.js"),
             None,
             "the build's files are never shared"
         );
@@ -925,28 +939,20 @@ mod tests {
         let (_dir, roots) = app();
         put(&roots.node_modules, "one/empty", b"", 0o644);
         put(&roots.node_modules, "two/empty", b"", 0o644);
-        std::os::unix::fs::symlink(
+        symlink(
             roots.node_modules.join("one/empty"),
             roots.node_modules.join("one/linked"),
         )
         .expect("symlink");
         let entries = entries(&packed(&roots));
-        let link = |path: &str| {
-            entries
-                .iter()
-                .find(|entry| entry.path == path)
-                .expect(path)
-                .link
-                .clone()
-        };
-        assert_eq!(link("node_modules/one/empty"), None);
+        assert_eq!(link(&entries, "node_modules/one/empty"), None);
         assert_eq!(
-            link("node_modules/two/empty"),
+            link(&entries, "node_modules/two/empty"),
             None,
             "two empty files stay two files"
         );
         assert_eq!(
-            link("node_modules/one/linked").as_deref(),
+            link(&entries, "node_modules/one/linked").as_deref(),
             Some("node_modules/one/empty")
         );
     }
@@ -1158,7 +1164,6 @@ mod tests {
         let file = dir.path().join("shared.js");
         fs::write(&file, b"after").expect("write");
         let mut packer = Packer::new(Vec::new(), MTIME, u64::MAX);
-        packer.sharing = true;
         packer.digests.insert(
             fs::canonicalize(&file).expect("real path"),
             Sha256::digest(b"first").into(),
@@ -1169,6 +1174,48 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "node_modules/shared.js changed while it was packed"
+        );
+    }
+
+    #[test]
+    fn a_file_that_grows_after_it_is_found_is_refused_in_the_build_too() {
+        let dir = TempDir::new().expect("tempdir");
+        let file = dir.path().join("x");
+        fs::write(&file, b"ab").expect("write");
+        let found = fs::metadata(&file).expect("metadata");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .and_then(|mut opened| opened.write_all(b"c"))
+            .expect("append");
+        let err = Packer::new(Vec::new(), MTIME, u64::MAX)
+            .file(Path::new(".next/x"), &file, file.clone(), &found)
+            .expect_err("longer than its header");
+        assert_eq!(err.to_string(), ".next/x: it grew while it was packed");
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_read_is_refused_not_left_out() {
+        let (dir, roots) = app();
+        let locked = dir.path().join("locked");
+        put(&locked, "secret.js", b"kept", 0o644);
+        symlink(
+            locked.join("secret.js"),
+            roots.node_modules.join("pkg/secret.js"),
+        )
+        .expect("symlink");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("lock");
+        let readable = fs::metadata(locked.join("secret.js")).is_ok();
+        let packed = pack(&roots, MTIME, io::sink());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).expect("unlock");
+        if readable {
+            return;
+        }
+        let err = packed.expect_err("a link that cannot be read");
+        assert!(
+            err.to_string()
+                .starts_with("node_modules/pkg/secret.js: Permission denied"),
+            "{err}"
         );
     }
 

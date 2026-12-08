@@ -31,6 +31,7 @@ toml = "0.8"
 base64 = "0.22"
 flate2 = "1"
 tar = "0.4.46"
+libc = { workspace = true }
 urlencoding = "2"
 securestore = "0.100"
 tempfile = "3"

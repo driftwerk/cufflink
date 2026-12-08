@@ -2,13 +2,13 @@
 
 Accepted 2026-11-09, as amended in section 15 (D1 to D7 and the
 corrections after them). #67, the archive writer, is implemented for
-v0.43.0; #61 and D1 to D6 are implemented with `--bundle`; #66 shipped as
-`--skip-script` in v0.38.1; the platform's record (`web_bundles`) and the
-`deploy_checks` policy are deferred (D4, D7). Covers issues #61 (build once
-and deploy the artifact), #66 (an opt-in flag to skip the in-deploy
-checks) and #67 (leave `.next/cache` out of the artifact). Section 14
-holds the questions for the maintainer, each with a proposed default. It
-builds on the web deploy lifecycle design
+v0.43.0; #61 and D1 to D6 are to be implemented in the follow-up PR, with
+`--bundle`; #66 shipped as `--skip-script` in v0.38.1; the platform's
+record (`web_bundles`) and the `deploy_checks` policy are deferred (D4,
+D7). Covers issues #61 (build once and deploy the artifact), #66 (an
+opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out
+of the artifact). Section 14 holds the questions for the maintainer, each
+with a proposed default. It builds on the web deploy lifecycle design
 (`docs/design-notes/web-deploy-lifecycle.md`, #62, #63, #64), proposed in
 parallel, which owns storage, registration and rollback; section 8 says
 where the two meet.
@@ -272,10 +272,10 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
 - **Other files.** A socket, FIFO or device file is refused with its path.
 - **Writing.** The writer writes into any sink and computes the SHA-256
   and size as it writes, not by reading the archive again. A deploy from
-  source packs into memory. With `--bundle`, the bundle is written to
-  `<file>.<pid>.partial` beside the destination and renamed into place, as
-  `bundle.rs` does, so a failed build leaves no file and a file that was
-  there stays as it was.
+  source packs into memory. With `--bundle`, which the follow-up PR is to
+  implement, the bundle is to be written to `<file>.<pid>.partial` beside
+  the destination and renamed into place, as `bundle.rs` does, so a failed
+  build leaves no file and a file that was there stays as it was.
 
 Whether two runs of `next build` on one tree give one tree is Next.js's
 business (its build id, its manifests), not the bundle's: the writer gives
@@ -913,6 +913,10 @@ the per-service key it chose is kept and this note adds nothing beside it.
 ## 10. Tests
 
 Named as the repository names its tests: a sentence of what is proved.
+The archive writer implements the `cli/src/web_bundle.rs` tests not
+marked otherwise. The tests of `bundle.rs` and `deploy.rs` are to be
+implemented in the follow-up PR, with `--bundle`; those of the platform
+and the web runner, with the platform half (D7).
 
 **CLI, `cli/src/web_bundle.rs`** (unit, temporary directories, no Node):
 
@@ -920,22 +924,23 @@ Named as the repository names its tests: a sentence of what is proved.
   `.next/cache/images/x`, `node_modules/.cache/babel/y` and
   `node_modules/pkg/cache/z`; the archive read back with `tar::Archive`
   lacks the first two and holds the third.
-- `the_first_entry_is_the_bundle_record_and_is_read_alone` (with
-  `--bundle`): the record is entry 0 and `first_entry` reads it from a
-  prefix of the file.
+- `the_first_entry_is_the_bundle_record_and_is_read_alone` (in the
+  follow-up PR, with `--bundle`): the record is entry 0 and `first_entry`
+  reads it from a prefix of the file.
 - `two_writes_of_one_tree_and_one_time_are_byte_identical`: same tree,
   same `mtime`, two files, one SHA-256; the gzip header's time is zero.
 - `entries_are_sorted_and_carry_no_owner_and_one_time`: order, ids, names,
   `mtime`, modes `0755`/`0644`.
 - `a_link_is_followed_and_a_loop_or_dangling_link_is_left_out_and_named`.
 - `a_socket_or_fifo_is_refused_with_its_path` (Unix).
-- `a_failed_write_leaves_no_file_and_keeps_the_one_there` (with
-  `--bundle`).
-- `a_build_env_digest_covers_names_and_values_and_records_no_value` (with
-  `--bundle`): the serialised `BuildEnv` contains no value; changing a
-  value or moving bytes between a name and a value changes the digest.
-- `a_mismatch_names_the_names_and_says_the_values_differ` (with
-  `--bundle`).
+- `a_failed_write_leaves_no_file_and_keeps_the_one_there` (in the
+  follow-up PR, with `--bundle`).
+- `a_build_env_digest_covers_names_and_values_and_records_no_value` (in
+  the follow-up PR, with `--bundle`): the serialised `BuildEnv` contains
+  no value; changing a value or moving bytes between a name and a value
+  changes the digest.
+- `a_mismatch_names_the_names_and_says_the_values_differ` (in the
+  follow-up PR, with `--bundle`).
 - `the_written_hash_is_the_hash_of_the_file`.
 
 **CLI, `cli/src/bundle.rs` and `deploy.rs`**:
@@ -1120,7 +1125,8 @@ Since section 14 was decided, the lifecycle design shipped as
 `web_releases` (v0.38.0, with `V9__web_uploads.sql`; `V10` is now
 `web_upload_parts`), #66 shipped as `--skip-script`, and uploads stream and
 fall back to parts. The maintainer accepted these amendments. D1 to D6
-are implemented with `--bundle`, after the archive writer:
+are to be implemented in the follow-up PR, with `--bundle`, after the
+archive writer:
 
 | # | Amendment | Reason |
 |---|---|---|
@@ -1140,9 +1146,8 @@ path. In pnpm's isolated layout, whose package directories are symbolic
 links into `node_modules/.pnpm` from every package that depends on them
 and whose files are hard links into its store, the host's tar therefore
 stored each package's bytes once. A writer that stored every path whole
-would pack a package once per path: on one isolated workspace, following
-every link reaches 4.3 GiB of files whose real paths hold 226 MiB. So the
-writer keys every regular file outside `.next` on its content and mode,
+would pack a package once for every path that reaches it. So the writer
+keys every regular file outside `.next` on its content and mode,
 and a file whose content and mode were already packed is a hard link
 entry to the first path that holds them, with no bytes:
 
@@ -1186,6 +1191,8 @@ entry to the first path that holds them, with no bytes:
   entry, which the runner accepts, so such a tree deployed. Nothing can
   resolve either at run time, so the writer leaves it out and the deploy
   prints a warning naming it (`node_modules/x links to an ancestor of
-  itself, so it is left out`). Sockets, FIFOs and devices are still
-  refused.
+  itself, so it is left out`). A link loop leads nowhere too; any other
+  error reading through a link, such as a denied permission, refuses the
+  bundle, as it does for any other path. Sockets, FIFOs and devices are
+  still refused.
 
