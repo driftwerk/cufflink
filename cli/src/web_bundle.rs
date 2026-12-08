@@ -29,7 +29,8 @@ pub(crate) const SOURCE_DATE_EPOCH: &str = "SOURCE_DATE_EPOCH";
 
 /// `next start` writes its incremental cache under `.next`, and a write
 /// through one hard link changes every path to it, so files there are
-/// linked only when they are one file, never for sharing their content.
+/// linked only when their paths resolve, through symbolic links, to one
+/// real path, never for sharing their content.
 const WRITTEN_AT_RUN_TIME: &str = ".next";
 
 pub(crate) struct Roots {
@@ -119,25 +120,7 @@ pub(crate) fn pack(roots: &Roots, mtime: u64, sink: impl Write) -> eyre::Result<
 
 fn pack_within(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
     roots.next_build_present()?;
-    let gzip = GzBuilder::new().mtime(0).write(
-        Tally {
-            sink,
-            hasher: Sha256::new(),
-            size: 0,
-            limit,
-        },
-        Compression::default(),
-    );
-    let mut packer = Packer {
-        tar: tar::Builder::new(gzip),
-        mtime,
-        entries: 0,
-        extracted_bytes: 0,
-        sharing: false,
-        digests: HashMap::new(),
-        packed: HashMap::new(),
-        left_out: Vec::new(),
-    };
+    let mut packer = Packer::new(sink, mtime, limit);
     roots
         .record
         .as_deref()
@@ -196,6 +179,28 @@ impl Ancestor<'_> {
 }
 
 impl<W: Write> Packer<W> {
+    fn new(sink: W, mtime: u64, limit: u64) -> Self {
+        let gzip = GzBuilder::new().mtime(0).write(
+            Tally {
+                sink,
+                hasher: Sha256::new(),
+                size: 0,
+                limit,
+            },
+            Compression::default(),
+        );
+        Packer {
+            tar: tar::Builder::new(gzip),
+            mtime,
+            entries: 0,
+            extracted_bytes: 0,
+            sharing: false,
+            digests: HashMap::new(),
+            packed: HashMap::new(),
+            left_out: Vec::new(),
+        }
+    }
+
     fn entry(
         &mut self,
         name: &Path,
@@ -293,7 +298,7 @@ impl<W: Write> Packer<W> {
         } else {
             0o755
         };
-        let packed = if self.sharing {
+        let packed = if self.sharing && metadata.len() > 0 {
             Packed::Content(self.digest(name, source, real)?, mode)
         } else {
             Packed::File(real)
@@ -305,13 +310,15 @@ impl<W: Write> Packer<W> {
         }
         let size = metadata.len();
         let file = fs::File::open(source).map_err(|e| failed(name, e))?;
-        self.append(
-            name,
-            EntryType::Regular,
-            mode,
-            size,
-            Exactly(file.take(size)),
-        )?;
+        let mut read = Hashed {
+            read: Exactly(file.take(size)),
+            hasher: Sha256::new(),
+        };
+        self.append(name, EntryType::Regular, mode, size, &mut read)?;
+        let hashed: [u8; 32] = read.hasher.finalize().into();
+        if matches!(packed, Packed::Content(digest, _) if digest != hashed) {
+            eyre::bail!("{} changed while it was packed", name.display());
+        }
         self.extracted_bytes += size;
         self.packed.insert(packed, name.to_path_buf());
         Ok(())
@@ -419,15 +426,36 @@ impl<W: Write> Write for Tally<W> {
     }
 }
 
+struct Hashed<R> {
+    read: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.read.read(buf)?;
+        self.hasher.update(&buf[..read]);
+        Ok(read)
+    }
+}
+
 struct Exactly<R>(io::Take<R>);
 
 impl<R: Read> Read for Exactly<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf)? {
-            0 if !buf.is_empty() && self.0.limit() > 0 => Err(io::Error::new(
+            0 if buf.is_empty() => Ok(0),
+            0 if self.0.limit() > 0 => Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "it shrank while it was packed",
             )),
+            0 => match self.0.get_mut().read(&mut [0])? {
+                0 => Ok(0),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "it grew while it was packed",
+                )),
+            },
             read => Ok(read),
         }
     }
@@ -936,6 +964,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn empty_files_are_shared_only_between_paths_to_one_real_path() {
+        let (_dir, roots) = app();
+        put(&roots.node_modules, "one/empty", b"", 0o644);
+        put(&roots.node_modules, "two/empty", b"", 0o644);
+        std::os::unix::fs::symlink(
+            roots.node_modules.join("one/empty"),
+            roots.node_modules.join("one/linked"),
+        )
+        .expect("symlink");
+        let entries = entries(&packed(&roots));
+        let link = |path: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .expect(path)
+                .link
+                .clone()
+        };
+        assert_eq!(link("node_modules/one/empty"), None);
+        assert_eq!(
+            link("node_modules/two/empty"),
+            None,
+            "two empty files stay two files"
+        );
+        assert_eq!(
+            link("node_modules/one/linked").as_deref(),
+            Some("node_modules/one/empty")
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_name_that_is_not_utf8_is_packed_byte_for_byte() {
@@ -1138,17 +1197,43 @@ mod tests {
     }
 
     #[test]
-    fn a_file_that_shrinks_while_it_is_packed_is_refused() {
-        let mut read = Vec::new();
-        let shrunk = Exactly(io::Cursor::new(b"abc").take(5)).read_to_end(&mut read);
+    fn a_file_that_changes_after_its_content_is_read_is_refused() {
+        let dir = TempDir::new().expect("tempdir");
+        let file = dir.path().join("shared.js");
+        fs::write(&file, b"after").expect("write");
+        let mut packer = Packer::new(Vec::new(), MTIME, u64::MAX);
+        packer.sharing = true;
+        packer.digests.insert(
+            fs::canonicalize(&file).expect("real path"),
+            Sha256::digest(b"first").into(),
+        );
+        let err = packer
+            .entry(Path::new("node_modules/shared.js"), &file, None)
+            .expect_err("bytes that are not the content it was keyed on");
         assert_eq!(
-            shrunk.expect_err("shorter than its header").kind(),
+            err.to_string(),
+            "node_modules/shared.js changed while it was packed"
+        );
+    }
+
+    #[test]
+    fn a_file_that_shrinks_or_grows_while_it_is_packed_is_refused() {
+        let read = |bytes: &[u8]| {
+            let mut read = Vec::new();
+            Exactly(io::Cursor::new(bytes).take(5))
+                .read_to_end(&mut read)
+                .map(|_| read)
+        };
+        assert_eq!(
+            read(b"abc").expect_err("shorter than its header").kind(),
             io::ErrorKind::UnexpectedEof
         );
-        let mut read = Vec::new();
-        Exactly(io::Cursor::new(b"abcdef").take(5))
-            .read_to_end(&mut read)
-            .expect("as long as its header, or longer");
-        assert_eq!(read, b"abcde");
+        assert_eq!(
+            read(b"abcdef")
+                .expect_err("longer than its header")
+                .to_string(),
+            "it grew while it was packed"
+        );
+        assert_eq!(read(b"abcde").expect("as long as its header"), b"abcde");
     }
 }

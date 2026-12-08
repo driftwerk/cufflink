@@ -262,9 +262,10 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   level, as `bundle.rs` writes a WASM bundle.
 - **Links.** Every symbolic link is followed, as `tar h` does today. A
   file whose content and mode an earlier path holds is a hard link to that
-  path (section 15, corrections). Preserving links would make pnpm's layouts smaller, but
-  would also change how Node resolves modules (`--preserve-symlinks`
-  behaviour against real paths) for every app at once; it is left out
+  path (section 15, corrections). Preserving links would make pnpm's
+  layouts smaller, but would also change how Node resolves modules
+  (`--preserve-symlinks` behaviour against real paths) for every app at
+  once; it is left out
   (section 13). A link that leads back into a directory it is under, and a
   link to nothing, are left out with a warning that names them (section
   15, corrections).
@@ -919,19 +920,22 @@ Named as the repository names its tests: a sentence of what is proved.
   `.next/cache/images/x`, `node_modules/.cache/babel/y` and
   `node_modules/pkg/cache/z`; the archive read back with `tar::Archive`
   lacks the first two and holds the third.
-- `the_first_entry_is_the_bundle_record_and_is_read_alone`: the record is
-  entry 0 and `first_entry` reads it from a prefix of the file.
+- `the_first_entry_is_the_bundle_record_and_is_read_alone` (with
+  `--bundle`): the record is entry 0 and `first_entry` reads it from a
+  prefix of the file.
 - `two_writes_of_one_tree_and_one_time_are_byte_identical`: same tree,
   same `mtime`, two files, one SHA-256; the gzip header's time is zero.
 - `entries_are_sorted_and_carry_no_owner_and_one_time`: order, ids, names,
   `mtime`, modes `0755`/`0644`.
 - `a_link_is_followed_and_a_loop_or_dangling_link_is_left_out_and_named`.
 - `a_socket_or_fifo_is_refused_with_its_path` (Unix).
-- `a_failed_write_leaves_no_file_and_keeps_the_one_there`.
-- `a_build_env_digest_covers_names_and_values_and_records_no_value`: the
-  serialised `BuildEnv` contains no value; changing a value or moving bytes
-  between a name and a value changes the digest.
-- `a_mismatch_names_the_names_and_says_the_values_differ`.
+- `a_failed_write_leaves_no_file_and_keeps_the_one_there` (with
+  `--bundle`).
+- `a_build_env_digest_covers_names_and_values_and_records_no_value` (with
+  `--bundle`): the serialised `BuildEnv` contains no value; changing a
+  value or moving bytes between a name and a value changes the digest.
+- `a_mismatch_names_the_names_and_says_the_values_differ` (with
+  `--bundle`).
 - `the_written_hash_is_the_hash_of_the_file`.
 
 **CLI, `cli/src/bundle.rs` and `deploy.rs`**:
@@ -1149,6 +1153,9 @@ entry to the first path that holds them, with no bytes:
   many links is read twice at most: once to hash it, once to pack it;
 - the mode is part of the key, since hard links share one mode once
   unpacked;
+- the bytes packed are hashed as they are written, and a file whose bytes
+  are not the content it was keyed on, because it changed after it was
+  hashed, is refused, so no link ever points at other bytes;
 - keying on content rather than on the inode makes the archive the same
   whether a store hard-linked, cloned or copied its files, so the same
   tree packed with one time by one CLI version gives the same bytes on
@@ -1157,6 +1164,8 @@ entry to the first path that holds them, with no bytes:
   writes its incremental cache there, and a write through one hard link
   changes every path to it, so two files there that only share their
   content stay two files;
+- empty files are keyed on their real path too, so files that only share
+  being empty never become one inode;
 - the target always comes earlier in the archive, since it is the first
   path that held the content, and is never a left-out path, since a cache
   is never descended into;

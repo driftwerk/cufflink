@@ -1256,14 +1256,16 @@ steps, and only the last one changes what runs:
    - one modification time on every entry: `SOURCE_DATE_EPOCH` when set
      (anything but a non-negative whole number of seconds is refused
      before the app is reserved), otherwise the time the deploy started.
-     It is not zero, because `next start` serves `public/` with ETags made of a
-     file's size and time;
+     It is not zero, because `next start` serves `public/` with ETags
+     made of a file's size and time;
    - symbolic links followed, so the archive holds directories, regular
      files and hard links. Outside `.next`, a file whose content and mode
      an earlier path already holds is stored as a hard link to that path,
      so a package that pnpm links into many places, or that its store
      holds once for many packages, is packed once. Under `.next`, which
-     `next start` writes into, only paths to one file are linked;
+     `next start` writes into, and for empty files, only paths that
+     resolve, through symbolic links, to one real path are linked;
+   - a file that shrinks or grows while it is packed refused;
    - a link to an ancestor of itself and a link that leads nowhere left
      out, with a warning naming each; a socket, a FIFO and a device
      refused with their path;
