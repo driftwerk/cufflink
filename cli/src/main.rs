@@ -95,9 +95,10 @@ enum Commands {
         inactive: bool,
         /// Do not run this web app script before building (repeatable):
         /// for a caller that has already run it on the same commit. The
-        /// deploy prints each script it skips. For web apps only
-        #[arg(long = "skip-script", value_name = "SCRIPT")]
-        skip_script: Vec<commands::deploy::WebScript>,
+        /// deploy prints each script it skips. For web apps only, and not
+        /// with --bundle: a bundle records the checks it was built with
+        #[arg(long = "skip-script", value_name = "SCRIPT", conflicts_with = "bundle")]
+        skip_script: Vec<web_bundle::WebScript>,
         /// Git commit hash to associate with this deployment (auto-detected
         /// if omitted; with --bundle, the commit the bundle was built at)
         #[arg(long)]
@@ -110,21 +111,30 @@ enum Commands {
         tenant: Option<String>,
         /// Deploy this bundle, written by `cufflink build --bundle`, instead
         /// of building the working directory: no sources are needed, only
-        /// a Cufflink.toml (for --env)
+        /// a Cufflink.toml (for --env). A web app's bundle is refused,
+        /// before anything is sent, where the environment's build-time
+        /// values differ from those it was built with
         #[arg(long, value_name = "FILE")]
         bundle: Option<PathBuf>,
     },
     /// Build the service into a bundle, without deploying it
     Build {
         /// Write the service as a bundle: one file `cufflink deploy
-        /// --bundle` deploys. The same manifest, module, commit and CLI
-        /// give the same file. For WASM and CRUD services; not for native
-        /// services or web apps.
+        /// --bundle` deploys. For WASM and CRUD services, the same
+        /// manifest, module, commit and CLI give the same file. For a web
+        /// app, the archive the platform stores, built with the
+        /// build-time values Cufflink.toml declares for --env; it sends
+        /// nothing. Not for native services.
         #[arg(long, value_name = "FILE")]
         bundle: PathBuf,
         /// Git commit hash the bundle is of (auto-detected if omitted)
         #[arg(long)]
         commit_hash: Option<String>,
+        /// Do not run this web app script before building (repeatable):
+        /// for a caller that has already run it on the same commit. The
+        /// bundle records each script it skipped. For web apps only
+        #[arg(long = "skip-script", value_name = "SCRIPT")]
+        skip_script: Vec<web_bundle::WebScript>,
     },
     /// Rollback to a previous deployment version
     Rollback {
@@ -937,7 +947,7 @@ async fn run() -> eyre::Result<()> {
                 purge,
                 plan,
                 inactive,
-                skip_scripts: commands::deploy::SkippedScripts::of(skip_script),
+                skip_scripts: web_bundle::SkippedScripts::of(skip_script),
             };
             let tenant = tenant.as_deref();
             match bundle {
@@ -950,8 +960,10 @@ async fn run() -> eyre::Result<()> {
         Commands::Build {
             bundle,
             commit_hash,
+            skip_script,
         } => {
-            commands::build::bundle(&bundle, commit_hash)?;
+            let skipped = web_bundle::SkippedScripts::of(skip_script);
+            commands::build::bundle(&bundle, commit_hash, skipped, env)?;
         }
         Commands::Rollback {
             version,
@@ -1332,7 +1344,7 @@ mod tests {
 
     #[test]
     fn a_deploy_skips_each_named_web_check_and_refuses_any_other() {
-        use commands::deploy::WebScript;
+        use web_bundle::WebScript;
         let skipped = |arguments: &[&str]| {
             Cli::try_parse_from(["cufflink", "deploy"].iter().chain(arguments))
                 .map(|cli| match cli.command {
@@ -1777,7 +1789,7 @@ mod tests {
         };
         assert!(matches!(
             parsed(&["build", "--bundle", "out/loans.bundle", "--commit-hash", "4f2a9c1"]),
-            Ok(Commands::Build { bundle, commit_hash: Some(commit) })
+            Ok(Commands::Build { bundle, commit_hash: Some(commit), .. })
                 if bundle == std::path::Path::new("out/loans.bundle") && commit == "4f2a9c1"
         ));
         assert_eq!(

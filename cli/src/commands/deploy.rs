@@ -3,14 +3,14 @@ use crate::commands::services::{self, Status};
 use crate::commands::{native, version, web_release};
 use crate::config::CliConfig;
 use crate::project_config::{Declaring, ProjectConfig};
-use crate::web_bundle::{self, REQUIRED_PACKAGE};
+use crate::web_bundle;
 use cufflink_types::manifest::validate::{active_refusal, inactive_refusal};
 use cufflink_types::ServiceMode;
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 const CLI_DEPLOY_API_VERSION: u32 = 1;
@@ -22,81 +22,7 @@ pub struct DeployFlags {
     pub purge: bool,
     pub plan: bool,
     pub inactive: bool,
-    pub skip_scripts: SkippedScripts,
-}
-
-/// A check `cufflink deploy` runs in a web app, when its `package.json`
-/// defines the script.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum WebScript {
-    Typecheck,
-    Lint,
-    Test,
-}
-
-impl WebScript {
-    const ALL: [Self; 3] = [Self::Typecheck, Self::Lint, Self::Test];
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Typecheck => "typecheck",
-            Self::Lint => "lint",
-            Self::Test => "test",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Typecheck => "Type checking",
-            Self::Lint => "Linting",
-            Self::Test => "Running tests",
-        }
-    }
-
-    fn skipping(self) -> &'static str {
-        match self {
-            Self::Typecheck => "type checking",
-            Self::Lint => "linting",
-            Self::Test => "tests",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SkippedScripts([bool; 3]);
-
-impl SkippedScripts {
-    pub fn of(scripts: impl IntoIterator<Item = WebScript>) -> Self {
-        Self(scripts.into_iter().fold([false; 3], |mut skipped, script| {
-            skipped[script as usize] = true;
-            skipped
-        }))
-    }
-
-    fn contains(self, script: WebScript) -> bool {
-        self.0[script as usize]
-    }
-
-    fn any(self) -> bool {
-        self.0.contains(&true)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WebCheck {
-    Run(WebScript),
-    Skip(WebScript),
-}
-
-fn web_checks(defined: impl Fn(&str) -> bool, skipped: SkippedScripts) -> Vec<WebCheck> {
-    WebScript::ALL
-        .into_iter()
-        .filter(|script| defined(script.name()))
-        .map(|script| match skipped.contains(script) {
-            true => WebCheck::Skip(script),
-            false => WebCheck::Run(script),
-        })
-        .collect()
+    pub skip_scripts: web_bundle::SkippedScripts,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -368,10 +294,11 @@ impl DeployFlags {
         }
     }
 
-    fn outside_web(&self) -> eyre::Result<()> {
+    fn admits_web(&self) -> eyre::Result<()> {
+        self.admits(&ServiceMode::Web)?;
         eyre::ensure!(
-            !self.skip_scripts.any(),
-            "--skip-script skips a web app's checks, and this deploy is not of a web app. \
+            !self.plan,
+            "--plan prints what a deploy would do to a service's schema, and a web app has none. \
              Deploy it without the flag"
         );
         Ok(())
@@ -425,14 +352,9 @@ pub async fn run_with(
     let commit_hash = commit_hash_override.or_else(detect_git_commit_hash);
 
     if mode == "web" {
-        flags.admits(&ServiceMode::Web)?;
-        let service_name = project
-            .as_ref()
-            .and_then(|p| p.service.name.as_deref())
-            .ok_or_else(|| eyre::eyre!("Web mode requires [service].name in Cufflink.toml"))?;
+        flags.admits_web()?;
         deploy_web(
             &config,
-            service_name,
             project.as_ref(),
             commit_hash.as_deref(),
             env,
@@ -440,7 +362,7 @@ pub async fn run_with(
         )
         .await
     } else {
-        flags.outside_web()?;
+        web_bundle::outside_web(flags.skip_scripts)?;
         let target = Target::of(&config, env, tenant_override, CliConfig::has_platform_key());
         deploy_rust(
             &config,
@@ -457,6 +379,24 @@ fn bundle_commit<'a>(given: Option<&'a str>, built_at: Option<&'a str>) -> Optio
     given.or(built_at)
 }
 
+fn said_commit(given: Option<&str>, built_at: Option<&str>) -> String {
+    match (given, built_at) {
+        (Some(given), Some(built_at)) if given != built_at => {
+            format!("{given} (--commit-hash; the bundle was built at {built_at})")
+        }
+        (Some(given), None) => format!("{given} (--commit-hash; the bundle names no commit)"),
+        _ => bundle_commit(given, built_at).unwrap_or("none").to_string(),
+    }
+}
+
+fn deploying_line(name: &str, mode: &ServiceMode, path: &Path, cli_version: &str) -> String {
+    format!(
+        "Deploying {name} (mode: {}) from the bundle {} (built by cufflink v{cli_version})...",
+        mode.as_str(),
+        path.display()
+    )
+}
+
 fn bundle_lines(
     path: &Path,
     package: &Package,
@@ -465,23 +405,55 @@ fn bundle_lines(
     given: Option<&str>,
     built_at: Option<&str>,
 ) -> Vec<String> {
-    let commit = match (given, built_at) {
-        (Some(given), Some(built_at)) if given != built_at => {
-            format!("{given} (--commit-hash; the bundle was built at {built_at})")
-        }
-        (Some(given), None) => format!("{given} (--commit-hash; the bundle names no commit)"),
-        _ => bundle_commit(given, built_at).unwrap_or("none").to_string(),
-    };
     vec![
-        format!(
-            "Deploying {} (mode: {}) from the bundle {} (built by cufflink v{cli_version})...",
-            package.manifest.name,
-            package.manifest.mode.as_str(),
-            path.display()
+        deploying_line(
+            &package.manifest.name,
+            &package.manifest.mode,
+            path,
+            cli_version,
         ),
-        format!("  Commit:  {commit}"),
+        format!("  Commit:  {}", said_commit(given, built_at)),
         format!("  SHA-256: {}", file.sha256),
     ]
+}
+
+fn web_bundle_lines(
+    path: &Path,
+    record: &web_bundle::Record,
+    file: &crate::bundle::File,
+    given: Option<&str>,
+) -> Vec<String> {
+    let inherited = (!record.build_env.inherited.is_empty()).then(|| {
+        format!(
+            "  Inherited: {} (from the build's shell; not compared)",
+            record
+                .build_env
+                .inherited
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    });
+    std::iter::once(deploying_line(
+        &record.service,
+        &record.mode,
+        path,
+        &record.cli_version,
+    ))
+    .chain([
+        format!(
+            "  Commit:    {}",
+            said_commit(given, record.commit_hash.as_deref())
+        ),
+        format!("  Build env: {}", record.build_env.line()),
+    ])
+    .chain(inherited)
+    .chain([
+        format!("  Checks:    {}", record.checks.line()),
+        format!("  SHA-256:   {}", file.sha256),
+    ])
+    .collect()
 }
 
 fn foreign_project(project: Option<&ProjectConfig>, service: &str) -> Option<String> {
@@ -502,38 +474,97 @@ pub async fn run_bundle(
     env: Option<&str>,
     tenant_override: Option<&str>,
 ) -> eyre::Result<()> {
-    flags.outside_web()?;
     let config = loaded(env, tenant_override)?;
     let project = ProjectConfig::find_and_load()?;
+    let given = commit_hash_override.as_deref();
+    match crate::bundle::read(path)? {
+        crate::bundle::Read::Wasm(bundle, file) => {
+            let (cli_version, built_at) = (bundle.cli_version.clone(), bundle.commit_hash.clone());
+            let package = Package::of(bundle).map_err(|why| crate::bundle::refused(path, why))?;
+            if let Some(foreign) = foreign_project(project.as_ref(), &package.manifest.name) {
+                return Err(crate::bundle::refused(path, foreign));
+            }
+            let built_at = built_at.as_deref();
+            bundle_lines(path, &package, &cli_version, &file, given, built_at)
+                .iter()
+                .for_each(|line| println!("{line}"));
 
-    let (bundle, file) = Bundle::read(path)?;
-    let (cli_version, built_at) = (bundle.cli_version.clone(), bundle.commit_hash.clone());
-    let package = Package::of(bundle).map_err(|why| crate::bundle::refused(path, why))?;
-    if let Some(foreign) = foreign_project(project.as_ref(), &package.manifest.name) {
-        return Err(crate::bundle::refused(path, foreign));
+            let target = Target::of(&config, env, tenant_override, CliConfig::has_platform_key());
+            let to = Destination::reached(&config, flags, project.as_ref(), target).await?;
+            let declaring = admitted(
+                declaring(project.as_ref(), target.env, &to.platform)?,
+                &package.manifest,
+            )?;
+            let quiet = quiet(&config, &to.client, &flags, &package.manifest.name).await?;
+            let asking = version::Asking::Bundle { cli: &cli_version };
+            sent(
+                &to,
+                &package,
+                &asking,
+                bundle_commit(given, built_at),
+                quiet,
+                declaring,
+            )
+            .await
+        }
+        crate::bundle::Read::Web(record, bytes, file) => {
+            let bundle = WebBundle {
+                path,
+                record,
+                bytes,
+                file,
+            };
+            deploy_web_bundle(&config, flags, project.as_ref(), env, bundle, given).await
+        }
     }
-    let (given, built_at) = (commit_hash_override.as_deref(), built_at.as_deref());
-    bundle_lines(path, &package, &cli_version, &file, given, built_at)
+}
+
+struct WebBundle<'a> {
+    path: &'a Path,
+    record: web_bundle::Record,
+    bytes: Vec<u8>,
+    file: crate::bundle::File,
+}
+
+async fn deploy_web_bundle(
+    config: &CliConfig,
+    flags: DeployFlags,
+    project: Option<&ProjectConfig>,
+    env: Option<&str>,
+    bundle: WebBundle<'_>,
+    given: Option<&str>,
+) -> eyre::Result<()> {
+    let WebBundle {
+        path,
+        record,
+        bytes,
+        file,
+    } = bundle;
+    let refused = |why| crate::bundle::refused(path, why);
+    if let Some(foreign) = foreign_project(project, &record.service) {
+        return Err(refused(foreign));
+    }
+    web_bundle_lines(path, &record, &file, given)
         .iter()
         .for_each(|line| println!("{line}"));
+    let target = web_bundle::build_values(project, env, None)
+        .map_err(|why| refused(why.to_string()))?
+        .build_env(BTreeSet::new());
+    if let Some(mismatch) = record.build_env.mismatch(&target) {
+        return Err(refused(mismatch.refusal(target.environment.as_deref())));
+    }
+    flags.admits_web()?;
 
-    let target = Target::of(&config, env, tenant_override, CliConfig::has_platform_key());
-    let to = Destination::reached(&config, flags, project.as_ref(), target).await?;
-    let declaring = admitted(
-        declaring(project.as_ref(), target.env, &to.platform)?,
-        &package.manifest,
-    )?;
-    let quiet = quiet(&config, &to.client, &flags, &package.manifest.name).await?;
-    let asking = version::Asking::Bundle { cli: &cli_version };
-    sent(
-        &to,
-        &package,
-        &asking,
-        bundle_commit(given, built_at),
-        quiet,
-        declaring,
-    )
-    .await
+    let to = WebDestination::reached(config, project, env).await?;
+    let request = deploy_request(
+        &record.manifest,
+        &DeployFlags::default(),
+        bundle_commit(given, record.commit_hash.as_deref()),
+        None,
+        None,
+    );
+    to.release(&record.service, request, async |_: &str| Ok(bytes))
+        .await
 }
 
 struct Emitted {
@@ -648,27 +679,21 @@ fn built(emitted: Emitted) -> eyre::Result<Package> {
     })
 }
 
-fn unbundled(mode: &ServiceMode) -> String {
-    format!(
-        "bundles carry WASM services; deploy {} services from source",
-        mode.as_str()
-    )
-}
-
 fn bundled(mode: &ServiceMode) -> eyre::Result<()> {
     match mode {
         ServiceMode::Crud | ServiceMode::Wasm => Ok(()),
-        ServiceMode::Native | ServiceMode::Web | ServiceMode::Container => {
-            eyre::bail!(unbundled(mode))
-        }
+        ServiceMode::Web => eyre::bail!(
+            "it is a web app, whose bundle is the archive `cufflink build --bundle` writes in a \
+             project of mode web"
+        ),
+        ServiceMode::Native | ServiceMode::Container => eyre::bail!(
+            "bundles carry WASM services and web apps; deploy {} services from source",
+            mode.as_str()
+        ),
     }
 }
 
 pub(crate) fn bundle_of_sources(commit_hash: Option<String>) -> eyre::Result<Bundle> {
-    let project = ProjectConfig::find_and_load()?;
-    if project.and_then(|project| project.service.mode).as_deref() == Some("web") {
-        eyre::bail!(unbundled(&ServiceMode::Web));
-    }
     let emitted = emitted()?;
     bundled(&emitted.manifest.mode)?;
     verify_sources(&emitted)?;
@@ -677,7 +702,7 @@ pub(crate) fn bundle_of_sources(commit_hash: Option<String>) -> eyre::Result<Bun
         emitted.manifest.name,
         emitted.manifest.mode.as_str()
     );
-    Ok(built(emitted)?.bundle(commit_hash.or_else(detect_git_commit_hash)))
+    Ok(built(emitted)?.bundle(commit_hash))
 }
 
 impl Package {
@@ -1747,288 +1772,107 @@ async fn verify_deploy_ready(
     );
 }
 
+struct WebDestination<'a> {
+    config: &'a CliConfig,
+    client: reqwest::Client,
+    platform: version::PlatformVersion,
+    project: Option<&'a ProjectConfig>,
+    env: Option<&'a str>,
+}
+
+impl<'a> WebDestination<'a> {
+    async fn reached(
+        config: &'a CliConfig,
+        project: Option<&'a ProjectConfig>,
+        env: Option<&'a str>,
+    ) -> eyre::Result<Self> {
+        if let Some((env, _)) = project.and_then(|project| project.declaration(env)) {
+            eyre::bail!(keeps_no_role(&env, &ServiceMode::Web));
+        }
+        let client = config.http_client();
+        let platform = verify_platform_version(config, &client).await?;
+        web_release::require_web_releases(&platform)?;
+        Ok(Self {
+            config,
+            client,
+            platform,
+            project,
+            env,
+        })
+    }
+
+    async fn release(
+        &self,
+        name: &str,
+        request: serde_json::Value,
+        bundle: impl AsyncFnOnce(&str) -> eyre::Result<Vec<u8>>,
+    ) -> eyre::Result<()> {
+        let app = web_release::WebApp {
+            config: self.config,
+            client: &self.client,
+            name,
+            parts: web_release::Parts::offered(&self.platform),
+            out: &|line: String| println!("{line}"),
+        };
+        app.deploy(request, async |service_id: &str| {
+            maybe_sync_configs(
+                self.config,
+                service_id,
+                self.project,
+                self.env,
+                Some(&self.platform),
+            )
+            .await?;
+            bundle(service_id).await
+        })
+        .await
+    }
+}
+
 async fn deploy_web(
     config: &CliConfig,
-    service_name: &str,
     project: Option<&ProjectConfig>,
     commit_hash: Option<&str>,
     env: Option<&str>,
-    skipped: SkippedScripts,
+    skipped: web_bundle::SkippedScripts,
 ) -> eyre::Result<()> {
-    if let Some((env, _)) = project.and_then(|project| project.declaration(env)) {
-        eyre::bail!(keeps_no_role(&env, &ServiceMode::Web));
-    }
-    println!("Deploying web app: {}", service_name);
-    let client = config.http_client();
-    let platform = verify_platform_version(config, &client).await?;
-    web_release::require_web_releases(&platform)?;
-
-    let pkg_json = read_package_json()?;
-    let scripts = pkg_json["scripts"].as_object();
-    web_checks(
-        |script| scripts.is_some_and(|scripts| scripts.contains_key(script)),
-        skipped,
-    )
-    .into_iter()
-    .try_for_each(|check| match check {
-        WebCheck::Run(script) => run_npm_script(script.name(), script.label()),
-        WebCheck::Skip(script) => {
-            println!(
-                "Skipping {} (--skip-script {})",
-                script.skipping(),
-                script.name()
-            );
-            Ok(())
-        }
-    })?;
-
-    let manifest = serde_json::json!({
-        "name": service_name,
-        "mode": "web",
-        "version": pkg_json["version"].as_str().unwrap_or("0.1.0"),
-        "tables": [],
-    });
-    let request = deploy_request(&manifest, &DeployFlags::default(), commit_hash, None, None);
-    let app = web_release::WebApp {
-        config,
-        client: &client,
-        name: service_name,
-        parts: web_release::Parts::offered(&platform),
-        out: &|line: String| println!("{line}"),
-    };
-    app.deploy(request, async |service_id: &str| {
-        maybe_sync_configs(config, service_id, project, env, Some(&platform)).await?;
-        built_web_app(config, service_id, project, env).await
+    let to = WebDestination::reached(config, project, env).await?;
+    let app = web_bundle::App::read(project, std::env::current_dir()?)?;
+    println!("Deploying web app: {}", app.service());
+    let request = deploy_request(
+        &app.manifest(),
+        &DeployFlags::default(),
+        commit_hash,
+        None,
+        None,
+    );
+    to.release(app.service(), request, async |service_id: &str| {
+        let platform = platform_configs(config, service_id, app.service()).await?;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("bundle.tar.gz");
+        let sources = web_bundle::Sources {
+            app: &app,
+            project,
+            env,
+            commit: commit_hash,
+            skipped,
+            platform: Some(&platform),
+            purpose: web_bundle::Purpose::Release,
+        };
+        let (record, written) = web_bundle::of_sources(&sources, &path)?;
+        [
+            format!("  Build env: {}", record.build_env.line()),
+            format!("  Checks:    {}", record.checks.line()),
+            format!(
+                "  Packed {} entries ({} bytes extracted) into {} bytes",
+                written.entries, written.extracted_bytes, written.size
+            ),
+        ]
+        .iter()
+        .for_each(|line| println!("{line}"));
+        Ok(std::fs::read(&path)?)
     })
     .await
-}
-
-async fn built_web_app(
-    config: &CliConfig,
-    service_id: &str,
-    project: Option<&ProjectConfig>,
-    env: Option<&str>,
-) -> eyre::Result<Vec<u8>> {
-    let mtime = web_bundle::entry_time(SystemTime::now())?;
-    println!("Resolving service configs...");
-    let local_envs = resolve_local_build_envs(project, env)?;
-    let mut build_envs: HashMap<String, String> = fetch_service_configs(config, service_id)
-        .await
-        .into_iter()
-        .collect();
-    build_envs.extend(local_envs);
-
-    if !build_envs.is_empty() {
-        println!(
-            "  Injecting {} service configs into build",
-            build_envs.len()
-        );
-    }
-
-    check_pnpm_workspace()?;
-
-    println!("Building Next.js app...");
-    let build_output = Command::new(detect_package_manager())
-        .args(["run", "build"])
-        .envs(&build_envs)
-        .output()?;
-    if !build_output.status.success() {
-        eyre::bail!("Build failed:\n{}", format_command_output(&build_output));
-    }
-    println!("  Build complete");
-
-    println!("Creating the bundle...");
-    let node_modules = resolve_node_modules()?;
-    packed_app(&std::env::current_dir()?, node_modules.path(), mtime)
-}
-
-fn packed_app(app: &Path, node_modules: PathBuf, mtime: u64) -> eyre::Result<Vec<u8>> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("bundle.tar.gz");
-    let written = web_bundle::write(&web_bundle::Roots::of_app(app, node_modules), mtime, &path)
-        .map_err(|e| eyre::eyre!("Cannot pack the bundle: {e}"))?;
-    println!(
-        "  Packed {} entries ({} bytes extracted) into {} bytes, SHA-256 {}",
-        written.entries, written.extracted_bytes, written.size, written.sha256
-    );
-    Ok(std::fs::read(&path)?)
-}
-
-fn check_pnpm_workspace() -> eyre::Result<()> {
-    use crate::pnpm::{check_workspace_membership, WorkspaceCheck};
-
-    let cwd = std::env::current_dir()?;
-    if let WorkspaceCheck::NotIncluded {
-        workspace_file,
-        suggested_glob,
-        ..
-    } = check_workspace_membership(&cwd)
-    {
-        eyre::bail!(
-            "This package is inside a pnpm workspace but is not listed in {}\n\n\
-             pnpm install will not have installed dependencies for this package,\n\
-             so the build will fail.\n\n\
-             Add \"{}\" to the packages list in {} and run pnpm install",
-            workspace_file.display(),
-            suggested_glob,
-            workspace_file.display(),
-        );
-    }
-    Ok(())
-}
-
-fn read_package_json() -> eyre::Result<serde_json::Value> {
-    let content = std::fs::read_to_string("package.json")
-        .map_err(|_| eyre::eyre!("package.json not found in current directory"))?;
-    serde_json::from_str(&content).map_err(|e| eyre::eyre!("Failed to parse package.json: {}", e))
-}
-
-fn run_npm_script(script: &str, label: &str) -> eyre::Result<()> {
-    println!("{}...", label);
-    let pm = detect_package_manager();
-    let output = Command::new(&pm).args(["run", script]).output()?;
-
-    if !output.status.success() {
-        eyre::bail!("{} failed:\n{}", label, format_command_output(&output));
-    }
-    println!("  {} passed", label);
-    Ok(())
-}
-
-fn detect_package_manager() -> String {
-    let mut dir = std::env::current_dir().unwrap_or_default();
-    loop {
-        if dir.join("pnpm-lock.yaml").exists() {
-            return "pnpm".to_string();
-        }
-        if dir.join("yarn.lock").exists() {
-            return "yarn".to_string();
-        }
-        if dir.join("bun.lockb").exists() || dir.join("bun.lock").exists() {
-            return "bun".to_string();
-        }
-        if dir.join("package-lock.json").exists() {
-            return "npm".to_string();
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    "npm".to_string()
-}
-
-fn format_command_output(output: &std::process::Output) -> String {
-    [&output.stdout, &output.stderr]
-        .into_iter()
-        .map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned())
-        .filter(|stream| !stream.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-enum NodeModules {
-    Pruned(tempfile::TempDir),
-    Nearest(PathBuf),
-}
-
-impl NodeModules {
-    fn path(&self) -> PathBuf {
-        match self {
-            Self::Pruned(deployed) => deployed.path().join("node_modules"),
-            Self::Nearest(path) => path.clone(),
-        }
-    }
-}
-
-fn resolve_node_modules() -> eyre::Result<NodeModules> {
-    if let Some(root) = find_pnpm_workspace_root() {
-        println!("  Detected pnpm monorepo, creating pruned node_modules...");
-        match pnpm_deploy_node_modules(&root) {
-            Ok(deployed) => return Ok(NodeModules::Pruned(deployed)),
-            Err(err) => eprintln!("  {err}\n  Falling back to nearest node_modules..."),
-        }
-    }
-
-    find_node_modules().map(NodeModules::Nearest)
-}
-
-fn pnpm_deploy_node_modules(root: &Path) -> eyre::Result<tempfile::TempDir> {
-    let pkg_name = read_package_name()?;
-    let deployed = tempfile::tempdir()?;
-
-    let output = Command::new("pnpm")
-        .args(["--filter", &pkg_name, "deploy", "--prod"])
-        .arg(deployed.path())
-        .current_dir(root)
-        .output()?;
-
-    let pruned = deployed.path().join("node_modules").join(REQUIRED_PACKAGE);
-    if output.status.success() && pruned.exists() {
-        println!("  Pruned node_modules ready");
-        return Ok(deployed);
-    }
-
-    if output.status.success() {
-        eyre::bail!("pnpm deploy succeeded but produced no `{REQUIRED_PACKAGE}` package");
-    }
-    eyre::bail!("pnpm deploy failed:\n{}", format_command_output(&output));
-}
-
-fn read_package_name() -> eyre::Result<String> {
-    read_package_json()?
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| eyre::eyre!("package.json missing 'name' field"))
-}
-
-fn find_pnpm_workspace_root() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_dir().ok()?;
-    loop {
-        if dir.join("pnpm-lock.yaml").exists() {
-            return Some(dir);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    None
-}
-
-fn find_node_modules() -> eyre::Result<std::path::PathBuf> {
-    find_node_modules_from(&std::env::current_dir()?)
-}
-
-fn find_node_modules_from(start: &Path) -> eyre::Result<std::path::PathBuf> {
-    let mut dir = start.to_path_buf();
-    loop {
-        let candidate = dir.join("node_modules");
-        if candidate.join(REQUIRED_PACKAGE).exists() {
-            return Ok(candidate);
-        }
-        if !dir.pop() {
-            break;
-        }
-    }
-    eyre::bail!(
-        "No node_modules containing `{REQUIRED_PACKAGE}` found in any ancestor of {}.\n\
-         Run a dependency install (e.g. `pnpm install`) before deploying.",
-        start.display()
-    )
-}
-
-fn resolve_local_build_envs(
-    project: Option<&ProjectConfig>,
-    env: Option<&str>,
-) -> eyre::Result<HashMap<String, String>> {
-    let project = match project {
-        Some(p) => p,
-        None => return Ok(HashMap::new()),
-    };
-    let Some(env_name) = project.env_name(env) else {
-        return Ok(HashMap::new());
-    };
-    super::config_cmd::resolve_local_envs(project, &env_name)
 }
 
 async fn maybe_sync_configs(
@@ -2068,42 +1912,66 @@ async fn maybe_sync_configs(
     super::config_cmd::sync_to_platform(config, service_id, project, &env_name, platform).await
 }
 
-async fn fetch_service_configs(config: &CliConfig, service_id: &str) -> Vec<(String, String)> {
-    let client = config.http_client();
-    let resp = match config
+#[derive(serde::Deserialize)]
+struct Listed {
+    configs: Vec<ListedConfig>,
+}
+
+#[derive(serde::Deserialize)]
+struct ListedConfig {
+    key: String,
+    value: String,
+    #[serde(default)]
+    is_secret: bool,
+}
+
+async fn platform_configs(
+    config: &CliConfig,
+    service_id: &str,
+    name: &str,
+) -> eyre::Result<Vec<web_bundle::PlatformConfig>> {
+    let unread = |why: String| {
+        eyre::eyre!(
+            "Cannot read {name}'s configs on {} ({why}): the build would be given only the \
+             values Cufflink.toml declares",
+            config.env_name.as_deref().unwrap_or(&config.api_url)
+        )
+    };
+    let response = config
         .auth_request(
-            &client,
+            &config.http_client(),
             reqwest::Method::GET,
-            &format!("{}/api/services/{}/config", config.api_url, service_id),
+            &format!("{}/api/services/{service_id}/config", config.api_url),
         )
         .send()
         .await
-    {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Vec::new(),
-    };
-
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-
-    body["configs"]
-        .as_array()
-        .map(|configs| {
-            configs
-                .iter()
-                .filter_map(|c| {
-                    let key = c["key"].as_str()?;
-                    let value = c["value"].as_str()?;
-                    Some((key.to_string(), value.to_string()))
+        .map_err(|e| unread(e.to_string()))?;
+    match response.status() {
+        reqwest::StatusCode::NOT_FOUND => Ok(Vec::new()),
+        status if !status.is_success() => {
+            let body = response.text().await.unwrap_or_default();
+            Err(unread(format!("{status}: {body}")))
+        }
+        _ => {
+            let Listed { configs } = response
+                .json()
+                .await
+                .map_err(|e| unread(format!("an answer that is not its configs: {e}")))?;
+            Ok(configs
+                .into_iter()
+                .map(|listed| match listed.is_secret {
+                    true => web_bundle::PlatformConfig::Secret { key: listed.key },
+                    false => web_bundle::PlatformConfig::Value {
+                        key: listed.key,
+                        value: listed.value,
+                    },
                 })
-                .collect()
-        })
-        .unwrap_or_default()
+                .collect())
+        }
+    }
 }
 
-fn detect_git_commit_hash() -> Option<String> {
+pub(crate) fn detect_git_commit_hash() -> Option<String> {
     Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
@@ -2319,8 +2187,8 @@ fn find_wasm_artifact() -> eyre::Result<std::path::PathBuf> {
 mod tests {
     use super::super::stub::answering;
     use super::*;
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{ExitStatus, Output};
+    use crate::web_bundle::SkippedScripts;
+    use std::collections::HashMap;
 
     const MODULE: &[u8] = b"\0asm\x01\0\0\0";
 
@@ -2463,6 +2331,7 @@ mod tests {
                 ..Default::default()
             },
             environments: HashMap::new(),
+            web: Default::default(),
             project_dir: PathBuf::new(),
         };
         assert_eq!(foreign_project(None, "loans"), None);
@@ -3209,60 +3078,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_web_deploy_runs_every_defined_check_unless_it_is_skipped() {
-        use WebCheck::{Run, Skip};
-        use WebScript::{Lint, Test, Typecheck};
-        let every = |_: &str| true;
-
-        assert_eq!(
-            web_checks(every, SkippedScripts::default()),
-            [Run(Typecheck), Run(Lint), Run(Test)]
-        );
-        assert_eq!(
-            web_checks(every, SkippedScripts::of([Test])),
-            [Run(Typecheck), Run(Lint), Skip(Test)]
-        );
-        assert_eq!(
-            web_checks(every, SkippedScripts::of([Test, Typecheck, Test])),
-            [Skip(Typecheck), Run(Lint), Skip(Test)]
-        );
-        assert_eq!(
-            web_checks(|script| script == "lint", SkippedScripts::of([Test])),
-            [Run(Lint)]
-        );
-        assert_eq!(web_checks(|_| false, SkippedScripts::default()), []);
-    }
-
-    #[test]
-    fn only_the_web_checks_can_be_skipped() {
-        use clap::ValueEnum;
-        assert_eq!(
-            WebScript::value_variants()
-                .iter()
-                .filter_map(|script| script.to_possible_value())
-                .map(|value| value.get_name().to_string())
-                .collect::<Vec<_>>(),
-            WebScript::ALL.map(WebScript::name)
-        );
-        assert!(WebScript::from_str("build", false).is_err());
-        assert_eq!(WebScript::from_str("test", false), Ok(WebScript::Test));
-    }
-
-    #[test]
-    fn a_skipped_script_is_refused_outside_a_web_app() {
-        let skipping = DeployFlags {
-            skip_scripts: SkippedScripts::of([WebScript::Lint]),
-            ..DeployFlags::default()
-        };
-        assert_eq!(
-            skipping.outside_web().expect_err("refused").to_string(),
-            "--skip-script skips a web app's checks, and this deploy is not of a web app. \
-             Deploy it without the flag"
-        );
-        assert!(DeployFlags::default().outside_web().is_ok());
-    }
-
     #[tokio::test]
     async fn a_platform_without_web_releases_is_refused_before_building() {
         let (config, asked) = answering(vec![Some((
@@ -3272,7 +3087,7 @@ mod tests {
         ))])
         .await;
 
-        let refused = deploy_web(&config, "site", None, None, None, SkippedScripts::default())
+        let refused = deploy_web(&config, None, None, None, SkippedScripts::NONE)
             .await
             .expect_err("refused");
 
@@ -3294,7 +3109,7 @@ mod tests {
         purge: false,
         plan: false,
         inactive: true,
-        skip_scripts: SkippedScripts([false; 3]),
+        skip_scripts: SkippedScripts::NONE,
     };
 
     const STAGING_ACME: Target<'static> = Target {
@@ -3932,11 +3747,10 @@ mod tests {
         .expect("a project");
         let refused = deploy_web(
             &config,
-            "site",
             Some(&project),
             None,
             Some("staging"),
-            SkippedScripts::default(),
+            SkippedScripts::NONE,
         )
         .await
         .expect_err("refused");
@@ -4256,65 +4070,5 @@ mod tests {
             &[],
         );
         assert!(admitted.is_ok());
-    }
-
-    fn install_package(node_modules: &Path, name: &str) {
-        std::fs::create_dir_all(node_modules.join(name)).unwrap();
-    }
-
-    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
-        Output {
-            status: ExitStatus::from_raw(code),
-            stdout: stdout.as_bytes().to_vec(),
-            stderr: stderr.as_bytes().to_vec(),
-        }
-    }
-
-    #[test]
-    fn find_node_modules_walks_past_hoisted_workspace_dir_to_root() {
-        let root = tempfile::tempdir().unwrap();
-        let root_nm = root.path().join("node_modules");
-        install_package(&root_nm, REQUIRED_PACKAGE);
-
-        let app = root.path().join("apps").join("portal");
-        install_package(&app.join("node_modules"), "@scope-only");
-
-        assert_eq!(find_node_modules_from(&app).unwrap(), root_nm);
-    }
-
-    #[test]
-    fn find_node_modules_uses_local_dir_when_it_has_the_runtime() {
-        let root = tempfile::tempdir().unwrap();
-        let app = root.path().join("app");
-        let app_nm = app.join("node_modules");
-        install_package(&app_nm, REQUIRED_PACKAGE);
-
-        assert_eq!(find_node_modules_from(&app).unwrap(), app_nm);
-    }
-
-    #[test]
-    fn find_node_modules_errors_when_runtime_absent() {
-        let root = tempfile::tempdir().unwrap();
-        let app = root.path().join("app");
-        install_package(&app.join("node_modules"), "other");
-
-        let err = find_node_modules_from(&app).unwrap_err().to_string();
-        assert!(err.contains(REQUIRED_PACKAGE));
-    }
-
-    #[test]
-    fn format_command_output_combines_and_trims_streams() {
-        assert_eq!(
-            format_command_output(&output(0, "  out line  \n", "err line")),
-            "out line\nerr line"
-        );
-    }
-
-    #[test]
-    fn format_command_output_skips_empty_streams() {
-        assert_eq!(
-            format_command_output(&output(0, "", "only stderr\n")),
-            "only stderr"
-        );
     }
 }

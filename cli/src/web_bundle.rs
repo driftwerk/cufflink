@@ -9,6 +9,15 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tar::{EntryType, Header};
 
+mod record;
+mod sources;
+
+pub(crate) use record::{is_archive, Record};
+pub(crate) use sources::{
+    build_values, of_sources, outside_web, App, PlatformConfig, Purpose, Sources,
+};
+pub use sources::{SkippedScripts, WebScript};
+
 pub(crate) const REQUIRED_PACKAGE: &str = "next";
 
 pub(crate) const UPLOAD_LIMIT: u64 = 250 * 1024 * 1024;
@@ -92,16 +101,30 @@ fn entry_time_of(epoch: Option<OsString>, started: SystemTime) -> eyre::Result<u
     }
 }
 
-pub(crate) fn write(roots: &Roots, mtime: u64, path: &Path) -> eyre::Result<Written> {
-    write_within(roots, mtime, UPLOAD_LIMIT, path)
+pub(crate) fn write(roots: &Roots, record: &Record, path: &Path) -> eyre::Result<Written> {
+    write_within(roots, record, UPLOAD_LIMIT, path)
 }
 
-fn write_within(roots: &Roots, mtime: u64, limit: u64, path: &Path) -> eyre::Result<Written> {
+fn write_within(
+    roots: &Roots,
+    record: &Record,
+    limit: u64,
+    path: &Path,
+) -> eyre::Result<Written> {
     roots.next_build_present()?;
-    write_whole(path, |file| pack(roots, mtime, limit, file))
+    let encoded = record.encoded()?;
+    write_whole(path, |file| pack(roots, &encoded, record.mtime, limit, file))
 }
 
-fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result<Written> {
+/// The record is the first entry, so a reader finds it in the archive's
+/// first bytes without reading the rest.
+fn pack(
+    roots: &Roots,
+    record: &[u8],
+    mtime: u64,
+    limit: u64,
+    sink: impl Write,
+) -> eyre::Result<Written> {
     let gzip = GzBuilder::new().mtime(0).write(
         Tally {
             sink,
@@ -117,6 +140,15 @@ fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result
         entries: 0,
         extracted_bytes: 0,
     };
+    let record_size = record.len() as u64;
+    packer.append(
+        Path::new(record::RECORD),
+        EntryType::Regular,
+        0o644,
+        record_size,
+        record,
+    )?;
+    packer.extracted_bytes += record_size;
     roots
         .named()
         .try_for_each(|(name, path)| packer.entry(Path::new(name), path, None))?;

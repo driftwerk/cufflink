@@ -1,6 +1,8 @@
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+
+pub(crate) const COMMIT_HASH_VARIABLE: &str = "CUFFLINK_COMMIT_HASH";
 
 #[derive(Debug, Deserialize)]
 pub struct ProjectConfig {
@@ -8,6 +10,8 @@ pub struct ProjectConfig {
     pub service: ServiceConfig,
     #[serde(default)]
     pub environments: HashMap<String, EnvironmentConfig>,
+    #[serde(default)]
+    pub web: WebConfig,
     #[serde(skip)]
     pub project_dir: PathBuf,
 }
@@ -17,6 +21,32 @@ pub struct ServiceConfig {
     pub name: Option<String>,
     pub mode: Option<String>,
     pub default_env: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebConfig {
+    pub build_env: Option<BTreeSet<String>>,
+}
+
+impl WebConfig {
+    fn refusal(&self) -> Option<String> {
+        self.build_env
+            .iter()
+            .flatten()
+            .find_map(|name| {
+                let why = if name.is_empty() {
+                    "is empty"
+                } else if name.contains(['=', '\0']) {
+                    "holds `=` or NUL, as no variable's name can"
+                } else if name == COMMIT_HASH_VARIABLE {
+                    "the CLI sets itself, to the commit each web build is of"
+                } else {
+                    return None;
+                };
+                Some(format!("[web].build_env lists {name:?}, which {why}"))
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,6 +131,7 @@ impl ProjectConfig {
             .environments
             .iter()
             .find_map(|(env, environment)| environment.handed_to_guest(env))
+            .or_else(|| config.web.refusal())
         {
             eyre::bail!("{}: {refusal}", file.display());
         }

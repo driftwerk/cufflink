@@ -1,4 +1,6 @@
 use crate::bundle::{Bundle, File};
+use crate::project_config::ProjectConfig;
+use crate::web_bundle::{self, Record, SkippedScripts, Written, UPLOAD_LIMIT};
 use std::path::Path;
 
 fn made_ready(path: &Path) -> eyre::Result<()> {
@@ -27,18 +29,93 @@ fn report(path: &Path, bundle: &Bundle, file: &File) -> Vec<String> {
     ]
 }
 
+fn web_report(path: &Path, record: &Record, written: &Written) -> Vec<String> {
+    let inherited = (!record.build_env.inherited.is_empty()).then(|| {
+        format!(
+            "  Inherited: {} (from this shell; not compared)",
+            record
+                .build_env
+                .inherited
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    });
+    std::iter::once(format!(
+        "Wrote {} ({} bytes, {}% of the {} the platform takes in one bundle)",
+        path.display(),
+        written.size,
+        written.size * 100 / UPLOAD_LIMIT,
+        UPLOAD_LIMIT
+    ))
+    .chain([
+        format!(
+            "  Service:   {} (mode: {})",
+            record.service,
+            record.mode.as_str()
+        ),
+        format!(
+            "  Commit:    {}",
+            record.commit_hash.as_deref().unwrap_or("none")
+        ),
+        format!("  Build env: {}", record.build_env.line()),
+    ])
+    .chain(inherited)
+    .chain([
+        format!("  Checks:    {}", record.checks.line()),
+        format!(
+            "  Entries:   {} (extracts to {} bytes)",
+            written.entries, written.extracted_bytes
+        ),
+        format!("  SHA-256:   {}", written.sha256),
+    ])
+    .collect()
+}
+
 const NO_COMMIT: &str = "warning: the bundle names no commit (this is not a git checkout, and \
                          no --commit-hash was given): a deploy of it reports none, and \
                          `cufflink rollback --commit` cannot find it";
 
-pub fn bundle(path: &Path, commit_hash: Option<String>) -> eyre::Result<()> {
+pub fn bundle(
+    path: &Path,
+    commit_hash: Option<String>,
+    skipped: SkippedScripts,
+    env: Option<&str>,
+) -> eyre::Result<()> {
+    let project = ProjectConfig::find_and_load()?;
+    let web = project
+        .as_ref()
+        .and_then(|project| project.service.mode.as_deref())
+        == Some("web");
+    if !web {
+        web_bundle::outside_web(skipped)?;
+    }
     made_ready(path)?;
-    let bundle = super::deploy::bundle_of_sources(commit_hash)?;
-    let file = bundle.write(path)?;
-    report(path, &bundle, &file)
-        .iter()
-        .for_each(|line| println!("{line}"));
-    if bundle.commit_hash.is_none() {
+    let commit_hash = commit_hash.or_else(super::deploy::detect_git_commit_hash);
+    let (lines, commit) = match web {
+        true => {
+            let app = web_bundle::App::read(project.as_ref(), std::env::current_dir()?)?;
+            let sources = web_bundle::Sources {
+                app: &app,
+                project: project.as_ref(),
+                env,
+                commit: commit_hash.as_deref(),
+                skipped,
+                platform: None,
+                purpose: web_bundle::Purpose::Bundle,
+            };
+            let (record, written) = web_bundle::of_sources(&sources, path)?;
+            (web_report(path, &record, &written), record.commit_hash)
+        }
+        false => {
+            let bundle = super::deploy::bundle_of_sources(commit_hash)?;
+            let file = bundle.write(path)?;
+            (report(path, &bundle, &file), bundle.commit_hash)
+        }
+    };
+    lines.iter().for_each(|line| println!("{line}"));
+    if commit.is_none() {
         eprintln!("{NO_COMMIT}");
     }
     Ok(())
