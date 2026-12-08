@@ -266,10 +266,9 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   path (section 15, corrections). Preserving links would make pnpm's
   layouts smaller, but would also change how Node resolves modules
   (`--preserve-symlinks` behaviour against real paths) for every app at
-  once; it is left out
-  (section 13). A link that leads back into a directory it is under, and a
-  link to nothing, are left out with a warning that names them (section
-  15, corrections).
+  once; it is left out (section 13). A link that leads back into a
+  directory it is under, and a link to nothing, are left out with a
+  warning that names them (section 15, corrections).
 - **Other files.** A socket, FIFO or device file is refused with its path.
 - **Writing.** The writer writes into any sink and computes the SHA-256
   and size as it writes, not by reading the archive again. A deploy from
