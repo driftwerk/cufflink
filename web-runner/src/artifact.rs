@@ -193,6 +193,79 @@ pub(crate) mod tests {
         (extract(archive, &target, caps), root)
     }
 
+    fn tree(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).expect("dir") {
+                let path = entry.expect("entry").path();
+                let name = path
+                    .strip_prefix(root)
+                    .expect("inside")
+                    .display()
+                    .to_string();
+                if path.is_dir() {
+                    found.push((name, None));
+                    pending.push(path);
+                } else {
+                    found.push((name, Some(std::fs::read(&path).expect("file"))));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_cli_bundle_with_hard_links_unpacks_to_the_tree_it_was_packed_from() {
+        let (extracted, root) = extracted(
+            include_bytes!("../tests/fixtures/web-bundle-links.tar.gz"),
+            CAPS,
+        );
+        extracted.expect("extracted");
+
+        let module = format!("lib/{}.js", "c".repeat(100));
+        let dep = "node_modules/.pnpm/dep@1.0.0/node_modules";
+        let pkg = "node_modules/.pnpm/pkg@1.0.0/node_modules";
+        let packages = [
+            format!("{dep}/pkg"),
+            format!("{pkg}/pkg"),
+            "node_modules/pkg".into(),
+        ];
+        let file = |path: String, content: &[u8]| (path, Some(content.to_vec()));
+        let mut expected: Vec<_> = [
+            ".next",
+            "node_modules",
+            "node_modules/.pnpm",
+            "node_modules/.pnpm/dep@1.0.0",
+            dep,
+            "node_modules/.pnpm/pkg@1.0.0",
+            pkg,
+            "node_modules/next",
+        ]
+        .into_iter()
+        .map(|dir| (dir.to_owned(), None))
+        .chain([format!("{dep}/dep")].map(|dir| (dir, None)))
+        .chain(packages.iter().flat_map(|package| {
+            [
+                (package.clone(), None),
+                (format!("{package}/lib"), None),
+                file(format!("{package}/{module}"), b"module.exports = 1;\n"),
+                file(format!("{package}/stored.bin"), b"stored"),
+            ]
+        }))
+        .chain([
+            file(".next/BUILD_ID".into(), b"build-1"),
+            file(format!("{dep}/dep/index.js"), b"require('pkg');\n"),
+            file("node_modules/next/package.json".into(), b"{}"),
+            file("package.json".into(), br#"{"name":"site"}"#),
+        ])
+        .collect();
+        expected.sort();
+
+        assert_eq!(tree(&root.path().join("app")), expected);
+    }
+
     #[test]
     fn paths_resolve_inside_or_not() {
         for inside in ["a/b", "./a", "a/../b", "a/b/../../c"] {

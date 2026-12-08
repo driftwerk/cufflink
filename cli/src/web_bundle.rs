@@ -1,10 +1,11 @@
 use crate::bundle::write_whole;
 use flate2::{write::GzEncoder, Compression, GzBuilder};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tar::{EntryType, Header};
@@ -136,6 +137,7 @@ fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result
         mtime,
         entries: 0,
         extracted_bytes: 0,
+        packed: HashMap::new(),
     };
     roots
         .record
@@ -167,6 +169,7 @@ struct Packer<W: Write> {
     mtime: u64,
     entries: u64,
     extracted_bytes: u64,
+    packed: HashMap<(u64, u64), PathBuf>,
 }
 
 struct Ancestor<'a> {
@@ -254,12 +257,18 @@ impl<W: Write> Packer<W> {
     }
 
     fn file(&mut self, name: &Path, source: &Path, metadata: &fs::Metadata) -> eyre::Result<()> {
-        let size = metadata.len();
         let mode = if metadata.permissions().mode() & 0o111 == 0 {
             0o644
         } else {
             0o755
         };
+        let inode = (metadata.dev(), metadata.ino());
+        if let Some(first) = self.packed.get(&inode).cloned() {
+            let mut header = self.header(EntryType::Link, mode, 0);
+            let appended = self.tar.append_link(&mut header, name, first);
+            return self.counted(name, appended);
+        }
+        let size = metadata.len();
         let file = fs::File::open(source).map_err(|e| failed(name, e))?;
         self.append(
             name,
@@ -269,6 +278,7 @@ impl<W: Write> Packer<W> {
             Exactly(file.take(size)),
         )?;
         self.extracted_bytes += size;
+        self.packed.insert(inode, name.to_path_buf());
         Ok(())
     }
 
@@ -280,6 +290,12 @@ impl<W: Write> Packer<W> {
         size: u64,
         data: impl Read,
     ) -> eyre::Result<()> {
+        let mut header = self.header(kind, mode, size);
+        let appended = self.tar.append_data(&mut header, name, data);
+        self.counted(name, appended)
+    }
+
+    fn header(&self, kind: EntryType, mode: u32, size: u64) -> Header {
         let mut header = Header::new_gnu();
         header.set_entry_type(kind);
         header.set_mode(mode);
@@ -287,9 +303,11 @@ impl<W: Write> Packer<W> {
         header.set_uid(0);
         header.set_gid(0);
         header.set_mtime(self.mtime);
-        self.tar
-            .append_data(&mut header, name, data)
-            .map_err(|e| failed(name, e))?;
+        header
+    }
+
+    fn counted(&mut self, name: &Path, appended: io::Result<()>) -> eyre::Result<()> {
+        appended.map_err(|e| failed(name, e))?;
         self.entries += 1;
         Ok(())
     }
@@ -382,6 +400,7 @@ mod tests {
     struct Entry {
         path: String,
         directory: bool,
+        link: Option<String>,
         mode: u32,
         owner: (u64, u64, Vec<u8>, Vec<u8>),
         mtime: u64,
@@ -426,6 +445,16 @@ mod tests {
         fs::create_dir_all(app.join("node_modules/.bin")).expect("dir");
         symlink("../next/dist/bin/next", app.join("node_modules/.bin/next")).expect("link");
         symlink("../../shared/linked", app.join("node_modules/linked")).expect("link");
+        [
+            (long_file(), "node_modules/pkg/same.js"),
+            (".next/cache/webpack/x".to_owned(), "public/cached.txt"),
+            (
+                "node_modules/.cache/y".to_owned(),
+                "node_modules/pkg/cached.js",
+            ),
+        ]
+        .into_iter()
+        .for_each(|(first, again)| fs::hard_link(app.join(first), app.join(again)).expect("link"));
         let roots = Roots::of_app(&app, app.join("node_modules"));
         (dir, roots)
     }
@@ -447,6 +476,10 @@ mod tests {
                         .trim_end_matches('/')
                         .to_owned(),
                     directory: header.entry_type().is_dir(),
+                    link: entry
+                        .link_name()
+                        .expect("link")
+                        .map(|link| link.to_string_lossy().into_owned()),
                     mode: header.mode().expect("mode"),
                     owner: (
                         header.uid().expect("uid"),
@@ -518,6 +551,14 @@ mod tests {
         let host = entries(&host_tar(&roots));
 
         let normalised = |entries: &[Entry]| {
+            let content = |entry: &Entry| match &entry.link {
+                Some(target) => entries
+                    .iter()
+                    .find(|first| first.path == *target)
+                    .map(|first| first.content.clone())
+                    .expect("a link to an earlier entry"),
+                None => entry.content.clone(),
+            };
             let mut kept: Vec<_> = entries
                 .iter()
                 .filter(|entry| !entry.path.starts_with("node_modules/.cache"))
@@ -526,7 +567,7 @@ mod tests {
                         entry.path.clone(),
                         entry.directory,
                         entry.mode & 0o100 != 0,
-                        entry.content.clone(),
+                        content(entry),
                     )
                 })
                 .collect();
@@ -583,8 +624,11 @@ mod tests {
                 "node_modules/pkg",
                 "node_modules/pkg/cache",
                 "node_modules/pkg/cache/z",
+                "node_modules/pkg/cached.js",
+                "node_modules/pkg/same.js",
                 "package.json",
                 "public",
+                "public/cached.txt",
                 "public/favicon.ico",
                 "public/private.txt",
             ]
@@ -605,6 +649,149 @@ mod tests {
                 entry.path
             );
         });
+    }
+
+    fn package_file() -> String {
+        format!("lib/{}.js", "c".repeat(100))
+    }
+
+    fn pnpm_app(stored: &[u8]) -> (TempDir, Roots) {
+        let dir = tempfile::tempdir().expect("dir");
+        let app = dir.path().join("site");
+        let pkg = app.join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        put(&app, ".next/BUILD_ID", b"build-1", 0o644);
+        put(&app, "package.json", br#"{"name":"site"}"#, 0o644);
+        put(&app, "node_modules/next/package.json", b"{}", 0o644);
+        put(
+            &app,
+            "node_modules/.pnpm/dep@1.0.0/node_modules/dep/index.js",
+            b"require('pkg');\n",
+            0o644,
+        );
+        put(&pkg, &package_file(), b"module.exports = 1;\n", 0o644);
+        put(dir.path(), "store/stored.bin", stored, 0o644);
+        fs::hard_link(dir.path().join("store/stored.bin"), pkg.join("stored.bin")).expect("link");
+        symlink(
+            "../../pkg@1.0.0/node_modules/pkg",
+            app.join("node_modules/.pnpm/dep@1.0.0/node_modules/pkg"),
+        )
+        .expect("link");
+        symlink(
+            ".pnpm/pkg@1.0.0/node_modules/pkg",
+            app.join("node_modules/pkg"),
+        )
+        .expect("link");
+        let roots = Roots::of_app(&app, app.join("node_modules"));
+        (dir, roots)
+    }
+
+    #[test]
+    fn every_link_points_at_an_earlier_file_and_never_at_a_left_out_path() {
+        [app(), pnpm_app(b"stored")]
+            .into_iter()
+            .for_each(|(_dir, roots)| {
+                let entries = entries(&packed(&roots));
+                let links = entries.iter().enumerate().filter_map(|(at, entry)| {
+                    entry.link.as_ref().map(|target| (at, &entry.path, target))
+                });
+                links.clone().for_each(|(at, path, target)| {
+                    let first = entries[..at]
+                        .iter()
+                        .find(|first| first.path == *target)
+                        .unwrap_or_else(|| panic!("{path} links to {target}, which comes later"));
+                    assert!(first.link.is_none() && !first.directory, "{path}");
+                    assert!(
+                        !EXCLUDED.iter().any(|excluded| target.starts_with(excluded)),
+                        "{path} links to {target}"
+                    );
+                });
+                assert!(links.count() > 0);
+            });
+
+        let (_dir, roots) = app();
+        let entries = entries(&packed(&roots));
+        ["public/cached.txt", "node_modules/pkg/cached.js"]
+            .into_iter()
+            .for_each(|path| {
+                let entry = entries.iter().find(|entry| entry.path == path).expect(path);
+                assert_eq!(
+                    (entry.link.as_deref(), entry.content.as_slice()),
+                    (None, &b"cached"[..]),
+                    "{path} shares its inode with a left-out cache, so it is stored whole"
+                );
+            });
+    }
+
+    #[test]
+    fn a_file_reached_through_a_link_and_its_own_path_is_stored_once() {
+        let (_dir, roots) = app();
+        let archive = packed(&roots);
+        let links: Vec<_> = entries(&archive)
+            .into_iter()
+            .filter_map(|entry| entry.link.map(|target| (entry.path, target, entry.content)))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                (
+                    "node_modules/next/dist/bin/next".to_owned(),
+                    "node_modules/.bin/next".to_owned(),
+                    Vec::new()
+                ),
+                (
+                    "node_modules/pkg/same.js".to_owned(),
+                    long_file(),
+                    Vec::new()
+                ),
+            ],
+            "a link stores no bytes, and a target over 100 bytes is kept whole"
+        );
+
+        let unpacked = tempfile::tempdir().expect("dir");
+        tar::Archive::new(GzDecoder::new(archive.as_slice()))
+            .unpack(unpacked.path())
+            .expect("unpacked");
+        [
+            ("node_modules/next/dist/bin/next", &b"#!/bin/sh\n"[..]),
+            ("node_modules/.bin/next", b"#!/bin/sh\n"),
+            ("node_modules/pkg/same.js", b"chunk"),
+            (long_file().as_str(), b"chunk"),
+        ]
+        .into_iter()
+        .for_each(|(path, content)| {
+            assert_eq!(fs::read(unpacked.path().join(path)).expect(path), content);
+        });
+    }
+
+    #[test]
+    fn a_store_linked_package_reached_by_three_paths_is_packed_once() {
+        let stored: Vec<u8> =
+            std::iter::successors(Some(Sha256::digest(b"store").to_vec()), |digest| {
+                Some(Sha256::digest(digest).to_vec())
+            })
+            .take(16384)
+            .flatten()
+            .collect();
+        let (_dir, roots) = pnpm_app(&stored);
+        let (_out, _, written) = written(&roots);
+
+        let once = stored.len() as u64;
+        assert!(
+            (once..once + once / 4).contains(&written.size),
+            "{} bytes packed for {once} bytes stored once",
+            written.size
+        );
+        assert!((once..once + 1024).contains(&written.extracted_bytes));
+    }
+
+    #[test]
+    fn the_runners_fixture_is_what_the_writer_packs() {
+        let (_dir, roots) = pnpm_app(b"stored");
+        assert_eq!(
+            packed(&roots),
+            include_bytes!("../../web-runner/tests/fixtures/web-bundle-links.tar.gz"),
+            "web-runner/tests/fixtures/web-bundle-links.tar.gz is unpacked by the runner's tests"
+        );
     }
 
     #[test]

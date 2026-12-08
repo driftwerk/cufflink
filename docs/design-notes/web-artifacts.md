@@ -258,9 +258,8 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   `SOURCE_DATE_EPOCH` gives a pipeline identical bytes from identical trees.
 - **Compression.** `GzBuilder::new().mtime(0)`, no file name, the default
   level, as `bundle.rs` writes a WASM bundle.
-- **Links.** Every symbolic link is followed, as `tar h` does today, so the
-  archive holds only directories and regular files and the runner's link
-  rules never fire on a bundle the CLI wrote. Preserving links would make
+- **Links.** Every symbolic link is followed, as `tar h` does today. A file
+  reached again is a hard link to its first path (section 15, correction). Preserving links would make
   pnpm's layouts smaller, but would also change how Node resolves modules
   (`--preserve-symlinks` behaviour against real paths) for every app at
   once; it is left out (section 13). A link that leads back into a
@@ -1121,3 +1120,25 @@ fall back to parts. The maintainer accepted these amendments:
 | D5 | The record's `toolchain` adds `os` and `arch` | A bundle's native modules run only on the platform they were built for, so a reader needs to see where it was built |
 | D6 | `--skip-script` with `--bundle` is a usage error (exit 2) for every bundle, a WASM bundle's included, whose refusal exited 1 | A bundle's checks ran or were skipped when it was built, and it records which |
 | D7 | Deferred: the platform half (`web_bundles`: the record read at upload, the `HEAD` lookup, the manifest check at release, `bundle` in the listing) | #61 needs none of it: content storage, the skip of a bundle the app already runs and `"stored": "present"` exist since v0.38.0, so a CLI-only release needs no platform rollout. Its migration would also need a number past `V10` |
+
+**Correction to section 2.2, accepted.** `tar h` does not hold only
+directories and regular files. Both GNU tar and bsdtar store a second path
+to an inode they have already written, with more than one link, as a hard
+link member, and `h` makes a path reached through a symbolic link such a
+path. In pnpm's isolated layout, whose packages are hard links into its
+store and are reached through symbolic links from every package that
+depends on them, the host's tar therefore stored each package's bytes
+once. A writer that stored every path whole would pack a package once per
+path, and could take a bundle past the 250 MiB upload limit. So the writer
+keys every regular file on its device and inode, and a file reached again
+is a hard link entry to the first path it was packed at, with no bytes:
+
+- on every repeat, not only for a file with more than one link, so a
+  package a store cloned rather than linked is packed once too, and the
+  archive does not depend on which the file system did;
+- the target always comes earlier in the archive, since it is the path
+  the file was packed at, and is never a left-out path: a cache is never
+  descended into, so a file that shares its inode with one is stored whole;
+- a target over 100 bytes is written with the GNU long-link record;
+- the runner already unpacks a hard link whose target stays inside the
+  app, and counts it as no bytes against `WEB_ARTIFACT_MAX_BYTES`.
