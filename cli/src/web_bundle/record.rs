@@ -1,9 +1,11 @@
 use super::sources::WebScript;
+use super::{not_a_next_build, BUILD_ID};
 use cufflink_types::ServiceMode;
 use flate2::bufread::GzDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
+use std::path::Path;
 
 const FORMAT: u32 = 1;
 
@@ -186,6 +188,25 @@ impl Checks {
 }
 
 impl Record {
+    /// The build-time values, the inherited names (said to come from
+    /// `shell`) and the checks, one line each, as a build or deploy prints
+    /// them.
+    pub(crate) fn lines(&self, shell: &str) -> Vec<String> {
+        let inherited = (!self.build_env.inherited.is_empty()).then(|| {
+            format!(
+                "  Inherited: {} (from {shell}; not compared)",
+                listed(&self.build_env.inherited.iter().collect::<Vec<_>>())
+            )
+        });
+        std::iter::once(format!("  Build env: {}", self.build_env.line()))
+            .chain(inherited)
+            .chain(std::iter::once(format!(
+                "  Checks:    {}",
+                self.checks.line()
+            )))
+            .collect()
+    }
+
     pub(crate) fn encoded(&self) -> eyre::Result<Vec<u8>> {
         let json = serde_json::to_vec(&Numbered {
             web_bundle: FORMAT,
@@ -249,9 +270,18 @@ impl Record {
                 .ok_or_else(|| eyre::eyre!("it holds no entry"))?
                 .map_err(unwhole)?;
             let record = recorded(first)?;
-            entries
-                .try_for_each(|entry| entry.and_then(|mut entry| drained(&mut entry)))
-                .map_err(unwhole)?;
+            let built = entries.try_fold(false, |built, entry| {
+                let mut entry = entry.map_err(unwhole)?;
+                let path = entry.path().map_err(unwhole)?.into_owned();
+                if path == Path::new(RECORD) {
+                    eyre::bail!("it holds {RECORD} twice");
+                }
+                drained(&mut entry).map_err(unwhole)?;
+                Ok(built || path == Path::new(BUILD_ID))
+            })?;
+            if !built {
+                return Err(not_a_next_build(BUILD_ID));
+            }
             record
         };
         drained(&mut gzip).map_err(unwhole)?;
@@ -279,7 +309,7 @@ fn drained(reader: &mut impl Read) -> io::Result<()> {
 }
 
 fn recorded(mut entry: tar::Entry<'_, impl Read>) -> eyre::Result<Record> {
-    if entry.path().map_err(unwhole)? != std::path::Path::new(RECORD) {
+    if entry.path().map_err(unwhole)? != Path::new(RECORD) {
         eyre::bail!("its first entry is not {RECORD}");
     }
     if entry.size() > RECORD_LIMIT {
@@ -411,6 +441,30 @@ mod tests {
     }
 
     #[test]
+    fn a_web_bundle_without_a_next_build_or_with_a_second_record_is_refused() {
+        let json = record("site", "staging", &[]).encoded().expect("json");
+        let read = |entries: &[(&str, &[u8])]| Record::of_archive(&archive(entries));
+        assert_eq!(
+            read(&[(RECORD, &json), (".next/server/page.js", b"page")])
+                .expect_err("no build")
+                .to_string(),
+            ".next/BUILD_ID is missing, and the runner starts only a Next.js build"
+        );
+        assert_eq!(
+            read(&[(RECORD, &json), (".next/BUILD_ID", b"1"), (RECORD, &json)])
+                .expect_err("two records")
+                .to_string(),
+            format!("it holds {RECORD} twice")
+        );
+        assert!(read(&[
+            (RECORD, &json),
+            ("public/x", b"x"),
+            (".next/BUILD_ID", b"1")
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn a_web_bundle_that_is_truncated_or_has_trailing_bytes_is_refused() {
         let dir = tempfile::tempdir().expect("dir");
         let (path, _) = testing::bundle(dir.path(), &record("site", "staging", &[]));
@@ -533,6 +587,23 @@ mod tests {
             "typecheck, lint passed; test skipped (--skip-script test)"
         );
         assert_eq!(Checks::default().line(), "none defined");
+
+        let mut said = record("site", "staging", &[("NEXT_PUBLIC_API_URL", "a")]);
+        said.checks = checks.clone();
+        assert_eq!(
+            said.lines("this shell"),
+            [
+                format!("  Build env: {}", said.build_env.line()),
+                "  Checks:    typecheck, lint passed; test skipped (--skip-script test)"
+                    .to_string(),
+            ]
+        );
+        said.build_env.inherited =
+            BTreeSet::from(["NEXT_PUBLIC_DEBUG".to_string(), "NEXT_PUBLIC_A".to_string()]);
+        assert_eq!(
+            said.lines("the build's shell")[1],
+            "  Inherited: NEXT_PUBLIC_A, NEXT_PUBLIC_DEBUG (from the build's shell; not compared)"
+        );
         assert_eq!(
             serde_json::to_value(&checks).expect("json"),
             json!({"ran": ["typecheck", "lint"], "skipped": ["test"]})

@@ -167,6 +167,12 @@ case "$1 $2" in
 esac
 "#,
         );
+        let linting = root.join("linting");
+        std::fs::create_dir_all(&linting).expect("directory");
+        executable(
+            &linting.join("pnpm"),
+            "#!/bin/sh\n[ \"$1 $2\" = \"run lint\" ] && { echo '1 problem' >&2; exit 1; }\nexit 3\n",
+        );
         std::fs::create_dir_all(self.built().parent().expect("parent")).expect("directory");
         let manifest = common::wasm_manifest(SERVICE, &[("echo", "/echo")]);
         std::fs::write(root.join("manifest.json"), manifest.to_string()).expect("manifest");
@@ -642,6 +648,22 @@ async fn cf8_a_web_bundle_is_refused_where_its_build_time_values_differ() {
     assert_eq!(world.service_named("site").await, None, "nothing was sent");
     assert_eq!(world.service_id().await, None);
     world.no_build_ran();
+}
+
+#[tokio::test]
+async fn cf8_a_web_deploy_whose_check_fails_sends_nothing() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    let failed = world
+        .run(&world.web_app(), "linting", &["deploy"])
+        .failed("a deploy whose lint fails");
+    assert!(failed.contains("Linting failed:\n1 problem"), "{failed}");
+    assert_eq!(
+        world.service_named("site").await,
+        None,
+        "nothing is reserved, and no config is synced"
+    );
 }
 
 #[tokio::test]

@@ -1590,20 +1590,33 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     values is warned of, and its name, never its value, is recorded.
   - **`cufflink build` takes `--skip-script`**, as `deploy` does, and the
     record says which checks ran and which were skipped.
-  - **A deploy from source checks after it reserves.** It reserves the
-    app and syncs its configs, then runs `typecheck`, `lint` and `test`,
-    builds and packs. A failing check on a new app now leaves it reserved,
-    with its configs, and no release; before, nothing was sent.
+  - **A deploy from source runs its checks first.** `typecheck`, `lint`
+    and `test` run before the platform is asked anything, `/api/version`
+    included; before, they ran after it. A failing check still reserves
+    nothing and syncs no config.
   - **A deploy from source reads the platform's configs or stops.** A read
     that fails is no longer a build with only the local values, and a
     secret, answered as `***`, is no longer handed to the build.
   - **`--skip-script` with `--bundle` is a usage error** (exit 2, from
     clap) for a bundle of either kind; a WASM bundle's exited 1 before.
-  - **`--plan` is refused for a web app** (exit 1, before anything is
-    sent), from source or from a bundle: a web app has no schema to plan,
-    and the deploy used to release it.
-  - A failed build or config sync inside a web deploy says its own words,
-    then `; nothing was released`; the `the build failed;` prefix is gone.
+  - **`--plan`, `--allow-destructive`, `--accept-drift` and `--purge` are
+    refused for a web app** (exit 1, before anything is sent), from source
+    or from a bundle: a web app has no schema, `--plan` used to release
+    it, and the others were ignored. A script that passes them to every
+    deploy passes them to its services alone.
+  - **`deploy --bundle` refuses a file above the platform's 250 MiB body
+    limit before reading it**, for a bundle of either kind.
+  - **`build --bundle` refuses a path under what the archive packs**
+    (`.next`, `node_modules`, `public` or `package.json`), before any check
+    runs.
+  - **A web bundle without `.next/BUILD_ID`, or with its record twice, is
+    refused** by `deploy --bundle` before anything is sent.
+  - A failed build or config sync inside a web deploy says `nothing was
+    released` and the version that still runs, then its own words; the
+    `the build failed;` prefix is gone.
+  - A web bundle's SHA-256 depends on the CLI version and the toolchain the
+    record names, so after a CLI upgrade the first deploy of an unchanged
+    tree releases a new version rather than skipping.
   - A web bundle cannot be deployed by a CLI before v0.43.0 (`it is not a
     bundle`).
 

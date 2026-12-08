@@ -1,6 +1,6 @@
 use crate::digest::sha256_hex;
 use crate::web_bundle::{is_archive, Record};
-use cufflink_types::ServiceMode;
+use cufflink_types::{ServiceMode, ARTIFACT_BODY_LIMIT};
 use flate2::{bufread::GzDecoder, Compression, GzBuilder};
 use serde::{Deserialize, Serialize};
 use std::io::{Read as _, Write};
@@ -64,7 +64,11 @@ pub(crate) fn write_whole<T>(
     let partial = partial(path);
     std::fs::File::create(&partial)
         .map_err(eyre::Report::from)
-        .and_then(|mut file| write(&mut file))
+        .and_then(|mut file| {
+            let written = write(&mut file)?;
+            file.sync_all()?;
+            Ok(written)
+        })
         .and_then(|written| {
             std::fs::rename(&partial, path)
                 .map(|()| written)
@@ -161,9 +165,26 @@ impl Read {
     }
 }
 
+fn within_the_limit(path: &Path) -> eyre::Result<Vec<u8>> {
+    let limit = ARTIFACT_BODY_LIMIT as u64;
+    let too_large = |size: u64| {
+        eyre::eyre!("it is {size} bytes, larger than the {limit} the platform takes in one bundle")
+    };
+    let file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(too_large(size));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    match bytes.len() as u64 {
+        read if read > limit => Err(too_large(read)),
+        _ => Ok(bytes),
+    }
+}
+
 pub(crate) fn read(path: &Path) -> eyre::Result<Read> {
-    std::fs::read(path)
-        .map_err(eyre::Report::from)
+    within_the_limit(path)
         .and_then(Read::of)
         .map_err(|why| refused(path, why))
 }
@@ -405,6 +426,25 @@ mod tests {
             .to_string()
             .starts_with(&format!("Cannot write the bundle {}: ", nowhere.display())));
         assert!(!nowhere.exists());
+    }
+
+    #[test]
+    fn a_file_above_the_platforms_limit_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("large.bundle");
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(ARTIFACT_BODY_LIMIT as u64 + 1))
+            .expect("a sparse file");
+        assert_eq!(
+            read(&path).expect_err("too large").to_string(),
+            format!(
+                "Cannot deploy the bundle {}: it is {} bytes, larger than the {} the platform \
+                 takes in one bundle",
+                path.display(),
+                ARTIFACT_BODY_LIMIT + 1,
+                ARTIFACT_BODY_LIMIT
+            )
+        );
     }
 
     #[test]

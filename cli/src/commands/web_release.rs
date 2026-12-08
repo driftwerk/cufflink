@@ -17,13 +17,28 @@ fn unrouted(status: StatusCode) -> &'static str {
     }
 }
 
-pub(crate) fn require_web_releases(platform: &PlatformVersion) -> eyre::Result<()> {
+/// Where a web deploy's bundle comes from: built from the app's sources,
+/// or a bundle file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Sources,
+    Bundle,
+}
+
+pub(crate) fn require_web_releases(platform: &PlatformVersion, origin: Origin) -> eyre::Result<()> {
+    let advice = match origin {
+        Origin::Sources => "Upgrade the platform, or deploy with a CLI older than v0.38.0",
+        Origin::Bundle => {
+            "Upgrade the platform, or deploy the app from its sources with a CLI older than \
+             v0.38.0, since none reads a bundle"
+        }
+    };
     if platform.offers(WEB_RELEASES) {
         Ok(())
     } else {
         eyre::bail!(
             "platform {} cannot release a web app with its bundle (needs {WEB_RELEASES}). \
-             Upgrade the platform, or deploy with a CLI older than v0.38.0",
+             {advice}",
             platform.label()
         )
     }
@@ -716,7 +731,7 @@ impl WebApp<'_> {
         let reserved = self.reserve().await?;
         let bundle = bundle(&reserved.service_id)
             .await
-            .map_err(|failed| eyre::eyre!("{failed:#}; {}", reserved.unreleased(self.name)))?;
+            .map_err(|failed| failed.wrap_err(reserved.unreleased(self.name)))?;
         self.say(format!(
             "  Bundle {}: {} bytes ({:.1} MB)",
             short(&bundle.sha256),
@@ -1008,10 +1023,37 @@ mod tests {
         let failed = format!("{:#}", ended.expect_err("the build failed"));
         assert_eq!(
             failed,
-            "Build failed:\nType error; nothing was released; site still runs v7 (bundle \
-             3f3f3f3f3f3f)"
+            "nothing was released; site still runs v7 (bundle 3f3f3f3f3f3f): Build failed:\n\
+             Type error"
         );
         assert_eq!(asked.requests(), [RESERVE, STATUS]);
+    }
+
+    #[derive(Debug)]
+    struct Typed;
+
+    impl std::fmt::Display for Typed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a typed failure")
+        }
+    }
+
+    impl std::error::Error for Typed {}
+
+    #[tokio::test]
+    async fn a_failed_bundle_keeps_its_error_under_what_was_released() {
+        let (ended, _, _) = deployed(
+            vec![reserved(), running(1, None)],
+            Err(eyre::Report::new(Typed)),
+        )
+        .await;
+
+        let failed = ended.expect_err("the bundle failed");
+        assert!(failed.downcast_ref::<Typed>().is_some(), "{failed:?}");
+        assert_eq!(
+            format!("{failed:#}"),
+            "nothing was released: a typed failure"
+        );
     }
 
     #[tokio::test]
@@ -1023,7 +1065,7 @@ mod tests {
         .await;
 
         let failed = format!("{:#}", ended.expect_err("the build failed"));
-        assert_eq!(failed, "Build failed; nothing was released");
+        assert_eq!(failed, "nothing was released: Build failed");
         assert_eq!(asked.count(), 2);
     }
 
@@ -1966,13 +2008,24 @@ mod tests {
             platform_version: Some("0.37.1".into()),
             supports: supports.iter().map(|s| s.to_string()).collect(),
         };
-        assert!(require_web_releases(&platform(&["db_v2", WEB_RELEASES])).is_ok());
+        for origin in [Origin::Sources, Origin::Bundle] {
+            assert!(require_web_releases(&platform(&["db_v2", WEB_RELEASES]), origin).is_ok());
+        }
         assert_eq!(
-            require_web_releases(&platform(&["db_v2"]))
+            require_web_releases(&platform(&["db_v2"]), Origin::Sources)
                 .expect_err("refused")
                 .to_string(),
             "platform v0.37.1 cannot release a web app with its bundle (needs web_releases). \
              Upgrade the platform, or deploy with a CLI older than v0.38.0"
+        );
+        assert_eq!(
+            require_web_releases(&platform(&["db_v2"]), Origin::Bundle)
+                .expect_err("refused")
+                .to_string(),
+            "platform v0.37.1 cannot release a web app with its bundle (needs web_releases). \
+             Upgrade the platform, or deploy the app from its sources with a CLI older than \
+             v0.38.0, since none reads a bundle",
+            "no CLI before v0.38.0 reads a bundle"
         );
     }
 

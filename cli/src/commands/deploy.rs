@@ -296,12 +296,29 @@ impl DeployFlags {
 
     fn admits_web(&self) -> eyre::Result<()> {
         self.admits(&ServiceMode::Web)?;
-        eyre::ensure!(
-            !self.plan,
-            "--plan prints what a deploy would do to a service's schema, and a web app has none. \
-             Deploy it without the flag"
-        );
-        Ok(())
+        [
+            (
+                self.plan,
+                "--plan prints what a deploy would do to a service's schema",
+            ),
+            (
+                self.allow_destructive,
+                "--allow-destructive lets a deploy drop a service's tables and columns",
+            ),
+            (
+                self.accept_drift,
+                "--accept-drift leaves what a service's database contradicts as it is",
+            ),
+            (
+                self.purge,
+                "--purge drops the tables and columns a deploy removes from a service's schema",
+            ),
+        ]
+        .into_iter()
+        .find_map(|(set, what)| set.then_some(what))
+        .map_or(Ok(()), |what| {
+            eyre::bail!("{what}, and a web app has none. Deploy it without the flag")
+        })
     }
 
     fn write(&self, request: &mut serde_json::Value) {
@@ -353,15 +370,13 @@ pub async fn run_with(
 
     if mode == "web" {
         flags.admits_web()?;
-        deploy_web(
-            &config,
-            project.as_ref(),
-            commit_hash.as_deref(),
-            env,
-            flags.skip_scripts,
-            std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
-        )
-        .await
+        let sources = WebSources {
+            dir: std::env::current_dir()?,
+            commit_hash: commit_hash.as_deref(),
+            skipped: flags.skip_scripts,
+            source_date_epoch: std::env::var_os(web_bundle::SOURCE_DATE_EPOCH),
+        };
+        deploy_web(&config, project.as_ref(), env, sources).await
     } else {
         web_bundle::outside_web(flags.skip_scripts)?;
         let target = Target::of(&config, env, tenant_override, CliConfig::has_platform_key());
@@ -424,36 +439,16 @@ fn web_bundle_lines(
     file: &crate::bundle::File,
     given: Option<&str>,
 ) -> Vec<String> {
-    let inherited = (!record.build_env.inherited.is_empty()).then(|| {
-        format!(
-            "  Inherited: {} (from the build's shell; not compared)",
-            record
-                .build_env
-                .inherited
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    });
-    std::iter::once(deploying_line(
-        &record.service,
-        &record.mode,
-        path,
-        &record.cli_version,
-    ))
-    .chain([
+    [
+        deploying_line(&record.service, &record.mode, path, &record.cli_version),
         format!(
             "  Commit:    {}",
             said_commit(given, record.commit_hash.as_deref())
         ),
-        format!("  Build env: {}", record.build_env.line()),
-    ])
-    .chain(inherited)
-    .chain([
-        format!("  Checks:    {}", record.checks.line()),
-        format!("  SHA-256:   {}", file.sha256),
-    ])
+    ]
+    .into_iter()
+    .chain(record.lines("the build's shell"))
+    .chain(std::iter::once(format!("  SHA-256:   {}", file.sha256)))
     .collect()
 }
 
@@ -542,9 +537,11 @@ async fn deploy_web_bundle(
         file,
     } = bundle;
     let refused = |why| crate::bundle::refused(path, why);
+    flags.admits_web()?;
     if let Some(foreign) = foreign_project(project, &record.service) {
         return Err(refused(foreign));
     }
+    keeps_no_web_role(project, env)?;
     web_bundle_lines(path, &record, &file, given)
         .iter()
         .for_each(|line| println!("{line}"));
@@ -554,9 +551,8 @@ async fn deploy_web_bundle(
     if let Some(mismatch) = record.build_env.mismatch(&target) {
         return Err(refused(mismatch.refusal(target.environment.as_deref())));
     }
-    flags.admits_web()?;
 
-    let to = WebDestination::reached(config, project, env).await?;
+    let to = WebDestination::reached(config, project, env, web_release::Origin::Bundle).await?;
     let request = deploy_request(
         &record.manifest,
         &DeployFlags::default(),
@@ -1783,18 +1779,23 @@ struct WebDestination<'a> {
     env: Option<&'a str>,
 }
 
+fn keeps_no_web_role(project: Option<&ProjectConfig>, env: Option<&str>) -> eyre::Result<()> {
+    match project.and_then(|project| project.declaration(env)) {
+        Some((env, _)) => eyre::bail!(keeps_no_role(&env, &ServiceMode::Web)),
+        None => Ok(()),
+    }
+}
+
 impl<'a> WebDestination<'a> {
     async fn reached(
         config: &'a CliConfig,
         project: Option<&'a ProjectConfig>,
         env: Option<&'a str>,
+        origin: web_release::Origin,
     ) -> eyre::Result<Self> {
-        if let Some((env, _)) = project.and_then(|project| project.declaration(env)) {
-            eyre::bail!(keeps_no_role(&env, &ServiceMode::Web));
-        }
         let client = config.http_client();
         let platform = verify_platform_version(config, &client).await?;
-        web_release::require_web_releases(&platform)?;
+        web_release::require_web_releases(&platform, origin)?;
         Ok(Self {
             config,
             client,
@@ -1832,18 +1833,45 @@ impl<'a> WebDestination<'a> {
     }
 }
 
+struct WebSources<'a> {
+    dir: PathBuf,
+    commit_hash: Option<&'a str>,
+    skipped: web_bundle::SkippedScripts,
+    source_date_epoch: Option<std::ffi::OsString>,
+}
+
+/// A deploy from source runs everything it can without the platform, the
+/// app's checks included, before it asks the platform anything.
 async fn deploy_web(
     config: &CliConfig,
     project: Option<&ProjectConfig>,
-    commit_hash: Option<&str>,
     env: Option<&str>,
-    skipped: web_bundle::SkippedScripts,
-    source_date_epoch: Option<std::ffi::OsString>,
+    sources: WebSources<'_>,
 ) -> eyre::Result<()> {
-    let to = WebDestination::reached(config, project, env).await?;
+    let WebSources {
+        dir,
+        commit_hash,
+        skipped,
+        source_date_epoch,
+    } = sources;
+    keeps_no_web_role(project, env)?;
     let mtime = web_bundle::entry_time(source_date_epoch, SystemTime::now())?;
-    let app = web_bundle::App::read(project, std::env::current_dir()?)?;
+    let app = web_bundle::App::read(project, dir)?;
+    deploy_web_app(config, project, env, &app, commit_hash, skipped, mtime).await
+}
+
+async fn deploy_web_app(
+    config: &CliConfig,
+    project: Option<&ProjectConfig>,
+    env: Option<&str>,
+    app: &web_bundle::App,
+    commit_hash: Option<&str>,
+    skipped: web_bundle::SkippedScripts,
+    mtime: u64,
+) -> eyre::Result<()> {
     println!("Deploying web app: {}", app.service());
+    let checks = app.checked(skipped)?;
+    let to = WebDestination::reached(config, project, env, web_release::Origin::Sources).await?;
     let request = deploy_request(
         &app.manifest(),
         &DeployFlags::default(),
@@ -1856,26 +1884,22 @@ async fn deploy_web(
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("bundle.tar.gz");
         let sources = web_bundle::Sources {
-            app: &app,
-            project,
-            env,
+            app,
             commit: commit_hash,
-            skipped,
-            platform: Some(&platform),
+            values: web_bundle::build_values(project, env, Some(&platform))?,
+            checks,
             purpose: web_bundle::Purpose::Release,
             mtime,
         };
-        let (record, written) = web_bundle::of_sources(&sources, &path)?;
-        [
-            format!("  Build env: {}", record.build_env.line()),
-            format!("  Checks:    {}", record.checks.line()),
-            format!(
+        let (record, written) = web_bundle::of_sources(sources, &path)?;
+        record
+            .lines("this shell")
+            .into_iter()
+            .chain(std::iter::once(format!(
                 "  Packed {} entries ({} bytes extracted) into {} bytes",
                 written.entries, written.extracted_bytes, written.size
-            ),
-        ]
-        .iter()
-        .for_each(|line| println!("{line}"));
+            )))
+            .for_each(|line| println!("{line}"));
         Ok(web_release::Bundle::hashed(
             std::fs::read(&path)?,
             written.sha256,
@@ -3095,24 +3119,94 @@ mod tests {
         }
     }
 
+    struct CheckedApp {
+        dir: tempfile::TempDir,
+        project: ProjectConfig,
+    }
+
+    impl CheckedApp {
+        const PROJECT: &str = "[service]\nname = \"site\"\nmode = \"web\"\n";
+
+        fn with(check: &str) -> Self {
+            let dir = tempfile::tempdir().expect("dir");
+            std::fs::write(
+                dir.path().join("package.json"),
+                r#"{"name":"site","version":"1.4.0","scripts":{"lint":"next lint"}}"#,
+            )
+            .expect("package.json");
+            let program = dir.path().join("package-manager");
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/ran\"\n{check}\n"),
+            )
+            .expect("program");
+            std::fs::set_permissions(
+                &program,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .expect("mode");
+            let project = ProjectConfig::parsed(Self::PROJECT, dir.path()).expect("a project");
+            Self { dir, project }
+        }
+
+        fn app(&self) -> web_bundle::App {
+            web_bundle::App::read(Some(&self.project), self.dir.path().to_path_buf())
+                .expect("an app")
+                .run_by(&self.dir.path().join("package-manager"))
+        }
+
+        fn ran(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("ran")).unwrap_or_default()
+        }
+
+        async fn deployed(&self, config: &CliConfig) -> eyre::Result<()> {
+            deploy_web_app(
+                config,
+                Some(&self.project),
+                None,
+                &self.app(),
+                None,
+                SkippedScripts::NONE,
+                web_bundle::testing::MTIME,
+            )
+            .await
+        }
+    }
+
     #[tokio::test]
-    async fn a_platform_without_web_releases_is_refused_before_building() {
+    async fn a_failing_check_stops_a_web_deploy_before_anything_is_sent() {
+        let (config, asked) = answering(Vec::new()).await;
+        let checked = CheckedApp::with("echo '1 problem' >&2; exit 1");
+
+        let refused = checked.deployed(&config).await.expect_err("refused");
+
+        assert_eq!(refused.to_string(), "Linting failed:\n1 problem");
+        assert_eq!(checked.ran(), "run lint\n");
+        assert_eq!(
+            asked.count(),
+            0,
+            "no version asked, nothing reserved, no config synced"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_platform_without_web_releases_is_refused_after_the_checks_and_before_building() {
         let (config, asked) = answering(vec![Some((
             200,
             serde_json::json!({"api_version": 1, "platform_version": "0.37.1",
                                "supports": ["db_v2"]}),
         ))])
         .await;
+        let checked = CheckedApp::with("exit 0");
 
-        let refused = deploy_web(&config, None, None, None, SkippedScripts::NONE, None)
-            .await
-            .expect_err("refused");
+        let refused = checked.deployed(&config).await.expect_err("refused");
 
         assert_eq!(
             refused.to_string(),
             "platform v0.37.1 cannot release a web app with its bundle (needs web_releases). \
              Upgrade the platform, or deploy with a CLI older than v0.38.0"
         );
+        assert_eq!(checked.ran(), "run lint\n", "the checks ran first");
         assert_eq!(
             asked.requests(),
             ["GET /api/version"],
@@ -3120,35 +3214,28 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_malformed_source_date_epoch_is_refused_before_anything_is_reserved() {
-        let (config, asked) = answering(vec![Some((
-            200,
-            serde_json::json!({"api_version": 1, "platform_version": "0.42.0",
-                               "supports": ["web_releases"]}),
-        ))])
-        .await;
+    fn unchecked(source_date_epoch: Option<&str>) -> WebSources<'static> {
+        WebSources {
+            dir: PathBuf::from("/nowhere"),
+            commit_hash: None,
+            skipped: SkippedScripts::NONE,
+            source_date_epoch: source_date_epoch.map(Into::into),
+        }
+    }
 
-        let refused = deploy_web(
-            &config,
-            None,
-            None,
-            None,
-            SkippedScripts::NONE,
-            Some("soon".into()),
-        )
-        .await
-        .expect_err("refused");
+    #[tokio::test]
+    async fn a_malformed_source_date_epoch_is_refused_before_anything_is_asked() {
+        let (config, asked) = answering(Vec::new()).await;
+
+        let refused = deploy_web(&config, None, None, unchecked(Some("soon")))
+            .await
+            .expect_err("refused");
 
         assert_eq!(
             refused.to_string(),
             "SOURCE_DATE_EPOCH is \"soon\", and it must be a non-negative whole number of seconds"
         );
-        assert_eq!(
-            asked.requests(),
-            ["GET /api/version"],
-            "nothing is reserved"
-        );
+        assert_eq!(asked.count(), 0);
     }
 
     const QUIET: DeployFlags = DeployFlags {
@@ -3970,7 +4057,8 @@ mod tests {
         assert_eq!(
             ended.expect_err("no web releases").to_string(),
             "platform v0.42.0 cannot release a web app with its bundle (needs web_releases). \
-             Upgrade the platform, or deploy with a CLI older than v0.38.0",
+             Upgrade the platform, or deploy the app from its sources with a CLI older than \
+             v0.38.0, since none reads a bundle",
             "past the comparison, refused by the platform's features alone"
         );
         assert_eq!(
@@ -4033,7 +4121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_web_bundle_deploy_refuses_inactive_and_plan() {
+    async fn a_web_bundle_deploy_refuses_inactive_and_the_schema_flags() {
         let built = staging_bundle();
         for (flags, refusal) in [
             (
@@ -4051,6 +4139,30 @@ mod tests {
                 "--plan prints what a deploy would do to a service's schema, and a web app has \
                  none. Deploy it without the flag",
             ),
+            (
+                DeployFlags {
+                    allow_destructive: true,
+                    ..DeployFlags::default()
+                },
+                "--allow-destructive lets a deploy drop a service's tables and columns, and a web \
+                 app has none. Deploy it without the flag",
+            ),
+            (
+                DeployFlags {
+                    accept_drift: true,
+                    ..DeployFlags::default()
+                },
+                "--accept-drift leaves what a service's database contradicts as it is, and a web \
+                 app has none. Deploy it without the flag",
+            ),
+            (
+                DeployFlags {
+                    purge: true,
+                    ..DeployFlags::default()
+                },
+                "--purge drops the tables and columns a deploy removes from a service's schema, \
+                 and a web app has none. Deploy it without the flag",
+            ),
         ] {
             let (ended, asked) = deployed_bundle(
                 &built,
@@ -4063,6 +4175,20 @@ mod tests {
             let refused = ended.expect_err("refused").to_string();
             assert!(refused.contains(refusal), "{refused}");
             assert_eq!(asked.count(), 0);
+
+            let (ended, _) = deployed_bundle(
+                &built,
+                &site_project(SITE_STAGING),
+                "production",
+                flags,
+                Vec::new(),
+            )
+            .await;
+            let refused = ended.expect_err("refused").to_string();
+            assert!(
+                refused.contains(refusal),
+                "the flag is refused before the build-time values are compared: {refused}"
+            );
         }
     }
 
@@ -4131,16 +4257,9 @@ mod tests {
             Path::new("/nowhere"),
         )
         .expect("a project");
-        let refused = deploy_web(
-            &config,
-            Some(&project),
-            None,
-            Some("staging"),
-            SkippedScripts::NONE,
-            None,
-        )
-        .await
-        .expect_err("refused");
+        let refused = deploy_web(&config, Some(&project), Some("staging"), unchecked(None))
+            .await
+            .expect_err("refused");
         assert_eq!(
             refused.to_string(),
             "[environments.staging.db_role] is for a service whose code runs on the platform; \

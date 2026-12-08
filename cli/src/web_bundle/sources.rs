@@ -243,6 +243,7 @@ pub(crate) struct App {
     dir: PathBuf,
     service: String,
     package: serde_json::Value,
+    program: String,
 }
 
 impl App {
@@ -254,11 +255,21 @@ impl App {
             .map_err(|_| eyre::eyre!("package.json not found in {}", dir.display()))?;
         let package = serde_json::from_str(&package)
             .map_err(|e| eyre::eyre!("Failed to parse package.json: {e}"))?;
+        let program = package_manager(&dir);
         Ok(Self {
             dir,
             service,
             package,
+            program,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_by(self, program: &Path) -> Self {
+        Self {
+            program: program.display().to_string(),
+            ..self
+        }
     }
 
     pub(crate) fn service(&self) -> &str {
@@ -280,20 +291,28 @@ impl App {
             .ok_or_else(|| eyre::eyre!("package.json missing 'name' field"))
     }
 
+    /// Refuses a bundle path under what the archive packs from the app's
+    /// own directory, before anything is checked or built.
+    pub(crate) fn packs_none_of(&self, path: &Path) -> eyre::Result<()> {
+        Roots::of_app(&self.dir, self.dir.join("node_modules")).outside(path)
+    }
+
     fn defines(&self, script: &str) -> bool {
         self.package["scripts"]
             .as_object()
             .is_some_and(|scripts| scripts.contains_key(script))
     }
 
-    fn checked(&self, program: &str, skipped: SkippedScripts) -> eyre::Result<Checks> {
+    /// Runs the app's checks, or says which are skipped. Nothing here
+    /// asks the platform anything.
+    pub(crate) fn checked(&self, skipped: SkippedScripts) -> eyre::Result<Checks> {
         web_checks(|script| self.defines(script), skipped)
             .into_iter()
             .try_fold(Checks::default(), |mut checks, check| {
                 match check {
                     WebCheck::Run(script) => {
                         println!("{}...", script.label());
-                        let output = Command::new(program)
+                        let output = Command::new(&self.program)
                             .args(["run", script.name()])
                             .current_dir(&self.dir)
                             .output()?;
@@ -326,7 +345,7 @@ pub(crate) enum Purpose {
 }
 
 impl Purpose {
-    fn refused(self, path: &Path, why: impl std::fmt::Display) -> eyre::Report {
+    pub(crate) fn refused(self, path: &Path, why: impl std::fmt::Display) -> eyre::Report {
         match self {
             Self::Bundle => eyre::eyre!("Cannot build the bundle {}: {why}", path.display()),
             Self::Release => eyre::eyre!("Cannot pack the bundle: {why}"),
@@ -336,39 +355,32 @@ impl Purpose {
 
 pub(crate) struct Sources<'a> {
     pub app: &'a App,
-    pub project: Option<&'a ProjectConfig>,
-    pub env: Option<&'a str>,
     pub commit: Option<&'a str>,
-    pub skipped: SkippedScripts,
-    pub platform: Option<&'a [PlatformConfig]>,
+    pub values: BuildValues,
+    pub checks: Checks,
     pub purpose: Purpose,
     pub mtime: u64,
 }
 
-/// Runs the checks, builds the app with its build-time values and writes
-/// its bundle to `path`.
-pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Record, Written)> {
+/// Builds the app, whose checks have run, with its build-time values and
+/// writes its bundle to `path`.
+pub(crate) fn of_sources(sources: Sources<'_>, path: &Path) -> eyre::Result<(Record, Written)> {
     let Sources {
         app,
-        project,
-        env,
         commit,
-        skipped,
-        platform,
+        values,
+        checks,
         purpose,
         mtime,
-    } = *sources;
-    let values = build_values(project, env, platform)?;
+    } = sources;
     let inherited = inherited(std::env::vars_os(), &values.values);
     inherited
         .iter()
         .for_each(|name| eprintln!("{}", inherited_warning(name)));
-    let program = package_manager(&app.dir);
-    let checks = app.checked(&program, skipped)?;
     in_its_workspace(&app.dir)?;
 
     println!("Building Next.js app...");
-    let output = built_command(&program, &app.dir, &values.values, commit).output()?;
+    let output = built_command(&app.program, &app.dir, &values.values, commit).output()?;
     if !output.status.success() {
         eyre::bail!("Build failed:\n{}", output_of(&output));
     }
@@ -386,10 +398,12 @@ pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Re
         node_modules: resolved.kind(),
         build_env: values.build_env(inherited),
         checks,
-        toolchain: toolchain(&app.dir, program, &resolved.path()),
+        toolchain: toolchain(&app.dir, app.program.clone(), &resolved.path()),
     };
-    let written = Roots::of_app(&app.dir, resolved.path())
-        .recording(&record)
+    let roots = Roots::of_app(&app.dir, resolved.path());
+    let written = roots
+        .outside(path)
+        .and_then(|()| roots.recording(&record))
         .and_then(|roots| write_whole(path, |file| pack(&roots, mtime, file)))
         .map_err(|why| purpose.refused(path, why))?;
     written

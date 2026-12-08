@@ -32,18 +32,6 @@ fn report(path: &Path, bundle: &Bundle, file: &File) -> Vec<String> {
 }
 
 fn web_report(path: &Path, record: &Record, written: &Written) -> Vec<String> {
-    let inherited = (!record.build_env.inherited.is_empty()).then(|| {
-        format!(
-            "  Inherited: {} (from this shell; not compared)",
-            record
-                .build_env
-                .inherited
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    });
     std::iter::once(format!(
         "Wrote {} ({} bytes, {}% of the {} the platform takes in one bundle)",
         path.display(),
@@ -61,11 +49,9 @@ fn web_report(path: &Path, record: &Record, written: &Written) -> Vec<String> {
             "  Commit:    {}",
             record.commit_hash.as_deref().unwrap_or("none")
         ),
-        format!("  Build env: {}", record.build_env.line()),
     ])
-    .chain(inherited)
+    .chain(record.lines("this shell"))
     .chain([
-        format!("  Checks:    {}", record.checks.line()),
         format!(
             "  Entries:   {} (extracts to {} bytes)",
             written.entries, written.extracted_bytes
@@ -93,7 +79,6 @@ pub fn bundle(
     if !web {
         web_bundle::outside_web(skipped)?;
     }
-    made_ready(path)?;
     let commit_hash = commit_hash.or_else(super::deploy::detect_git_commit_hash);
     let (lines, commit) = match web {
         true => {
@@ -102,20 +87,23 @@ pub fn bundle(
                 SystemTime::now(),
             )?;
             let app = web_bundle::App::read(project.as_ref(), std::env::current_dir()?)?;
+            app.packs_none_of(path)
+                .map_err(|why| web_bundle::Purpose::Bundle.refused(path, why))?;
+            made_ready(path)?;
+            let values = web_bundle::build_values(project.as_ref(), env, None)?;
             let sources = web_bundle::Sources {
                 app: &app,
-                project: project.as_ref(),
-                env,
                 commit: commit_hash.as_deref(),
-                skipped,
-                platform: None,
+                values,
+                checks: app.checked(skipped)?,
                 purpose: web_bundle::Purpose::Bundle,
                 mtime,
             };
-            let (record, written) = web_bundle::of_sources(&sources, path)?;
+            let (record, written) = web_bundle::of_sources(sources, path)?;
             (web_report(path, &record, &written), record.commit_hash)
         }
         false => {
+            made_ready(path)?;
             let bundle = super::deploy::bundle_of_sources(commit_hash)?;
             let file = bundle.write(path)?;
             (report(path, &bundle, &file), bundle.commit_hash)

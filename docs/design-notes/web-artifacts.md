@@ -1068,8 +1068,9 @@ gains the key's row. `docs/versions.md` gains:
 
 - Preserving symbolic links in bundles, which would shrink pnpm layouts.
 - `--skip-checks` for `cufflink workspace deploy` and `deploy-package`.
-- `--plan`, `--allow-destructive` and the other flags web deploys ignore
-  today; they stay ignored.
+- `--plan`, `--allow-destructive`, `--accept-drift` and `--purge` for a
+  web app. A web app has no schema, so a web deploy refuses them rather
+  than ignoring them.
 - Signing bundles. The hash names the bytes; who built them is the deploy
   key's to say.
 - Deploying a bundle the platform holds by its hash alone, without the
