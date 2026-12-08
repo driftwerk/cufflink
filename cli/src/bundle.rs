@@ -64,7 +64,11 @@ pub(crate) fn write_whole<T>(
     std::fs::File::create(&partial)
         .map_err(eyre::Report::from)
         .and_then(|mut file| write(&mut file))
-        .and_then(|written| Ok(std::fs::rename(&partial, path).map(|()| written)?))
+        .and_then(|written| {
+            std::fs::rename(&partial, path)
+                .map(|()| written)
+                .map_err(Into::into)
+        })
         .inspect_err(|_| {
             let _ = std::fs::remove_file(&partial);
         })

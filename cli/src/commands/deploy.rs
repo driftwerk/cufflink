@@ -1847,6 +1847,10 @@ fn packed_app(app: &Path, node_modules: PathBuf, mtime: u64) -> eyre::Result<Vec
     let path = dir.path().join("bundle.tar.gz");
     let written = web_bundle::write(&web_bundle::Roots::of_app(app, node_modules), mtime, &path)
         .map_err(|e| eyre::eyre!("Cannot pack the bundle: {e}"))?;
+    written
+        .left_out
+        .iter()
+        .for_each(|left_out| eprintln!("  warning: {left_out}"));
     println!(
         "  Packed {} entries ({} bytes extracted) into {} bytes, SHA-256 {}",
         written.entries, written.extracted_bytes, written.size, written.sha256
