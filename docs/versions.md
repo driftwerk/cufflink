@@ -641,6 +641,12 @@ Rolling a platform back from v0.42.0 to v0.41.3:
 | Manifests that name `observability.claims` | Nothing must be done first: v0.41.3 drops the key it does not know and records no claims. Redeploy such a service once the platform is back, if it was deployed or had its module re-uploaded on v0.41.3, which stores the version without the key |
 | The database | Nothing: v0.42.0 has no migration |
 
+Rolling a platform back from v0.43.0 to v0.42.0 needs nothing undone:
+v0.43.0 changes only the CLI, and neither its platform nor its web runner
+has a migration. A web bundle built by a v0.43.0 CLI is deployed only by a
+CLI of v0.43.0 or newer ([CLI, SDK and platform
+together](#cli-sdk-and-platform-together)).
+
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
 and v0.40.5 receives that upload whole again before it writes it, holding
@@ -1621,6 +1627,35 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     bundle`).
 
   The platform and the web runner are unchanged.
+
+**Security.**
+
+- The lockfile takes serde_json 1.0.157, patched for RUSTSEC-2026-0649
+  and RUSTSEC-2026-0650. Under 0649, deserializing a `RawValue` from a
+  `serde_json::Map` that holds untrusted data could yield content that is
+  not a single valid JSON value. Under 0650, parsing a `Value` from
+  untrusted input could exhaust the stack through a crafted `RawValue`,
+  bypassing the 128-level nesting limit.
+
+**Dependencies.**
+
+- The images are built on the current `rust:1.100.1-slim-bookworm`,
+  `ubuntu:26.04` and `node:26.14.0-slim` digests, and `docker-compose.yml`
+  pins the current digests of its images.
+
+Crates: a minor release for the new CLI features, so the crate set moves
+minor as it did at v0.42.0. cufflink-cli 0.34.0, which packs web bundles
+itself and gains `build --bundle` for web apps; cufflink-types 0.27.0,
+which gains `ARTIFACT_BODY_LIMIT`, with cufflink-migrate,
+cufflink-pgcodec, cufflink-sdk-macros and cufflink at 0.27.0 beside it;
+cufflink-fn 0.43.0, cufflink-native 0.15.0 and cufflink-sql-parse 0.7.0,
+unchanged but exposing cufflink-types items in their public API;
+cufflink-nats 0.9.17 and cufflink-model 0.1.19, unchanged. `cufflink init`
+scaffolds `cufflink = "0.27"` and `cufflink-fn = "0.43"`.
+
+Rolling a platform back from v0.43.0 to v0.42.0 needs nothing undone: the
+platform has no migration and reads the same values
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.42.0
 

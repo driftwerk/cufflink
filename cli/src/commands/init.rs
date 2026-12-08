@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::Path;
 
-const SDK_VERSION: &str = "0.26";
-const FN_VERSION: &str = "0.42";
+const SDK_VERSION: &str = "0.27";
+const FN_VERSION: &str = "0.43";
 
 pub async fn run(
     name: &str,
