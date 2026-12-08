@@ -1,5 +1,6 @@
 use super::record::{BuildEnv, Checks, NodeModules, Record, Toolchain};
-use super::{entry_time, write, Roots, Written, REQUIRED_PACKAGE};
+use super::{entry_time, pack, Roots, Written, REQUIRED_PACKAGE};
+use crate::bundle::write_whole;
 use crate::commands::config_cmd::{self, Selection};
 use crate::project_config::{ProjectConfig, COMMIT_HASH_VARIABLE};
 use cufflink_types::ServiceMode;
@@ -373,7 +374,8 @@ pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Re
     }
     println!("  Build complete");
 
-    let resolved = resolved_node_modules(app, purpose).map_err(|why| purpose.refused(path, why))?;
+    let resolved = resolved_node_modules(app, purpose, || Command::new("pnpm"))
+        .map_err(|why| purpose.refused(path, why))?;
     let record = Record {
         service: app.service.clone(),
         mode: ServiceMode::Web,
@@ -388,7 +390,7 @@ pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Re
     };
     let written = Roots::of_app(&app.dir, resolved.path())
         .recording(&record)
-        .and_then(|roots| write(&roots, mtime, path))
+        .and_then(|roots| write_whole(path, |file| pack(&roots, mtime, file)))
         .map_err(|why| purpose.refused(path, why))?;
     written
         .left_out
@@ -490,13 +492,17 @@ impl Resolved {
     }
 }
 
-fn resolved_node_modules(app: &App, purpose: Purpose) -> eyre::Result<Resolved> {
+fn resolved_node_modules(
+    app: &App,
+    purpose: Purpose,
+    pnpm: impl FnOnce() -> Command,
+) -> eyre::Result<Resolved> {
     let Some(root) = pnpm_workspace_root(&app.dir) else {
         return nearest_node_modules(&app.dir).map(Resolved::Nearest);
     };
     println!("  Detected pnpm monorepo, creating pruned node_modules...");
     let name = app.package_name()?;
-    match (pruned_node_modules(root, name), purpose) {
+    match (pruned_node_modules(pnpm, root, name), purpose) {
         (Ok(deployed), _) => Ok(Resolved::Pruned(deployed)),
         (Err(why), Purpose::Bundle) => eyre::bail!(
             "`pnpm --filter {name} deploy --prod` failed, and a bundle is built only from a \
@@ -513,9 +519,13 @@ fn resolved_node_modules(app: &App, purpose: Purpose) -> eyre::Result<Resolved> 
     }
 }
 
-fn pruned_node_modules(root: &Path, name: &str) -> eyre::Result<tempfile::TempDir> {
+fn pruned_node_modules(
+    pnpm: impl FnOnce() -> Command,
+    root: &Path,
+    name: &str,
+) -> eyre::Result<tempfile::TempDir> {
     let deployed = tempfile::tempdir()?;
-    let output = Command::new("pnpm")
+    let output = pnpm()
         .args(["--filter", name, "deploy", "--prod"])
         .arg(deployed.path())
         .current_dir(root)
@@ -815,6 +825,110 @@ mod tests {
             .expect_err("no next")
             .to_string()
             .contains(REQUIRED_PACKAGE));
+    }
+
+    fn workspace_app() -> (tempfile::TempDir, App) {
+        let workspace = tempfile::tempdir().expect("dir");
+        std::fs::write(workspace.path().join("pnpm-lock.yaml"), "").expect("lock");
+        install_package(&workspace.path().join("node_modules"), REQUIRED_PACKAGE);
+        let dir = super::super::testing::app(&workspace.path().join("apps"));
+        std::fs::remove_dir_all(dir.join("node_modules")).expect("removed");
+        let (_project_dir, project) = project("");
+        let app = App::read(Some(&project), dir).expect("an app");
+        (workspace, app)
+    }
+
+    fn fake_pnpm(dir: &Path, script: &str) -> impl FnOnce() -> Command {
+        let path = dir.join("pnpm.sh");
+        std::fs::write(&path, script).expect("script");
+        move || {
+            let mut sh = Command::new("sh");
+            sh.arg(path);
+            sh
+        }
+    }
+
+    const PRUNING_PNPM: &str = r#"[ "$1 $2 $3 $4" = "--filter site deploy --prod" ] || exit 3
+mkdir -p "$5/node_modules/next" && echo pruned > "$5/node_modules/next/package.json"
+"#;
+
+    #[test]
+    fn a_pruned_node_modules_lives_until_the_app_is_packed_and_goes_with_it() {
+        let (workspace, app) = workspace_app();
+        let resolved = resolved_node_modules(
+            &app,
+            Purpose::Bundle,
+            fake_pnpm(workspace.path(), PRUNING_PNPM),
+        )
+        .expect("pruned");
+        let pruned = resolved.path();
+        assert_eq!(resolved.kind(), NodeModules::Pruned);
+
+        let mut archive = Vec::new();
+        super::super::pack(&Roots::of_app(&app.dir, resolved.path()), 1, &mut archive)
+            .expect("packed");
+        let content = tar::Archive::new(flate2::read::GzDecoder::new(archive.as_slice()))
+            .entries()
+            .expect("entries")
+            .map(|entry| entry.expect("entry"))
+            .find(|entry| {
+                entry.path().expect("path").as_ref() == Path::new("node_modules/next/package.json")
+            })
+            .map(|mut entry| {
+                let mut content = String::new();
+                std::io::Read::read_to_string(&mut entry, &mut content).expect("content");
+                content
+            });
+        assert_eq!(
+            content.as_deref(),
+            Some("pruned\n"),
+            "the pruned node_modules, not the workspace's"
+        );
+
+        assert!(pruned.exists());
+        drop(resolved);
+        assert!(!pruned.exists(), "the pruned copy goes with its owner");
+    }
+
+    #[test]
+    fn a_failed_pnpm_deploy_refuses_a_bundle_and_falls_back_for_a_release() {
+        let (workspace, app) = workspace_app();
+        let refused = resolved_node_modules(
+            &app,
+            Purpose::Bundle,
+            fake_pnpm(workspace.path(), "echo broken >&2; exit 1\n"),
+        )
+        .err()
+        .expect("refused")
+        .to_string();
+        assert!(
+            refused.starts_with(
+                "`pnpm --filter site deploy --prod` failed, and a bundle is built only from a \
+                 pruned node_modules"
+            ) && refused.ends_with(": broken"),
+            "{refused}"
+        );
+
+        let resolved = resolved_node_modules(
+            &app,
+            Purpose::Release,
+            fake_pnpm(workspace.path(), "exit 1\n"),
+        )
+        .expect("the nearest");
+        assert_eq!(resolved.kind(), NodeModules::Nearest);
+        assert_eq!(resolved.path(), workspace.path().join("node_modules"));
+    }
+
+    #[test]
+    fn outside_a_pnpm_workspace_the_nearest_node_modules_is_used_without_pnpm() {
+        let (workspace, app) = workspace_app();
+        std::fs::remove_file(workspace.path().join("pnpm-lock.yaml")).expect("removed");
+        let resolved = resolved_node_modules(&app, Purpose::Bundle, || {
+            panic!("pnpm is not run outside a workspace")
+        })
+        .expect("the nearest");
+        assert_eq!(resolved.kind(), NodeModules::Nearest);
+        assert_eq!(resolved.path(), workspace.path().join("node_modules"));
     }
 
     #[test]

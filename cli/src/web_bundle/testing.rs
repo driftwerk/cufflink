@@ -1,5 +1,6 @@
 use super::record::{BuildEnv, Checks, NodeModules, Record, Toolchain};
-use super::{write, Roots, Written};
+use super::{pack, Roots, Written};
+use crate::bundle::write_whole;
 use cufflink_types::ServiceMode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -61,7 +62,7 @@ pub(crate) fn bundle(dir: &Path, record: &Record) -> (PathBuf, Written) {
     let path = dir.join("site.bundle");
     let written = Roots::of_app(&app, app.join("node_modules"))
         .recording(record)
-        .and_then(|roots| write(&roots, record.mtime, &path))
+        .and_then(|roots| write_whole(&path, |file| pack(&roots, record.mtime, file)))
         .expect("written");
     (path, written)
 }
