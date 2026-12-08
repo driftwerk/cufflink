@@ -1536,6 +1536,11 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   - **Modes** are `0755` for directories and executable files and `0644`
     for every other file, rather than each file's own;
   - **owners** are 0 with no names, and **every entry carries one time**;
+  - a file reached again, through a symbolic link or a hard link, is a
+    hard link to the first path it was packed at, as the host's tar did
+    for a file with more than one link; the writer does it for every
+    repeat, so a file one store cloned rather than linked is packed once
+    too;
   - **`node_modules/.cache`** is left out, as `.next/cache` already was.
     Nothing reads either at run time;
   - a link that loops back to an ancestor, a link that leads nowhere, a

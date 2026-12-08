@@ -1072,9 +1072,13 @@ steps, and only the last one changes what runs:
      before the build), otherwise the time the build started. It is not
      zero, because `next start` serves `public/` with ETags made of a
      file's size and time;
-   - symbolic links followed, so the archive holds only directories and
-     regular files. A link to an ancestor of itself, a link that leads
-     nowhere, a socket, a FIFO and a device are refused with their path;
+   - symbolic links followed, so the archive holds directories, regular
+     files and hard links. A file reached again, through another symbolic
+     link or another hard link to it, is stored as a hard link to the first
+     path it was packed at, so a package that a store links into many
+     places is packed once. A link to an ancestor of itself, a link that
+     leads nowhere, a socket, a FIFO and a device are refused with their
+     path;
    - `.next/cache` and `node_modules/.cache` left out;
    - a tree without `.next/BUILD_ID` or `node_modules/next` refused before
      anything is packed, and an archive above the platform's 250 MiB limit
