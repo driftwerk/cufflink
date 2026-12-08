@@ -1262,17 +1262,19 @@ steps, and only the last one changes what runs:
      files and hard links. A file reached again, through another symbolic
      link or another hard link to it, is stored as a hard link to the first
      path it was packed at, so a package that a store links into many
-     places is packed once. A link to an ancestor of itself, a link that
-     leads nowhere, a socket, a FIFO and a device are refused with their
-     path;
-   - `.next/cache` and `node_modules/.cache` left out;
+     places is packed once. A link to an ancestor of itself and a link that
+     leads nowhere are left out, with a warning naming each; a socket, a
+     FIFO and a device are refused with their path;
+   - every `.next/cache` and `node_modules/.cache`, at any depth, left out;
    - a tree without `.next/BUILD_ID` or `node_modules/next` refused before
      anything is packed, and an archive above the platform's 250 MiB limit
      refused while it is packed.
 
-   One tree packed with one time, one record and one CLI version gives the
-   same bytes, so the same SHA-256, on every host: `cufflink build
-   --bundle` of a tree packs what a deploy from source of it uploads.
+   One tree with the same links on disk, packed with one time, one record
+   and one CLI version, gives the same bytes, so the same SHA-256: `cufflink
+   build --bundle` of a tree packs what a deploy from source of it uploads.
+   Hard links are part of that: a store that hard-links identical files on
+   one file system and clones them on another gives two archives.
 5. It uploads the bundle by its SHA-256, unless the running version
    already records that bundle. It sends the bundle in one request first,
    which the platform receives whole, hashes and stores once. On a

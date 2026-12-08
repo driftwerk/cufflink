@@ -22,3 +22,7 @@ pub mod sql_parse;
 pub mod wasm_features;
 
 pub use manifest::*;
+
+/// The largest request body the platform reads, and so the largest web
+/// bundle it stores, whether uploaded whole or assembled from parts.
+pub const ARTIFACT_BODY_LIMIT: usize = 250 * 1024 * 1024;

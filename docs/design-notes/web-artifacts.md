@@ -1,11 +1,12 @@
 # Web bundles: build once, deploy the bytes, and say when the checks were skipped
 
-Accepted 2026-11-09, as amended in section 15 (D1 to D7). #61 and #67
-are implemented for v0.43.0 as amended in section 15; #66 shipped as
-`--skip-script` in v0.38.1; the platform's record (`web_bundles`) and the
-`deploy_checks` policy are deferred (D4, D7). Covers issues #61 (build once and deploy the artifact), #66 (an
-opt-in flag to skip the in-deploy checks) and #67 (leave `.next/cache` out of
-the artifact). Section 14 holds the questions for the maintainer, each with
+Accepted 2026-11-09, as amended in section 15 (D1 to D7 and the
+corrections after them). #61 and #67 are implemented for v0.43.0 as
+amended in section 15; #66 shipped as `--skip-script` in v0.38.1; the
+platform's record (`web_bundles`) and the `deploy_checks` policy are
+deferred (D4, D7). Covers issues #61 (build once and deploy the artifact),
+#66 (an opt-in flag to skip the in-deploy checks) and #67 (leave
+`.next/cache` out of the artifact). Section 14 holds the questions for the maintainer, each with
 a proposed default. It builds on the web deploy lifecycle design
 (`docs/design-notes/web-deploy-lifecycle.md`, #62, #63, #64), proposed in
 parallel, which owns storage, registration and rollback; section 8 says
@@ -258,13 +259,14 @@ already uses to read it, by a new module `cli/src/web_bundle.rs`. The host's
   `SOURCE_DATE_EPOCH` gives a pipeline identical bytes from identical trees.
 - **Compression.** `GzBuilder::new().mtime(0)`, no file name, the default
   level, as `bundle.rs` writes a WASM bundle.
-- **Links.** Every symbolic link is followed, as `tar h` does today. A file
-  reached again is a hard link to its first path (section 15, correction). Preserving links would make
-  pnpm's layouts smaller, but would also change how Node resolves modules
-  (`--preserve-symlinks` behaviour against real paths) for every app at
-  once; it is left out (section 13). A link that leads back into a
-  directory it is under is refused: `node_modules/x links to an ancestor of
-  itself`. A link to nothing is refused with its path.
+- **Links.** Every symbolic link is followed, as `tar h` does today. A
+  file reached again is a hard link to its first path (section 15,
+  corrections). Preserving links would make pnpm's layouts smaller, but
+  would also change how Node resolves modules (`--preserve-symlinks`
+  behaviour against real paths) for every app at once; it is left out
+  (section 13). A link that leads back into a directory it is under, and a
+  link to nothing, are left out with a warning that names them (section
+  15, corrections).
 - **Other files.** A socket, FIFO or device file is refused with its path.
 - **Writing.** The archive is written to `<file>.<pid>.partial` beside the
   destination and renamed into place, as `bundle.rs` does, so a failed build
@@ -287,19 +289,20 @@ runner sets for itself; the runner's refusal names its setting
 
 The roots are those of today's archive: `.next`, `node_modules`,
 `package.json` and, when there is one, `public`. Paths are excluded by one
-constant, anchored at the archive's root:
+constant, matched as the last components of a path at any depth (section
+15, corrections):
 
 ```rust
-pub(crate) const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
+const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
 
 fn excluded(path: &Path) -> bool {
-    EXCLUDED.iter().any(|excluded| path == Path::new(excluded))
+    EXCLUDED.iter().any(|excluded| path.ends_with(excluded))
 }
 ```
 
 An excluded directory is not descended into. The rule is the writer's own,
-so it holds on every host, and anchoring keeps it from touching a package
-that ships a directory called `cache` deeper in `node_modules`.
+so it holds on every host, and matching whole components keeps it from
+touching a package that ships a directory called `cache`.
 `.next/cache` holds the build's incremental and image caches, which `next
 start` rebuilds as needed. `node_modules/.cache` holds bundler plugins'
 caches, which nothing reads at run time. `.next/trace`, the build's trace
@@ -1134,11 +1137,35 @@ keys every regular file on its device and inode, and a file reached again
 is a hard link entry to the first path it was packed at, with no bytes:
 
 - on every repeat, not only for a file with more than one link, so a
-  package a store cloned rather than linked is packed once too, and the
-  archive does not depend on which the file system did;
+  file reached through several symbolic links is packed once whether its
+  store cloned or linked it;
 - the target always comes earlier in the archive, since it is the path
   the file was packed at, and is never a left-out path: a cache is never
   descended into, so a file that shares its inode with one is stored whole;
 - a target over 100 bytes is written with the GNU long-link record;
 - the runner already unpacks a hard link whose target stays inside the
   app, and counts it as no bytes against `WEB_ARTIFACT_MAX_BYTES`.
+
+The archive's bytes therefore follow the links on disk, not only the
+files' contents: a store that hard-links identical files of two packages
+on one file system and clones them on another gives two archives of one
+tree. The same tree with the same links on disk, packed with one time by
+one CLI version, gives the same bytes. Files are not deduplicated by
+content.
+
+**Correction to sections 2.2 and 2.3, accepted.**
+
+- **Caches at any depth.** `--exclude=.next/cache` matched at any depth,
+  so the host's tar also left out the `.next/cache` of an app reached
+  through a link in `node_modules`, as a workspace's nearest
+  `node_modules` links its apps. Both entries of `EXCLUDED` are matched as
+  the last components of a path at any depth, which also leaves out a
+  nested package's `node_modules/.cache`.
+- **Links that cannot resolve are left out, not refused.** bsdtar stored a
+  link that leads nowhere, or back to a directory it is under, as a link
+  entry, which the runner accepts, so such a tree deployed. Nothing can
+  resolve either at run time, so the writer leaves it out and the deploy
+  prints a warning naming it (`node_modules/x links to an ancestor of
+  itself, so it is left out`). Sockets, FIFOs and devices are still
+  refused.
+

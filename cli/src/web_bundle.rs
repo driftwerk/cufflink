@@ -1,4 +1,5 @@
 use crate::bundle::write_whole;
+use cufflink_types::ARTIFACT_BODY_LIMIT;
 use flate2::{write::GzEncoder, Compression, GzBuilder};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -22,8 +23,6 @@ pub(crate) use sources::{
 pub use sources::{SkippedScripts, WebScript};
 
 pub(crate) const REQUIRED_PACKAGE: &str = "next";
-
-pub(crate) const UPLOAD_LIMIT: u64 = 250 * 1024 * 1024;
 
 const EXCLUDED: [&str; 2] = [".next/cache", "node_modules/.cache"];
 
@@ -88,6 +87,7 @@ pub(crate) struct Written {
     pub sha256: String,
     pub entries: u64,
     pub extracted_bytes: u64,
+    pub left_out: Vec<String>,
 }
 
 /// The one modification time every entry carries. Not zero: `next start`
@@ -114,7 +114,7 @@ fn entry_time_of(epoch: Option<OsString>, started: SystemTime) -> eyre::Result<u
 }
 
 pub(crate) fn write(roots: &Roots, mtime: u64, path: &Path) -> eyre::Result<Written> {
-    write_within(roots, mtime, UPLOAD_LIMIT, path)
+    write_within(roots, mtime, ARTIFACT_BODY_LIMIT as u64, path)
 }
 
 fn write_within(roots: &Roots, mtime: u64, limit: u64, path: &Path) -> eyre::Result<Written> {
@@ -138,6 +138,7 @@ fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result
         entries: 0,
         extracted_bytes: 0,
         packed: HashMap::new(),
+        left_out: Vec::new(),
     };
     roots
         .record
@@ -150,6 +151,7 @@ fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result
         tar,
         entries,
         extracted_bytes,
+        left_out,
         ..
     } = packer;
     let tally = tar
@@ -161,6 +163,7 @@ fn pack(roots: &Roots, mtime: u64, limit: u64, sink: impl Write) -> eyre::Result
         sha256: hex::encode(tally.hasher.finalize()),
         entries,
         extracted_bytes,
+        left_out,
     })
 }
 
@@ -170,6 +173,7 @@ struct Packer<W: Write> {
     entries: u64,
     extracted_bytes: u64,
     packed: HashMap<(u64, u64), PathBuf>,
+    left_out: Vec<String>,
 }
 
 struct Ancestor<'a> {
@@ -191,12 +195,14 @@ impl<W: Write> Packer<W> {
         source: &Path,
         ancestors: Option<&Ancestor<'_>>,
     ) -> eyre::Result<()> {
-        let metadata = fs::metadata(source).map_err(|e| {
-            match fs::symlink_metadata(source).map(|link| link.file_type().is_symlink()) {
-                Ok(true) => eyre::eyre!("{} is a link that leads nowhere ({e})", name.display()),
-                _ => failed(name, e),
+        let metadata = match fs::metadata(source) {
+            Ok(metadata) => metadata,
+            Err(e) if fs::symlink_metadata(source).is_ok_and(|link| link.is_symlink()) => {
+                self.leave_out(name, format!("is a link that leads nowhere ({e})"));
+                return Ok(());
             }
-        })?;
+            Err(e) => return Err(failed(name, e)),
+        };
         let kind = metadata.file_type();
         if kind.is_dir() {
             self.directory(name, source, ancestors)
@@ -204,11 +210,16 @@ impl<W: Write> Packer<W> {
             self.file(name, source, &metadata)
         } else {
             eyre::bail!(
-                "{} is a {}, and a bundle holds only directories and regular files",
+                "{} is a {}, which a bundle cannot hold",
                 name.display(),
                 special(&kind)
             )
         }
+    }
+
+    fn leave_out(&mut self, name: &Path, why: String) {
+        self.left_out
+            .push(format!("{} {why}, so it is left out", name.display()));
     }
 
     fn directory(
@@ -219,7 +230,8 @@ impl<W: Write> Packer<W> {
     ) -> eyre::Result<()> {
         let path = fs::canonicalize(source).map_err(|e| failed(name, e))?;
         if ancestors.is_some_and(|ancestors| ancestors.holds(&path)) {
-            eyre::bail!("{} links to an ancestor of itself", name.display());
+            self.leave_out(name, "links to an ancestor of itself".into());
+            return Ok(());
         }
         self.append(name, EntryType::Directory, 0o755, 0, io::empty())?;
         let mut children = fs::read_dir(source)
@@ -237,7 +249,7 @@ impl<W: Write> Packer<W> {
         children
             .iter()
             .map(|child| (name.join(child), source.join(child)))
-            .filter(|(name, _)| !EXCLUDED.iter().any(|excluded| name == Path::new(excluded)))
+            .filter(|(name, _)| !EXCLUDED.iter().any(|excluded| name.ends_with(excluded)))
             .try_for_each(|(name, source)| self.entry(&name, &source, Some(&here)))
     }
 
@@ -440,7 +452,16 @@ mod tests {
         ]
         .into_iter()
         .for_each(|(path, content, mode)| put(&app, path, content, mode));
-        put(dir.path(), "shared/linked/index.js", b"linked", 0o644);
+        [
+            ("shared/linked/index.js", &b"linked"[..]),
+            ("shared/web/index.js", b"web"),
+            ("shared/web/.next/server.js", b"server"),
+            ("shared/web/.next/cache/webpack/w", b"cached"),
+            ("shared/web/node_modules/.cache/v", b"cached"),
+        ]
+        .into_iter()
+        .for_each(|(path, content)| put(dir.path(), path, content, 0o644));
+        symlink("../../shared/web", app.join("node_modules/web")).expect("link");
         fs::create_dir_all(app.join("node_modules/empty")).expect("dir");
         fs::create_dir_all(app.join("node_modules/.bin")).expect("dir");
         symlink("../next/dist/bin/next", app.join("node_modules/.bin/next")).expect("link");
@@ -561,7 +582,11 @@ mod tests {
             };
             let mut kept: Vec<_> = entries
                 .iter()
-                .filter(|entry| !entry.path.starts_with("node_modules/.cache"))
+                .filter(|entry| {
+                    !Path::new(&entry.path)
+                        .ancestors()
+                        .any(|path| path.ends_with("node_modules/.cache"))
+                })
                 .map(|entry| {
                     (
                         entry.path.clone(),
@@ -626,6 +651,11 @@ mod tests {
                 "node_modules/pkg/cache/z",
                 "node_modules/pkg/cached.js",
                 "node_modules/pkg/same.js",
+                "node_modules/web",
+                "node_modules/web/.next",
+                "node_modules/web/.next/server.js",
+                "node_modules/web/index.js",
+                "node_modules/web/node_modules",
                 "package.json",
                 "public",
                 "public/cached.txt",
@@ -800,15 +830,16 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_never_holds_the_build_or_bundler_caches() {
+    fn a_bundle_never_holds_a_build_or_bundler_cache_at_any_depth() {
         let (_dir, roots) = app();
         let ours = entries(&packed(&roots));
         let paths = paths(&ours);
-        assert!(!paths.iter().any(|path| path.starts_with(".next/cache")));
-        assert!(!paths
-            .iter()
-            .any(|path| path.starts_with("node_modules/.cache")));
+        assert!(!paths.iter().any(|path| Path::new(path)
+            .ancestors()
+            .any(|path| EXCLUDED.iter().any(|excluded| path.ends_with(excluded)))));
         assert!(paths.contains(&"node_modules/pkg/cache/z"));
+        assert!(paths.contains(&"node_modules/web/.next/server.js"));
+        assert!(paths.contains(&"node_modules/web/node_modules"));
     }
 
     #[test]
@@ -833,12 +864,13 @@ mod tests {
                 sha256: sha256_hex(&bytes),
                 entries: entries.len() as u64,
                 extracted_bytes: entries.iter().map(|entry| entry.content.len() as u64).sum(),
+                left_out: Vec::new(),
             }
         );
     }
 
     #[test]
-    fn a_link_is_followed_and_a_loop_or_dangling_link_is_refused() {
+    fn a_link_is_followed_and_a_loop_or_dangling_link_is_left_out_and_named() {
         let (_dir, roots) = app();
         let ours = entries(&packed(&roots));
         let linked = ours
@@ -847,16 +879,29 @@ mod tests {
             .expect("the linked directory's file");
         assert_eq!(linked.content, b"linked");
 
-        let looped = roots.node_modules.join("loop");
-        symlink(".", &looped).expect("link");
-        assert_eq!(
-            refusal(&roots),
-            "node_modules/loop links to an ancestor of itself"
-        );
-        fs::remove_file(&looped).expect("unlinked");
-
+        symlink(".", roots.node_modules.join("loop")).expect("link");
         symlink("missing", roots.node_modules.join("gone")).expect("link");
-        assert!(refusal(&roots).starts_with("node_modules/gone is a link that leads nowhere ("));
+        let (_out, path, written) = written(&roots);
+
+        assert_eq!(written.left_out.len(), 2, "{:?}", written.left_out);
+        assert!(written.left_out[0].starts_with("node_modules/gone is a link that leads nowhere ("));
+        assert!(written.left_out[0].ends_with("), so it is left out"));
+        assert_eq!(
+            written.left_out[1],
+            "node_modules/loop links to an ancestor of itself, so it is left out"
+        );
+        let paths = entries(&fs::read(path).expect("archive"))
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            entries(&packed(&app().1))
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect::<Vec<_>>(),
+            "the rest of the tree is packed as before"
+        );
     }
 
     #[test]
@@ -866,7 +911,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
         assert_eq!(
             refusal(&roots),
-            "node_modules/sock is a socket, and a bundle holds only directories and regular files"
+            "node_modules/sock is a socket, which a bundle cannot hold"
         );
         drop(listener);
         fs::remove_file(&socket).expect("removed");
@@ -878,7 +923,7 @@ mod tests {
         assert!(status.success());
         assert_eq!(
             refusal(&roots),
-            "public/pipe is a FIFO, and a bundle holds only directories and regular files"
+            "public/pipe is a FIFO, which a bundle cannot hold"
         );
     }
 
@@ -888,12 +933,15 @@ mod tests {
         let out = tempfile::tempdir().expect("dir");
         let path = out.path().join("site.tar.gz");
         fs::write(&path, b"the earlier bundle").expect("file");
-        symlink("missing", roots.node_modules.join("gone")).expect("link");
+        let _listener = std::os::unix::net::UnixListener::bind(roots.node_modules.join("sock"))
+            .expect("socket");
 
-        assert!(write(&roots, MTIME, &path)
-            .expect_err("a dangling link")
-            .to_string()
-            .starts_with("node_modules/gone is a link that leads nowhere"));
+        assert_eq!(
+            write(&roots, MTIME, &path)
+                .expect_err("a socket")
+                .to_string(),
+            "node_modules/sock is a socket, which a bundle cannot hold"
+        );
 
         assert_eq!(
             left_in(out.path()),
@@ -921,9 +969,9 @@ mod tests {
     #[test]
     fn an_archive_above_the_upload_limit_is_refused_and_leaves_no_file() {
         assert_eq!(
-            UPLOAD_LIMIT,
+            ARTIFACT_BODY_LIMIT,
             250 * 1024 * 1024,
-            "the platform's upload limit"
+            "the platform's upload limit, as the docs give it"
         );
         let (_dir, roots) = app();
         let noise: Vec<u8> = std::iter::successors(Some(sha256_hex(b"seed")), |hex| {

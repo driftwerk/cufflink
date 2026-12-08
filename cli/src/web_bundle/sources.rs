@@ -390,6 +390,10 @@ pub(crate) fn of_sources(sources: &Sources<'_>, path: &Path) -> eyre::Result<(Re
         .recording(&record)
         .and_then(|roots| write(&roots, mtime, path))
         .map_err(|why| purpose.refused(path, why))?;
+    written
+        .left_out
+        .iter()
+        .for_each(|left_out| eprintln!("  warning: {left_out}"));
     Ok((record, written))
 }
 

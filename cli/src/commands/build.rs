@@ -1,6 +1,7 @@
 use crate::bundle::{Bundle, File};
 use crate::project_config::ProjectConfig;
-use crate::web_bundle::{self, Record, SkippedScripts, Written, UPLOAD_LIMIT};
+use crate::web_bundle::{self, Record, SkippedScripts, Written};
+use cufflink_types::ARTIFACT_BODY_LIMIT;
 use std::path::Path;
 
 fn made_ready(path: &Path) -> eyre::Result<()> {
@@ -46,8 +47,8 @@ fn web_report(path: &Path, record: &Record, written: &Written) -> Vec<String> {
         "Wrote {} ({} bytes, {}% of the {} the platform takes in one bundle)",
         path.display(),
         written.size,
-        written.size * 100 / UPLOAD_LIMIT,
-        UPLOAD_LIMIT
+        written.size * 100 / ARTIFACT_BODY_LIMIT as u64,
+        ARTIFACT_BODY_LIMIT
     ))
     .chain([
         format!(
@@ -209,10 +210,11 @@ mod tests {
         );
         record.checks.ran = vec![crate::web_bundle::WebScript::Lint];
         let written = Written {
-            size: UPLOAD_LIMIT / 4,
+            size: ARTIFACT_BODY_LIMIT as u64 / 4,
             sha256: "9e8d7c".into(),
             entries: 18204,
             extracted_bytes: 712418560,
+            left_out: Vec::new(),
         };
         let lines = web_report(Path::new("out/site.bundle"), &record, &written);
         assert_eq!(

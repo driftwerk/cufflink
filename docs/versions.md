@@ -1540,10 +1540,11 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
 - **The CLI packs a web app's bundle itself.** `cufflink deploy` in a web
   project no longer runs the host's `tar czfh`: it writes the archive in
   process, with one entry order, no owners and one modification time
-  (`SOURCE_DATE_EPOCH` when set), so one tree packed with one time by one
-  CLI version gives one SHA-256 on every host ([web releases](deployment.md#web-releases)).
-  The archive holds the same directories, files, contents and executable
-  bits as before. What differs:
+  (`SOURCE_DATE_EPOCH` when set), so the same tree with the same links on
+  disk, packed with one time by one CLI version, gives one SHA-256
+  ([web releases](deployment.md#web-releases)). Apart from the caches and
+  links below, the archive holds the directories, files, contents and
+  executable bits it held before. What differs:
   - **Modes** are `0755` for directories and executable files and `0644`
     for every other file, rather than each file's own;
   - **owners** are 0 with no names, and **every entry carries one time**;
@@ -1552,12 +1553,14 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     for a file with more than one link; the writer does it for every
     repeat, so a file one store cloned rather than linked is packed once
     too;
-  - **`node_modules/.cache`** is left out, as `.next/cache` already was.
-    Nothing reads either at run time;
-  - a link that loops back to an ancestor, a link that leads nowhere, a
-    socket, a FIFO or a device in the app is refused with its path, and a
-    tree without `.next/BUILD_ID` or `node_modules/next` is refused before
-    upload rather than by the runner;
+  - **every `node_modules/.cache`** is left out, at any depth, as every
+    `.next/cache` already was. Nothing reads either at run time;
+  - **a link that leads nowhere, or back to a directory it is under**, is
+    left out with a warning naming it, where bsdtar stored it as a link
+    and GNU tar failed on a link to nothing;
+  - a socket, a FIFO or a device in the app is refused with its path, and
+    a tree without `.next/BUILD_ID` or `node_modules/next` is refused
+    before upload rather than by the runner;
   - an archive above the platform's 250 MiB upload limit is refused as it
     is packed, before anything is sent;
   - a `SOURCE_DATE_EPOCH` that is not a non-negative whole number is
