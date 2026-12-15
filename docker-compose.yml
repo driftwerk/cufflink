@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:18-alpine@sha256:de302739e59901d9727de2cad329b2ea78f8ea48f8c01e77b0c96f5599c09a16
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
     environment:
       POSTGRES_USER: cufflink
       POSTGRES_PASSWORD: cufflink
@@ -31,7 +31,7 @@ services:
       retries: 5
 
   keycloak-db:
-    image: postgres:18-alpine@sha256:de302739e59901d9727de2cad329b2ea78f8ea48f8c01e77b0c96f5599c09a16
+    image: postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58
     environment:
       POSTGRES_USER: keycloak
       POSTGRES_PASSWORD: keycloak
@@ -45,7 +45,7 @@ services:
       retries: 5
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+    image: quay.io/keycloak/keycloak:26.8@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406
     command: start-dev --import-realm
     environment:
       KC_DB: postgres
@@ -65,7 +65,7 @@ services:
         condition: service_healthy
 
   redis:
-    image: redis:8.12-alpine@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
+    image: redis:8.12-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     ports:
       - "6379:6379"
     healthcheck:
@@ -86,7 +86,7 @@ services:
       - rustfsdata:/data
 
   bucket-init:
-    image: amazon/aws-cli:latest@sha256:5fd62223d23c67e52e126f203861ff79c77c53522db4fabf02c6afeee92b96c0
+    image: amazon/aws-cli:latest@sha256:1afa1f6e3d188721ec4fb03bea56f7974e621f0e29adccffa0533fcd01f198ce
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
@@ -106,7 +106,7 @@ services:
     restart: "no"
 
   platform:
-    image: kingsleyh/cufflink-platform:latest@sha256:741e853c3471a0ec3b3cacdfc456152b2d364da0e1d788806c78d6bb580ad0a5
+    image: kingsleyh/cufflink-platform:latest@sha256:d3ed3f4090debac8f7a19e7fa3e3e198ae607d4516b4a3287bd42c84ab79d3fc
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -145,7 +145,7 @@ services:
         condition: service_started
 
   wasm-worker:
-    image: kingsleyh/cufflink-worker:latest@sha256:dc6dfe1d7ff05a271e5c29de0d85b49fae08f168f951d527885f4a6db84b3cbf
+    image: kingsleyh/cufflink-worker:latest@sha256:eefdeb6c441e67525aa2b2095ad336bc85c0d06a143158718aeed347d2195d94
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -172,7 +172,7 @@ services:
         condition: service_started
 
   tenant-init:
-    image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+    image: curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c
     entrypoint: ["/bin/sh", "/bootstrap-tenant.sh"]
     volumes:
       - ./infra/compose/bootstrap-tenant.sh:/bootstrap-tenant.sh:ro
@@ -184,7 +184,7 @@ services:
     restart: "no"
 
   otel-collector:
-    image: &collector otel/opentelemetry-collector-contrib:0.166.0@sha256:3e18fe04181de50bdd72e23ad4a4d6214b54351e63d496f1c58127cc4541ad7f
+    image: &collector otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
     volumes:
       - ./infra/monitoring/otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
     ports:
@@ -207,21 +207,21 @@ services:
       - otel-collector
 
   tempo:
-    image: grafana/tempo:2.7.0
+    image: grafana/tempo:2.10.11@sha256:e9b87299373f864bcab2ec24e7c65a02569128587f7db375fd2f6d7a0cd2a745
     volumes:
       - ./infra/monitoring/tempo.yaml:/etc/tempo.yaml:ro
       - tempodata:/var/tempo
     command: ["-config.file=/etc/tempo.yaml"]
 
   loki:
-    image: grafana/loki:3.3.2
+    image: grafana/loki:3.7.11@sha256:4c86f2ad5003304c8da84d29da2279b04eb999d716f8089c88e4fa4a44b0781e
     volumes:
       - ./infra/monitoring/loki-config.yaml:/etc/loki/local-config.yaml:ro
       - lokidata:/loki
     command: ["-config.file=/etc/loki/local-config.yaml"]
 
   prometheus:
-    image: prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     volumes:
       - ./infra/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./infra/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
@@ -235,7 +235,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     volumes:
       - ./infra/monitoring/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
       - ./infra/monitoring/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
@@ -252,7 +252,7 @@ services:
       - loki
 
   web-runner:
-    image: kingsleyh/cufflink-web-runner:latest@sha256:8be13fae1f86866c112eafc69b45a04e9a0f24f06bce6fe2858f60e4170a9d9d
+    image: kingsleyh/cufflink-web-runner:latest@sha256:1558fa6ce6349031e61eb0e95861d70f5605c72e42c2107fbebd83c9cdfd7220
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -289,7 +289,7 @@ services:
         condition: service_started
 
   ext-runner:
-    image: kingsleyh/cufflink-ext-runner:latest@sha256:469d80a840016ed62f46502bc9a2af6aa94784787f1144f73c4f4f17e7f6e0db
+    image: kingsleyh/cufflink-ext-runner:latest@sha256:40c2ff373dc9f30d5cb880024a3eaee93fac81a24c0b341b7559f21a5ebc8199
     profiles: ["ext-runner"]
     stop_grace_period: 50s
     platform: linux/amd64
