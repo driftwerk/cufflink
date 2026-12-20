@@ -500,6 +500,10 @@ async fn tenant_buckets() {
         streamed.bytes().await.expect("streamed"),
         "hello".as_bytes()
     );
+    assert!(
+        ours.call("presign_upload", exact.clone()).await["url"].is_string(),
+        "a presigned upload url"
+    );
     let presigned = ours.call("presign", exact.clone()).await;
     let url = presigned["url"].as_str().expect("a presigned url");
     let parsed = reqwest::Url::parse(url).expect("a url");
@@ -587,6 +591,10 @@ async fn tenant_buckets() {
         ours.call("head", exact.clone()).await,
         json!({"size": null})
     );
+    assert_eq!(
+        ours.call("download", exact.clone()).await,
+        json!({"base64": null})
+    );
 
     let documents = seen_on(&store, "example-documents");
     assert!(
@@ -630,6 +638,27 @@ async fn tenant_buckets() {
             .await,
         Some(1.0)
     );
+    for (op, result, calls) in [
+        ("download", "ok", 2.0),
+        ("download", "denied", 3.0),
+        ("download", "not_found", 1.0),
+        ("presign_upload", "ok", 1.0),
+        ("presign_download", "ok", 1.0),
+        ("presign_download", "denied", 1.0),
+        ("delete", "ok", 1.0),
+        ("delete", "denied", 1.0),
+    ] {
+        assert_eq!(
+            platform
+                .metric(
+                    "cufflink_host_storage_v2_total",
+                    &[("op", op), ("result", result)]
+                )
+                .await,
+            Some(calls),
+            "{op} {result}"
+        );
+    }
 
     let replica = started(&db.url, nats_url, &endpoint, &kek).await;
     let elsewhere = Guest {
