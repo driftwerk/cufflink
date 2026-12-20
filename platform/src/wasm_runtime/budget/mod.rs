@@ -736,31 +736,55 @@ impl Budget {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn operator_sets(var: &impl Fn(&str) -> Option<String>, variable: &str, tunable: &str) -> bool {
+    var(variable).is_some()
+        || var("GLIBC_TUNABLES").is_some_and(|tunables| tunables.contains(tunable))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn sets_mmap_threshold(var: impl Fn(&str) -> Option<String>) -> bool {
     let budgeted = var("WASM_MEMORY_BUDGET_MODE")
         .and_then(|mode| mode.parse::<PolicyMode>().ok())
         .unwrap_or(PolicyMode::Warn)
         != PolicyMode::Off;
-    let operator_set = var("MALLOC_MMAP_THRESHOLD_").is_some()
-        || var("GLIBC_TUNABLES")
-            .is_some_and(|tunables| tunables.contains("glibc.malloc.mmap_threshold"));
-    budgeted && !operator_set
+    budgeted
+        && !operator_sets(
+            &var,
+            "MALLOC_MMAP_THRESHOLD_",
+            "glibc.malloc.mmap_threshold",
+        )
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+fn sets_arena_max(var: impl Fn(&str) -> Option<String>) -> bool {
+    !operator_sets(&var, "MALLOC_ARENA_MAX", "glibc.malloc.arena_max")
 }
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn return_large_blocks_to_the_kernel() {
-    const ONE_MIB: libc::c_int = 1024 * 1024;
-    if !sets_mmap_threshold(cufflink_settings::process_var) {
-        return;
-    }
+fn allocator_parameter(name: &str, parameter: libc::c_int, value: libc::c_int) {
     // SAFETY: mallopt only sets an allocator parameter, and runs before the runtime starts.
-    if unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, ONE_MIB) } == 0 {
-        tracing::warn!(target: "cufflink::wasm::budget", "mallopt(M_MMAP_THRESHOLD) was refused");
+    if unsafe { libc::mallopt(parameter, value) } == 0 {
+        tracing::warn!(target: "cufflink::wasm::budget", "mallopt({name}) was refused");
+    }
+}
+
+/// Returns freed blocks of a mebibyte or more to the kernel, and keeps every
+/// thread's allocations in two arenas: with an arena for each busy thread,
+/// what a burst of compiles frees stays in arenas no later thread reuses.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn configure_allocator() {
+    const ONE_MIB: libc::c_int = 1024 * 1024;
+    const ARENAS: libc::c_int = 2;
+    if sets_mmap_threshold(cufflink_settings::process_var) {
+        allocator_parameter("M_MMAP_THRESHOLD", libc::M_MMAP_THRESHOLD, ONE_MIB);
+    }
+    if sets_arena_max(cufflink_settings::process_var) {
+        allocator_parameter("M_ARENA_MAX", libc::M_ARENA_MAX, ARENAS);
     }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-fn return_large_blocks_to_the_kernel() {}
+fn configure_allocator() {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pools {
@@ -823,7 +847,7 @@ fn blocking_threads() -> usize {
 }
 
 pub fn runtime() -> eyre::Result<tokio::runtime::Runtime> {
-    return_large_blocks_to_the_kernel();
+    configure_allocator();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(thread_stack_bytes(cufflink_settings::process_var)?)
@@ -838,7 +862,8 @@ pub fn runtime() -> eyre::Result<tokio::runtime::Runtime> {
 #[cfg(test)]
 mod tests {
     use super::{
-        blocking_threads, sets_mmap_threshold, thread_started, thread_stopped, Class, Pools,
+        blocking_threads, sets_arena_max, sets_mmap_threshold, thread_started, thread_stopped,
+        Class, Pools,
     };
     use std::time::Duration;
 
@@ -856,6 +881,24 @@ mod tests {
             "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=4194304"
         )]));
         assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=2")]));
+    }
+
+    #[test]
+    fn the_arenas_are_capped_in_every_mode_and_never_over_the_operators() {
+        let with = |pairs: &'static [(&'static str, &'static str)]| {
+            sets_arena_max(cufflink_settings::fixed(pairs))
+        };
+        assert!(with(&[]));
+        assert!(with(&[("WASM_MEMORY_BUDGET_MODE", "off")]));
+        assert!(!with(&[("MALLOC_ARENA_MAX", "8")]));
+        assert!(!with(&[(
+            "GLIBC_TUNABLES",
+            "glibc.malloc.mmap_threshold=4194304:glibc.malloc.arena_max=4"
+        )]));
+        assert!(with(&[(
+            "GLIBC_TUNABLES",
+            "glibc.malloc.mmap_threshold=4194304"
+        )]));
     }
 
     #[test]
