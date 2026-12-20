@@ -79,6 +79,23 @@ cufflink_fn::handler!(download, |req: Request| {
     }))
 });
 
+cufflink_fn::handler!(download_many, |req: Request| {
+    let items: Vec<(&str, &str)> = req.body()["keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|key| (text(&req, "bucket"), key.as_str().unwrap_or_default()))
+        .collect();
+    let slots: Vec<Value> = storage::download_many(&items)
+        .into_iter()
+        .map(|slot| match slot {
+            Ok(bytes) => json!({"size": bytes.len()}),
+            Err(error) => json!({"error": error}),
+        })
+        .collect();
+    Response::json(&json!({ "slots": slots }))
+});
+
 cufflink_fn::handler!(receipt_pdf, |req: Request| {
     let rendered = http::multipart(
         &HttpRequest::post(&format!("{}/convert/html", text(&req, "renderer"))),

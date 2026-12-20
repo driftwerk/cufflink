@@ -16,10 +16,11 @@ const SERVICE: &str = "receipts";
 const PLATFORM_BUCKET: &str = "platform-objects";
 const PDF: &[u8] = &[0x25, 0x50, 0x44, 0x46, 0x2d, 0x00, 0xff, 0xfe, 0x0d, 0x0a];
 const UPLOAD_CAP: usize = 1024;
-const ROUTES: [(&str, &str); 5] = [
+const ROUTES: [(&str, &str); 6] = [
     ("upload", "/upload"),
     ("head", "/head"),
     ("download", "/download"),
+    ("download_many", "/download-many"),
     ("receipt_pdf", "/receipt-pdf"),
     ("send_receipts", "/send-receipts"),
 ];
@@ -347,6 +348,72 @@ async fn an_upload_is_held_to_what_its_envelope_can_carry() {
         )
         .await;
     assert_eq!(over_the_envelope, Some(1.0));
+}
+
+#[tokio::test]
+async fn a_download_many_counts_each_object_it_names() {
+    let Some(wasm) = common::sdk::sdk_guest("storage-v2", Profile::Debug) else {
+        return;
+    };
+    let Some(infra) = common::infra().await else {
+        return;
+    };
+    let mut db = infra.create_database().await;
+    let platform = PlatformProcess::start(
+        &db.url,
+        infra.nats_url(),
+        &[
+            ("S3_BUCKET", PLATFORM_BUCKET),
+            ("WASM_MEMORY_BUDGET_MODE", "enforce"),
+            ("WASM_MEMORY_BUDGET_MB", "256"),
+            ("HOST_FANOUT_MAX_ITEMS", "2"),
+        ],
+    )
+    .await;
+    platform.wait_ready().await;
+    let tenant = db.mint_tenant().await;
+    deployed(&platform, &tenant, &wasm).await;
+    let guest = Guest {
+        platform: &platform,
+        tenant: &tenant,
+    };
+    assert_eq!(
+        guest.upload("receipts", "a.pdf", PDF).await["size"],
+        PDF.len()
+    );
+    let many =
+        |keys: &[&str]| guest.call("download_many", json!({"bucket": "receipts", "keys": keys}));
+
+    let read = many(&["a.pdf", "gone.pdf"]).await;
+    assert_eq!(read["slots"][0], json!({"size": PDF.len()}), "{read}");
+    assert!(read["slots"][1]["error"].is_string(), "{read}");
+    let refused = many(&["a.pdf", "a.pdf", "gone.pdf"]).await;
+    assert_eq!(
+        refused["slots"].as_array().map(Vec::len),
+        Some(3),
+        "{refused}"
+    );
+    assert!(
+        refused["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|slot| slot["error"].is_string()),
+        "{refused}"
+    );
+
+    for (result, calls) in [("ok", 1.0), ("not_found", 1.0), ("too_large", 3.0)] {
+        assert_eq!(
+            platform
+                .metric(
+                    "cufflink_host_storage_v2_total",
+                    &[("op", "download"), ("result", result)],
+                )
+                .await,
+            Some(calls),
+            "download {result}"
+        );
+    }
 }
 
 async fn upstream() -> (String, mpsc::UnboundedReceiver<(String, Value)>) {
