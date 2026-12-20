@@ -651,8 +651,9 @@ Rolling a platform back from v0.43.1 to v0.43.0 needs nothing undone:
 neither the platform nor the web runner has a migration, and the guest is
 answered as before. Back on v0.43.0, `cufflink_host_storage_v2_total` counts
 only `upload` and `head` again, so an alert on a failed download, delete or
-presign goes quiet, and the platform's allocator again opens an arena per
-thread unless `MALLOC_ARENA_MAX` caps it.
+presign goes quiet and those failures log `[wasm] s3_*` `ERROR` lines again,
+and the platform and the worker again let glibc open up to eight arenas per
+core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them.
 
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
@@ -1556,14 +1557,16 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   `presign_download` with the same results, so an alert on the counter sees a
   failed download or delete
   ([metrics](observability.md#metrics)).
-  - A download of a missing object is `not_found`, and one refused for its
-    size (the fan-out cap, the response cap or the run's memory budget)
-    `too_large`. Each object of a `download_many` counts as one `download`,
-    including the objects it had not read when a size refusal or a deadline
-    ended it.
+  - A download of a missing object is `not_found`, and one past the
+    response cap or the run's memory budget `too_large`. Each object of a
+    `download_many` counts as one `download`: a batch the fan-out cap
+    refuses counts each of its objects as `too_large`, and the objects a
+    batch had not read when a size refusal or a deadline ended it count as
+    `too_large` or `timeout`.
   - A `not_configured`, `timeout` or `backend` result logs the same
     `cufflink::storage` warn line as an upload or head, with the store's
-    whole error chain, in place of the old `[wasm] s3_* error` lines.
+    whole error chain. These failures were `ERROR` lines prefixed
+    `[wasm] s3_*`; they are now `WARN` lines under `cufflink::storage`.
   - What the guest is answered is unchanged.
   - A streamed object response and the image transforms are not counted.
 - **A failed upload or head is warned with the store's whole error** under
@@ -1580,13 +1583,22 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, overrides it: set at all,
   whatever its value, even an empty one, it is the operator's, and glibc
   interprets it, as with `MALLOC_MMAP_THRESHOLD_`. A `GLIBC_TUNABLES` entry
-  counts for either setting only when it names exactly its tunable. The
-  trade-off is that more threads share each arena's lock
-  ([deployment](deployment.md)).
+  counts for either setting only when it names exactly its tunable: the
+  `M_MMAP_THRESHOLD` check, which counted any entry containing the
+  tunable's name, now uses the same exact match. The trade-off is that more
+  threads share each arena's lock
+  ([two allocator arenas](deployment.md#guest-memory-budget)).
+
+**Dependencies.**
+
+- The web runner's image is built on the current `node:26.15.0-slim`
+  digest, and `docker-compose.yml` pins the current digests of its images.
 
 **Upgrading (operators):** nothing to set. An install that already sets
 `MALLOC_ARENA_MAX` keeps its own value. Alerts on
-`cufflink_host_storage_v2_total` that filter on `op` should add the new ops.
+`cufflink_host_storage_v2_total` that filter on `op` should add the new ops,
+and an alert on the old `[wasm] s3_*` error lines should move to the
+counter or to `WARN` lines under target `cufflink::storage`.
 
 Crates: a patch release of the crate set, so the tagged commit publishes
 every crate, each unchanged in its API: cufflink-types,
@@ -1595,6 +1607,10 @@ cufflink-sdk-macros, cufflink-migrate, cufflink-pgcodec and cufflink
 cufflink-sql-parse 0.7.1, cufflink-nats 0.9.18 and cufflink-model 0.1.20.
 `cufflink init` still scaffolds `cufflink = "0.27"` and
 `cufflink-fn = "0.43"`.
+
+Rolling a platform back from v0.43.1 to v0.43.0 needs nothing undone: the
+platform has no migration and the guest is answered as before
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.43.0
 
