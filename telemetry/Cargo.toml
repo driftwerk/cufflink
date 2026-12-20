@@ -27,4 +27,4 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-cufflink-telemetry = { path = ".", features = ["testing"] }
+cufflink-telemetry = { workspace = true, features = ["testing"] }

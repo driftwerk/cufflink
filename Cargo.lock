@@ -1565,6 +1565,7 @@ dependencies = [
 name = "cufflink-telemetry"
 version = "0.1.0"
 dependencies = [
+ "cufflink-telemetry",
  "cufflink-types",
  "eyre",
  "metrics",
