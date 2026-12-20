@@ -33,13 +33,16 @@ fn threads_that_allocate_at_once_share_two_arenas() {
     let before = arenas();
     let runtime = budget::runtime().expect("runtime");
     let barrier = Arc::new(Barrier::new(THREADS));
-    let sizes = runtime.block_on(futures_util::future::join_all((0..THREADS).map(|_| {
-        let barrier = Arc::clone(&barrier);
-        tokio::task::spawn_blocking(move || {
-            barrier.wait();
-            std::hint::black_box(vec![1u8; 4096]).len()
-        })
-    })));
+    let sizes = runtime.block_on(async {
+        futures_util::future::join_all((0..THREADS).map(|_| {
+            let barrier = Arc::clone(&barrier);
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+                std::hint::black_box(vec![1u8; 4096]).len()
+            })
+        }))
+        .await
+    });
     assert!(sizes
         .into_iter()
         .all(|size| size.is_ok_and(|size| size == 4096)));
