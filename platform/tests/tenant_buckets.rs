@@ -500,6 +500,10 @@ async fn tenant_buckets() {
         streamed.bytes().await.expect("streamed"),
         "hello".as_bytes()
     );
+    assert!(
+        ours.call("presign_upload", exact.clone()).await["url"].is_string(),
+        "a presigned upload url"
+    );
     let presigned = ours.call("presign", exact.clone()).await;
     let url = presigned["url"].as_str().expect("a presigned url");
     let parsed = reqwest::Url::parse(url).expect("a url");
@@ -638,6 +642,7 @@ async fn tenant_buckets() {
         ("download", "ok", 2.0),
         ("download", "denied", 3.0),
         ("download", "not_found", 1.0),
+        ("presign_upload", "ok", 1.0),
         ("presign_download", "ok", 1.0),
         ("presign_download", "denied", 1.0),
         ("delete", "ok", 1.0),

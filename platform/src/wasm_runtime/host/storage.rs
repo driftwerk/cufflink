@@ -15,8 +15,8 @@ use cufflink_types::host::storage::{
     UploadResponse,
 };
 use reqwest::header::HeaderValue;
+use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use wasmtime::{Caller, Linker};
 
@@ -108,6 +108,7 @@ pub(super) fn register(
             let limits = Arc::clone(&caller.data().limits);
             let caps = &limits.budget.caps;
             if let Err(cap) = caps.fanout(PATH, items.len()) {
+                counted("download", StorageErrorKind::TooLarge.as_str(), items.len());
                 return caller.data_mut().refused(Refused::Cap(cap));
             }
             let items: Vec<(S3Item, Result<S3Storage, String>, Hold)> = items
@@ -117,14 +118,14 @@ pub(super) fn register(
                         .data()
                         .storage_for(&item.bucket, &[&item.key], None)
                         .map_err(|refused| {
-                            count("download", refusal_kind("download", &refused).as_str());
+                            count("download", warn_refusal("download", &refused).as_str());
                             item_refusal(&refused)
                         });
                     (item, store, parsed.sibling())
                 })
                 .collect();
             let fetching = items.iter().filter(|(_, store, _)| store.is_ok()).count();
-            let finished = AtomicUsize::new(0);
+            let finished = Cell::new(0);
             let finished = &finished;
             caller.data_mut().clear_host_response();
             let mut hold = caller.data().hold();
@@ -141,7 +142,7 @@ pub(super) fn register(
                             .await
                             .map_err(HostIoError::Failed),
                     );
-                    finished.fetch_add(1, Ordering::Relaxed);
+                    finished.set(finished.get() + 1);
                     match fetched {
                         Ok(bytes) => {
                             let b64 = general_purpose::STANDARD.encode(bytes);
@@ -166,23 +167,18 @@ pub(super) fn register(
                     caller.data_mut().set_charged_response(text, hold);
                     0
                 }
-                Err(HostIoError::Failed(ChargedJsonError::Capacity(refused))) => {
-                    caller.data_mut().refused(refused)
-                }
-                Err(HostIoError::Failed(ChargedJsonError::Syntax(e))) => {
-                    tracing::error!("[wasm] s3_download_many error: {}", e);
-                    -1
-                }
-                Err(cut) => {
-                    let unsettled = fetching - finished.load(Ordering::Relaxed);
-                    if unsettled > 0 {
-                        counted(
-                            "download",
-                            ended_kind("download", &cut).as_str(),
-                            unsettled as u64,
-                        );
+                Err(ended) => {
+                    counted(
+                        "download",
+                        batch_ended(&ended).as_str(),
+                        fetching - finished.get(),
+                    );
+                    match ended {
+                        HostIoError::Failed(ChargedJsonError::Capacity(refused)) => {
+                            caller.data_mut().refused(refused)
+                        }
+                        _ => -1,
                     }
-                    -1
                 }
             }
         },
@@ -461,7 +457,7 @@ impl HostState {
     /// counted under `op`.
     fn counted_store(&self, op: &'static str, bucket: &str, keys: &[&str]) -> Option<S3Storage> {
         self.storage_for(bucket, keys, None)
-            .map_err(|refused| count(op, refusal_kind(op, &refused).as_str()))
+            .map_err(|refused| count(op, warn_refusal(op, &refused).as_str()))
             .ok()
     }
 
@@ -490,13 +486,13 @@ impl HostState {
 
 /// The guest's answer to a call no store was resolved for.
 fn unserved(op: &'static str, refused: &Unserved) -> StorageErrorEnvelope {
-    error(refusal_kind(op, refused), refused.to_string())
+    error(warn_refusal(op, refused), refused.to_string())
 }
 
-/// The kind of a call no store was resolved for. A refusal is the guest's own
-/// and is not warned; a store that is missing or failed is, with its whole
-/// error.
-fn refusal_kind(op: &'static str, refused: &Unserved) -> StorageErrorKind {
+/// The kind of a call no store was resolved for, warning a store that is
+/// missing or failed with its whole error; a refusal is the guest's own and is
+/// not warned.
+fn warn_refusal(op: &'static str, refused: &Unserved) -> StorageErrorKind {
     let (kind, cause) = match refused {
         Unserved::Denied(_) => (StorageErrorKind::Denied, None),
         Unserved::NotConfigured(why) => (StorageErrorKind::NotConfigured, Some(why.to_string())),
@@ -513,10 +509,12 @@ fn refusal_kind(op: &'static str, refused: &Unserved) -> StorageErrorKind {
 /// which can name the bucket, key and host, while the guest is told only its
 /// outermost text.
 fn unstored(op: &'static str, ended: HostIoError<eyre::Report>) -> StorageErrorEnvelope {
-    error(ended_kind(op, &ended), ended.to_string())
+    error(warn_ended(op, &ended), ended.to_string())
 }
 
-fn ended_kind<E: std::fmt::Display>(op: &'static str, ended: &HostIoError<E>) -> StorageErrorKind {
+/// The kind of a call that ended without a result, warned with its whole
+/// error.
+fn warn_ended<E: std::fmt::Display>(op: &'static str, ended: &HostIoError<E>) -> StorageErrorKind {
     let kind = match ended {
         HostIoError::Failed(_) => StorageErrorKind::Backend,
         HostIoError::TimedOut(_) | HostIoError::Cancelled => StorageErrorKind::Timeout,
@@ -532,7 +530,7 @@ fn settled<T>(op: &'static str, outcome: Result<T, HostIoError<eyre::Report>>) -
         op,
         outcome
             .as_ref()
-            .map_or_else(|ended| ended_kind(op, ended).as_str(), |_| "ok"),
+            .map_or_else(|ended| warn_ended(op, ended).as_str(), |_| "ok"),
     );
     outcome.ok()
 }
@@ -550,10 +548,22 @@ fn read<T>(
             Ok(_) => "ok",
             Err(HostIoError::Failed(Fetch::Missing(_))) => "not_found",
             Err(HostIoError::Failed(Fetch::Refused(_))) => StorageErrorKind::TooLarge.as_str(),
-            Err(ended) => ended_kind(op, ended).as_str(),
+            Err(ended) => warn_ended(op, ended).as_str(),
         },
     );
     outcome
+}
+
+/// The kind a `download_many` counts for the objects it had not read when it
+/// ended: the response past its cap is the guest's own refusal and is not
+/// warned; a deadline, or a result the platform could not write, is.
+fn batch_ended(ended: &HostIoError<ChargedJsonError>) -> StorageErrorKind {
+    match ended {
+        HostIoError::Failed(ChargedJsonError::Capacity(_)) => StorageErrorKind::TooLarge,
+        HostIoError::Failed(ChargedJsonError::Syntax(_))
+        | HostIoError::TimedOut(_)
+        | HostIoError::Cancelled => warn_ended("download", ended),
+    }
 }
 
 fn warn_failed(op: &'static str, kind: StorageErrorKind, cause: &str) {
@@ -611,9 +621,11 @@ fn count(op: &'static str, result: &'static str) {
     counted(op, result, 1);
 }
 
-fn counted(op: &'static str, result: &'static str, calls: u64) {
-    metrics::counter!("cufflink_host_storage_v2_total", "op" => op, "result" => result)
-        .increment(calls);
+fn counted(op: &'static str, result: &'static str, calls: usize) {
+    if calls > 0 {
+        metrics::counter!("cufflink_host_storage_v2_total", "op" => op, "result" => result)
+            .increment(u64::try_from(calls).unwrap_or(u64::MAX));
+    }
 }
 
 fn uploaded(
@@ -927,6 +939,36 @@ mod v2_tests {
             ),
             "{line}"
         );
+    }
+
+    #[test]
+    fn a_batch_its_response_cap_ended_is_too_large_and_quiet_and_one_cut_or_unwritten_is_warned() {
+        let over = HostCaps {
+            mode: crate::policy::PolicyMode::Enforce,
+            response: 1,
+            ..HostCaps::default()
+        }
+        .response("s3_download_many", 2)
+        .expect_err("over the cap");
+        let (kind, quiet) = warned(|| {
+            batch_ended(&HostIoError::Failed(ChargedJsonError::Capacity(
+                Refused::Cap(over),
+            )))
+        });
+        assert_eq!(kind, StorageErrorKind::TooLarge);
+        assert_eq!(quiet, "");
+        let (kind, line) =
+            warned(|| batch_ended(&HostIoError::TimedOut(std::time::Duration::from_secs(9))));
+        assert_eq!(kind, StorageErrorKind::Timeout);
+        assert!(
+            line.contains("op=\"download\" kind=\"timeout\" error=host call timed out after 9s"),
+            "{line}"
+        );
+        let unwritten = serde_json::from_str::<serde_json::Value>("{").expect_err("unwritable");
+        let (kind, line) =
+            warned(|| batch_ended(&HostIoError::Failed(ChargedJsonError::Syntax(unwritten))));
+        assert_eq!(kind, StorageErrorKind::Backend);
+        assert!(line.contains("op=\"download\" kind=\"backend\""), "{line}");
     }
 
     #[test]
