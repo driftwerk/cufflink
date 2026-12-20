@@ -736,32 +736,19 @@ impl Budget {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-fn operator_sets(
-    var: &impl Fn(&str) -> Option<String>,
-    variable: &str,
-    accepted: std::ops::RangeInclusive<u64>,
-    tunable: &str,
-) -> bool {
-    let tunables = var("GLIBC_TUNABLES").unwrap_or_default();
-    var(variable)
-        .as_deref()
-        .into_iter()
-        .chain(
-            tunables
-                .split(':')
-                .filter_map(|setting| setting.strip_prefix(tunable)?.strip_prefix('=')),
-        )
-        .any(|value| {
-            value.bytes().all(|byte| byte.is_ascii_digit())
-                && value
-                    .parse::<u64>()
-                    .is_ok_and(|value| accepted.contains(&value))
+fn operator_sets(var: &impl Fn(&str) -> Option<String>, variable: &str, tunable: &str) -> bool {
+    var(variable).is_some()
+        || var("GLIBC_TUNABLES").is_some_and(|tunables| {
+            tunables.split(':').any(|setting| {
+                setting
+                    .strip_prefix(tunable)
+                    .is_some_and(|rest| rest.starts_with('='))
+            })
         })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn sets_mmap_threshold(var: impl Fn(&str) -> Option<String>) -> bool {
-    const LARGEST_THRESHOLD: u64 = 32 * 1024 * 1024;
     let budgeted = var("WASM_MEMORY_BUDGET_MODE")
         .and_then(|mode| mode.parse::<PolicyMode>().ok())
         .unwrap_or(PolicyMode::Warn)
@@ -770,19 +757,13 @@ fn sets_mmap_threshold(var: impl Fn(&str) -> Option<String>) -> bool {
         && !operator_sets(
             &var,
             "MALLOC_MMAP_THRESHOLD_",
-            0..=LARGEST_THRESHOLD,
             "glibc.malloc.mmap_threshold",
         )
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn sets_arena_max(var: impl Fn(&str) -> Option<String>) -> bool {
-    !operator_sets(
-        &var,
-        "MALLOC_ARENA_MAX",
-        1..=u64::MAX,
-        "glibc.malloc.arena_max",
-    )
+    !operator_sets(&var, "MALLOC_ARENA_MAX", "glibc.malloc.arena_max")
 }
 
 /// glibc: return large frees to the kernel and cap the arenas at two.
@@ -893,21 +874,16 @@ mod tests {
         assert!(with(&[("WASM_MEMORY_BUDGET_MODE", "enforce")]));
         assert!(!with(&[("WASM_MEMORY_BUDGET_MODE", "off")]));
         assert!(!with(&[("MALLOC_MMAP_THRESHOLD_", "4194304")]));
-        assert!(!with(&[("MALLOC_MMAP_THRESHOLD_", "0")]));
-        assert!(with(&[("MALLOC_MMAP_THRESHOLD_", "")]));
-        assert!(with(&[("MALLOC_MMAP_THRESHOLD_", "1MiB")]));
-        assert!(with(&[("MALLOC_MMAP_THRESHOLD_", "+4194304")]));
-        assert!(!with(&[("MALLOC_MMAP_THRESHOLD_", "33554432")]));
-        assert!(with(&[("MALLOC_MMAP_THRESHOLD_", "33554433")]));
-        assert!(with(&[(
-            "GLIBC_TUNABLES",
-            "glibc.malloc.mmap_threshold=67108864"
-        )]));
+        assert!(!with(&[("MALLOC_MMAP_THRESHOLD_", "")]));
         assert!(!with(&[(
             "GLIBC_TUNABLES",
             "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=4194304"
         )]));
         assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=2")]));
+        assert!(with(&[(
+            "GLIBC_TUNABLES",
+            "glibc.malloc.mmap_thresholds=4194304"
+        )]));
     }
 
     #[test]
@@ -918,25 +894,8 @@ mod tests {
         assert!(with(&[]));
         assert!(with(&[("WASM_MEMORY_BUDGET_MODE", "off")]));
         assert!(!with(&[("MALLOC_ARENA_MAX", "8")]));
-        assert!(!with(&[("MALLOC_ARENA_MAX", "1")]));
-        assert!(with(&[("MALLOC_ARENA_MAX", "")]));
-        assert!(with(&[("MALLOC_ARENA_MAX", "0")]));
-        assert!(with(&[("MALLOC_ARENA_MAX", "two")]));
-        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=0")]));
-        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=")]));
-        assert!(!with(&[(
-            "GLIBC_TUNABLES",
-            "glibc.malloc.arena_max=0:glibc.malloc.arena_max=3"
-        )]));
-        assert!(!with(&[(
-            "GLIBC_TUNABLES",
-            "glibc.malloc.arena_max=3:glibc.malloc.arena_max=0"
-        )]));
-        assert!(with(&[("MALLOC_ARENA_MAX", "+3")]));
-        assert!(!with(&[
-            ("MALLOC_ARENA_MAX", "0"),
-            ("GLIBC_TUNABLES", "glibc.malloc.arena_max=4")
-        ]));
+        assert!(!with(&[("MALLOC_ARENA_MAX", "")]));
+        assert!(!with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=4")]));
         assert!(!with(&[(
             "GLIBC_TUNABLES",
             "glibc.malloc.mmap_threshold=4194304:glibc.malloc.arena_max=4"
@@ -945,6 +904,7 @@ mod tests {
             "GLIBC_TUNABLES",
             "glibc.malloc.mmap_threshold=4194304"
         )]));
+        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_test=4")]));
     }
 
     #[test]
