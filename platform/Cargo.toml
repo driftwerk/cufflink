@@ -97,6 +97,7 @@ schemars = { version = "1", default-features = false, features = ["derive", "std
 cufflink-test-guests = { workspace = true }
 cufflink-testkit = { workspace = true }
 cufflink-native = { workspace = true }
+cufflink-telemetry = { workspace = true, features = ["testing"] }
 cufflink-sql-parse = { workspace = true, features = ["parser"] }
 wat = { workspace = true }
 tempfile = { workspace = true }

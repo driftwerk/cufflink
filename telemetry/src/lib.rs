@@ -1,5 +1,7 @@
 pub mod run;
 pub mod scope;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use cufflink_types::event::attribute::COMPONENT;
 pub use scope::{Kind, Scope};
