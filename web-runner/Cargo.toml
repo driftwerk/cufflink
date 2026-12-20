@@ -47,6 +47,7 @@ sha2 = { workspace = true }
 hex = { workspace = true }
 
 [dev-dependencies]
+cufflink-telemetry = { workspace = true, features = ["testing"] }
 cufflink-testkit = { workspace = true }
 libc = { workspace = true }
 opentelemetry = { workspace = true }

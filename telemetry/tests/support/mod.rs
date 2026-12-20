@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
 use cufflink_telemetry::run::TARGET;
+pub use cufflink_telemetry::testing::undecided;
+use cufflink_telemetry::testing::Lines;
 use cufflink_telemetry::{layers, Component, Exporters, Providers};
 use opentelemetry::logs::AnyValue;
 use opentelemetry::trace::{SpanId, TraceId};
@@ -11,7 +13,6 @@ use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tracing::{Span, Subscriber};
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Registry};
 
@@ -52,34 +53,15 @@ impl LogExporter for Kept<SdkLogRecord> {
     }
 }
 
-impl std::io::Write for Kept<u8> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.keep(bytes.iter().copied());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl MakeWriter<'_> for Kept<u8> {
-    type Writer = Self;
-
-    fn make_writer(&self) -> Self {
-        self.clone()
-    }
-}
-
 pub struct Sinks {
     providers: Providers,
     spans: Kept<SpanData>,
     logs: Kept<SdkLogRecord>,
-    stdout: Kept<u8>,
+    stdout: Lines,
 }
 
 pub fn subscriber() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
-    let (spans, logs, stdout) = (Kept::new(), Kept::new(), Kept::new());
+    let (spans, logs, stdout) = (Kept::new(), Kept::new(), Lines::default());
     let (subscriber, providers) = layers(
         Component::Platform,
         EnvFilter::new("trace"),
@@ -101,37 +83,9 @@ pub fn subscriber() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
     )
 }
 
-// A callsite first hit on another test's thread while this test's dispatcher registers can cache
-// Interest::never and lose its events here; a global default that is always undecided rules that out.
-pub fn undecided() {
-    static UNDECIDED: std::sync::Once = std::sync::Once::new();
-    UNDECIDED.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(Undecided);
-    });
-}
-
 pub fn scoped() -> (impl Subscriber + Send + Sync + 'static, Sinks) {
     undecided();
     subscriber()
-}
-
-struct Undecided;
-
-impl Subscriber for Undecided {
-    fn register_callsite(&self, _: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
-        tracing::subscriber::Interest::sometimes()
-    }
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        false
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, _: &tracing::Event<'_>) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 pub fn exported_by(run: impl FnOnce()) -> Exported {
@@ -154,8 +108,9 @@ impl Sinks {
         Exported {
             spans: self.spans.all(),
             logs: self.logs.all(),
-            lines: String::from_utf8(self.stdout.all())
-                .expect("stdout is UTF-8")
+            lines: self
+                .stdout
+                .text()
                 .lines()
                 .map(|line| serde_json::from_str(line).expect("a JSON line"))
                 .collect(),
