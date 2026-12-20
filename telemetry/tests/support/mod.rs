@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
 use cufflink_telemetry::run::TARGET;
-use cufflink_telemetry::testing::{undecided, Lines};
+pub use cufflink_telemetry::testing::undecided;
+use cufflink_telemetry::testing::Lines;
 use cufflink_telemetry::{layers, Component, Exporters, Providers};
 use opentelemetry::logs::AnyValue;
 use opentelemetry::trace::{SpanId, TraceId};
@@ -12,7 +13,6 @@ use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tracing::{Span, Subscriber};
-use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{EnvFilter, Registry};
 

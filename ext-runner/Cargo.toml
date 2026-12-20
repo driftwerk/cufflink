@@ -39,6 +39,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+cufflink-telemetry = { workspace = true, features = ["testing"] }
 base64 = { workspace = true }
 cufflink-test-guests = { workspace = true }
 cufflink-testkit = { workspace = true }
