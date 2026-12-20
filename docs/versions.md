@@ -1576,10 +1576,13 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   requests over many blocking threads therefore left the process's resident
   memory higher after each burst, until a container limit ended it. The
   platform and the worker now set `M_ARENA_MAX` to 2 before any runtime thread
-  starts, in every budget mode, unless `MALLOC_ARENA_MAX` or
-  `glibc.malloc.arena_max` in `GLIBC_TUNABLES` sets it. An empty, zero or
-  invalid `MALLOC_ARENA_MAX` leaves the cap in place. The trade-off is that
-  more threads share each arena's lock ([deployment](deployment.md)).
+  starts, in every budget mode. `MALLOC_ARENA_MAX`, or
+  `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, overrides it: set at all,
+  whatever its value, even an empty one, it is the operator's, and glibc
+  interprets it, as with `MALLOC_MMAP_THRESHOLD_`. A `GLIBC_TUNABLES` entry
+  counts for either setting only when it names exactly its tunable. The
+  trade-off is that more threads share each arena's lock
+  ([deployment](deployment.md)).
 
 **Upgrading (operators):** nothing to set. An install that already sets
 `MALLOC_ARENA_MAX` keeps its own value. Alerts on
