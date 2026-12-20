@@ -742,10 +742,16 @@ fn operator_sets(
     least: u64,
     tunable: &str,
 ) -> bool {
-    var(variable)
-        .and_then(|value| value.parse::<u64>().ok())
-        .is_some_and(|value| value >= least)
-        || var("GLIBC_TUNABLES").is_some_and(|tunables| tunables.contains(tunable))
+    let tuned = var("GLIBC_TUNABLES").and_then(|tunables| {
+        tunables
+            .split(':')
+            .find_map(|setting| setting.strip_prefix(tunable)?.strip_prefix('='))
+            .map(str::to_owned)
+    });
+    [var(variable), tuned]
+        .into_iter()
+        .flatten()
+        .any(|value| value.parse::<u64>().is_ok_and(|value| value >= least))
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
@@ -901,6 +907,16 @@ mod tests {
         assert!(with(&[("MALLOC_ARENA_MAX", "")]));
         assert!(with(&[("MALLOC_ARENA_MAX", "0")]));
         assert!(with(&[("MALLOC_ARENA_MAX", "two")]));
+        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=0")]));
+        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max=")]));
+        assert!(!with(&[(
+            "GLIBC_TUNABLES",
+            "glibc.malloc.arena_max=0:glibc.malloc.arena_max=3"
+        )]));
+        assert!(!with(&[
+            ("MALLOC_ARENA_MAX", "0"),
+            ("GLIBC_TUNABLES", "glibc.malloc.arena_max=4")
+        ]));
         assert!(!with(&[(
             "GLIBC_TUNABLES",
             "glibc.malloc.mmap_threshold=4194304:glibc.malloc.arena_max=4"
