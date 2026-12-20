@@ -653,8 +653,10 @@ answered as before. Back on v0.43.0, `cufflink_host_storage_v2_total` counts
 only `upload` and `head` again, so an alert on a failed download, delete or
 presign goes quiet; no call logs a `cufflink::storage` warn line, a failed
 upload or head logs nothing and the others log `[wasm] s3_*` `ERROR` lines;
-and the platform and the worker again let glibc open up to eight arenas per
-core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them.
+the platform and the worker again let glibc open up to eight arenas per
+core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them; and
+the mmap threshold check again counts any `GLIBC_TUNABLES` holding the
+tunable's name.
 
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
@@ -1570,13 +1572,18 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
     refuses counts each of its objects as `too_large`, and the objects a
     batch had not read when it ended count as `too_large` for a size
     refusal, `timeout` for a deadline and `backend` for a result the
-    platform could not write, with one warn line for the batch.
-  - These calls warn as an upload or head does. Their failures were `ERROR`
-    lines prefixed `[wasm] s3_*`; they are now `WARN` lines under
-    `cufflink::storage`. A failed object of a `download_many`, which logged
-    nothing, now logs one too.
+    platform could not write, with one warn line for the batch when a
+    deadline or an unwritten result ended it.
+  - These calls warn as an upload or head does. Their store and deadline
+    failures were `ERROR` lines prefixed `[wasm] s3_*`; they are now `WARN`
+    lines under `cufflink::storage`. A failed object of a `download_many`,
+    which logged nothing, now logs one too. A `download_many` whose items
+    cannot be parsed still logs `[wasm] s3_download_many: bad input` as an
+    `ERROR`.
   - What the guest is answered is unchanged.
-  - A streamed object response and the image transforms are not counted.
+  - A call whose arguments the platform could not read from the guest or
+    hold, a streamed object response and the image transforms are not
+    counted.
 - **The platform caps glibc's allocator arenas at two.** On glibc every new
   thread gets an arena of its own, up to eight per core, and memory freed in
   one is reused only by the threads allocating there. A burst of deploys or
@@ -1597,14 +1604,16 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
 **Dependencies.**
 
 - The web runner's image is built on the current `node:26.15.0-slim`
-  digest, and `docker-compose.yml` pins the current digests of its images,
-  now Tempo's and Loki's too (2.10 and 3.7).
+  digest, and `docker-compose.yml` pins the current digests of its images
+  (Prometheus 3.17, Grafana 13.4, the OpenTelemetry collector 0.167), now
+  Tempo's and Loki's too (2.10 and 3.7).
 
 **Upgrading (operators):** nothing to set. An install that already sets
 `MALLOC_ARENA_MAX` keeps its own value. Alerts on
 `cufflink_host_storage_v2_total` that filter on `op` should add the new ops,
-and an alert on the old `[wasm] s3_*` error lines should move to the
-counter or to `WARN` lines under target `cufflink::storage`.
+and an alert on the old `[wasm] s3_*` error lines for store or deadline
+failures should move to the counter or to `WARN` lines under target
+`cufflink::storage`.
 
 Crates: a patch release of the crate set, so the tagged commit publishes
 every crate, each unchanged in its API: cufflink-types,
