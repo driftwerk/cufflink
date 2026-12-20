@@ -647,6 +647,13 @@ has a migration. A web bundle built by a v0.43.0 CLI is deployed only by a
 CLI of v0.43.0 or newer ([CLI, SDK and platform
 together](#cli-sdk-and-platform-together)).
 
+Rolling a platform back from v0.43.1 to v0.43.0 needs nothing undone:
+neither the platform nor the web runner has a migration, and the guest is
+answered as before. Back on v0.43.0, `cufflink_host_storage_v2_total` counts
+only `upload` and `head` again, so an alert on a failed download, delete or
+presign goes quiet, and the platform's allocator again opens an arena per
+thread unless `MALLOC_ARENA_MAX` caps it.
+
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
 and v0.40.5 receives that upload whole again before it writes it, holding
@@ -1540,6 +1547,51 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in v0.43.1
+
+- **Every guest object-storage call is counted.**
+  `cufflink_host_storage_v2_total{op, result}` counted only `upload` and
+  `head`. It now also counts `download`, `delete`, `presign_upload` and
+  `presign_download` with the same results, so an alert on the counter sees a
+  failed download or delete
+  ([metrics](observability.md#metrics)).
+  - A download of a missing object is `not_found`, and one refused for its
+    size (the fan-out cap, the response cap or the run's memory budget)
+    `too_large`. Each object of a `download_many` counts as one `download`,
+    including the objects it had not read when a size refusal or a deadline
+    ended it.
+  - A `not_configured`, `timeout` or `backend` result logs the same
+    `cufflink::storage` warn line as an upload or head, with the store's
+    whole error chain, in place of the old `[wasm] s3_* error` lines.
+  - What the guest is answered is unchanged.
+  - A streamed object response and the image transforms are not counted.
+- **A failed upload or head is warned with the store's whole error** under
+  target `cufflink::storage`, with its `op` and `kind`; the guest is still
+  told only the outermost text. A denied or too-large call is the guest's own
+  refusal and is counted, not warned.
+- **The platform caps glibc's allocator arenas at two.** On glibc every new
+  thread gets an arena of its own, up to eight per core, and memory freed in
+  one is reused only by the threads allocating there. A burst of deploys or
+  requests over many blocking threads therefore left the process's resident
+  memory higher after each burst, until a container limit ended it. The
+  platform and the worker now set `M_ARENA_MAX` to 2 before any runtime thread
+  starts, in every budget mode, unless `MALLOC_ARENA_MAX` or
+  `glibc.malloc.arena_max` in `GLIBC_TUNABLES` sets it. An empty, zero or
+  invalid `MALLOC_ARENA_MAX` leaves the cap in place. The trade-off is that
+  more threads share each arena's lock ([deployment](deployment.md)).
+
+**Upgrading (operators):** nothing to set. An install that already sets
+`MALLOC_ARENA_MAX` keeps its own value. Alerts on
+`cufflink_host_storage_v2_total` that filter on `op` should add the new ops.
+
+Crates: a patch release of the crate set, so the tagged commit publishes
+every crate, each unchanged in its API: cufflink-types,
+cufflink-sdk-macros, cufflink-migrate, cufflink-pgcodec and cufflink
+0.27.1, cufflink-fn 0.43.1, cufflink-cli 0.34.1, cufflink-native 0.15.1,
+cufflink-sql-parse 0.7.1, cufflink-nats 0.9.18 and cufflink-model 0.1.20.
+`cufflink init` still scaffolds `cufflink = "0.27"` and
+`cufflink-fn = "0.43"`.
 
 ## Changes in v0.43.0
 
