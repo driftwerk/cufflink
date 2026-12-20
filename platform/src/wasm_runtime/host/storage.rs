@@ -1,4 +1,4 @@
-use super::util::{ended, exchange};
+use super::util::exchange;
 use super::{
     block_on_bounded, fanout_concurrency, read_guest_string, wrap, write_in_order, BatchResult,
     HostIoError, HostState, ResponseText,
@@ -438,6 +438,7 @@ impl HostState {
 
     fn guest_storage(
         &self,
+        op: &'static str,
         bucket: &str,
         key: &str,
         acl: Option<CannedAcl>,
@@ -445,26 +446,55 @@ impl HostState {
         if key.is_empty() {
             return Err(error(StorageErrorKind::Denied, "the key is empty"));
         }
-        self.storage_for(bucket, &[key], acl).map_err(|refused| {
-            let kind = match refused {
-                Unserved::Denied(_) => StorageErrorKind::Denied,
-                Unserved::NotConfigured(_) => StorageErrorKind::NotConfigured,
-                Unserved::Backend(_) => StorageErrorKind::Backend,
-            };
-            error(kind, refused.to_string())
-        })
+        self.storage_for(bucket, &[key], acl)
+            .map_err(|refused| unserved(op, refused))
     }
 
     fn stored<T>(
         &self,
+        op: &'static str,
         call: impl std::future::Future<Output = eyre::Result<T>>,
     ) -> Result<T, StorageErrorEnvelope> {
-        block_on_bounded(&self.bounds(), async {
-            call.await
-                .map_err(|e| error(StorageErrorKind::Backend, e.to_string()))
-        })
-        .map_err(|e| ended(e, |waited| error(StorageErrorKind::Timeout, waited)))
+        block_on_bounded(&self.bounds(), call).map_err(|ended| unstored(op, ended))
     }
+}
+
+/// The guest's answer to a call no store was resolved for. A refusal is the
+/// guest's own and is not warned; a store that is missing or failed is, with
+/// its whole error.
+fn unserved(op: &'static str, refused: Unserved) -> StorageErrorEnvelope {
+    let (kind, cause) = match &refused {
+        Unserved::Denied(_) => (StorageErrorKind::Denied, None),
+        Unserved::NotConfigured(why) => (StorageErrorKind::NotConfigured, Some((*why).to_string())),
+        Unserved::Backend(e) => (StorageErrorKind::Backend, Some(format!("{e:#}"))),
+    };
+    if let Some(cause) = cause {
+        warn_failed(op, kind, &cause);
+    }
+    error(kind, refused.to_string())
+}
+
+/// The guest's answer to a store call that ended without a result: the
+/// store's error or the run's deadline, warned with the whole error chain,
+/// which can name the bucket, key and host, while the guest is told only its
+/// outermost text.
+fn unstored(op: &'static str, ended: HostIoError<eyre::Report>) -> StorageErrorEnvelope {
+    let (kind, cause) = match &ended {
+        HostIoError::Failed(e) => (StorageErrorKind::Backend, format!("{e:#}")),
+        waited => (StorageErrorKind::Timeout, waited.to_string()),
+    };
+    warn_failed(op, kind, &cause);
+    error(kind, ended.to_string())
+}
+
+fn warn_failed(op: &'static str, kind: StorageErrorKind, cause: &str) {
+    tracing::warn!(
+        target: "cufflink::storage",
+        op,
+        kind = kind.as_str(),
+        error = %cause,
+        "object storage call failed"
+    );
 }
 
 pub(super) fn register_v2(
@@ -513,29 +543,11 @@ fn count(op: &'static str, result: &'static str) {
         .increment(1);
 }
 
-/// One warn line for a call that failed, so the store's own error, which the
-/// guest may drop, is kept with the run's trace.
-fn warn_failed(op: &'static str, failed: &StorageErrorEnvelope) {
-    tracing::warn!(
-        target: "cufflink_storage",
-        op,
-        kind = failed.kind.as_str(),
-        error = %failed.message,
-        "object storage call failed"
-    );
-}
-
 fn uploaded(
     acl: Option<CannedAcl>,
     outcome: Result<UploadResponse, StorageErrorEnvelope>,
 ) -> UploadResponse {
-    let result = outcome.as_ref().map_or_else(
-        |e| {
-            warn_failed("upload", e);
-            e.kind.as_str()
-        },
-        |_| "ok",
-    );
+    let result = outcome.as_ref().map_or_else(|e| e.kind.as_str(), |_| "ok");
     count("upload", result);
     if let Some(acl) = acl {
         metrics::counter!("cufflink_host_storage_acl_total", "acl" => acl.as_str(), "result" => result)
@@ -550,10 +562,7 @@ fn headed(outcome: Result<HeadResponse, StorageErrorEnvelope>) -> HeadResponse {
         match &outcome {
             Ok(HeadResponse::NotFound) => "not_found",
             Ok(_) => "ok",
-            Err(e) => {
-                warn_failed("head", e);
-                e.kind.as_str()
-            }
+            Err(e) => e.kind.as_str(),
         },
     );
     outcome.unwrap_or_else(HeadResponse::Error)
@@ -568,12 +577,15 @@ fn upload(
         state.limits.max_guest_len,
     );
     let options = admit(&request, cap)?;
-    let storage = state.guest_storage(&request.bucket, &request.key, request.acl)?;
+    let storage = state.guest_storage("upload", &request.bucket, &request.key, request.acl)?;
     let UploadRequest {
         bucket, key, body, ..
     } = request;
     state
-        .stored(storage.upload_to_bucket_with(&bucket, &key, body, &options))
+        .stored(
+            "upload",
+            storage.upload_to_bucket_with(&bucket, &key, body, &options),
+        )
         .map(|stored| UploadResponse::Ok {
             etag: stored.etag,
             size: stored.size,
@@ -581,9 +593,12 @@ fn upload(
 }
 
 fn head(state: &HostState, request: &HeadRequest) -> Result<HeadResponse, StorageErrorEnvelope> {
-    let storage = state.guest_storage(&request.bucket, &request.key, None)?;
+    let storage = state.guest_storage("head", &request.bucket, &request.key, None)?;
     state
-        .stored(storage.head_in_bucket(&request.bucket, &request.key))
+        .stored(
+            "head",
+            storage.head_in_bucket(&request.bucket, &request.key),
+        )
         .map(|found| {
             found.map_or(HeadResponse::NotFound, |meta| HeadResponse::Found {
                 size: meta.size,
@@ -676,70 +691,118 @@ mod v2_tests {
         admit(&request, MAX).expect_err("refused").kind
     }
 
-    fn warned(call: impl FnOnce()) -> String {
-        #[derive(Clone, Default)]
-        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Lines {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("lines").extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    struct Undecided;
+
+    impl tracing::Subscriber for Undecided {
+        fn register_callsite(&self, _: &tracing::Metadata<'_>) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
         }
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            false
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, _: &tracing::Event<'_>) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lines").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `call` logs on this thread. A global default that is always
+    /// undecided keeps a callsite first hit on another test's thread from
+    /// caching `Interest::never`.
+    fn warned<T>(call: impl FnOnce() -> T) -> (T, String) {
+        static UNDECIDED: std::sync::Once = std::sync::Once::new();
+        UNDECIDED.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(Undecided);
+        });
         let lines = Lines::default();
         let writer = lines.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
-        tracing::subscriber::with_default(subscriber, call);
+        let answered = tracing::subscriber::with_default(subscriber, call);
         let bytes = lines.0.lock().expect("lines").clone();
-        String::from_utf8(bytes).expect("utf-8")
+        (answered, String::from_utf8(bytes).expect("utf-8"))
     }
 
     #[test]
-    fn a_failed_call_is_warned_with_its_kind_and_the_store_s_error() {
-        let upload = warned(|| {
-            uploaded(
-                None,
-                Err(error(
-                    StorageErrorKind::Timeout,
-                    "host call timed out after 9s",
-                )),
-            );
-        });
-        assert!(upload.contains("WARN"), "{upload}");
-        assert!(upload.contains("cufflink_storage"), "{upload}");
-        assert!(upload.contains("object storage call failed"), "{upload}");
-        assert!(upload.contains("op=\"upload\""), "{upload}");
-        assert!(upload.contains("kind=\"timeout\""), "{upload}");
+    fn a_store_error_is_warned_with_its_whole_chain_and_answered_its_outer_text() {
+        let failed = eyre::eyre!("connection reset by peer").wrap_err("s3 upload failed for a/b");
+        let (answered, line) = warned(|| unstored("upload", HostIoError::Failed(failed)));
+        assert_eq!(answered.kind, StorageErrorKind::Backend);
+        assert_eq!(answered.message, "s3 upload failed for a/b");
         assert!(
-            upload.contains("error=host call timed out after 9s"),
-            "{upload}"
+            line.contains(" WARN cufflink::storage: object storage call failed"),
+            "{line}"
         );
-        let head = warned(|| {
-            headed(Err(error(StorageErrorKind::Backend, "connection reset")));
-        });
-        assert!(head.contains("op=\"head\""), "{head}");
-        assert!(head.contains("kind=\"backend\""), "{head}");
-        assert!(head.contains("error=connection reset"), "{head}");
+        assert!(line.contains("op=\"upload\" kind=\"backend\""), "{line}");
+        assert!(
+            line.contains("error=s3 upload failed for a/b: connection reset by peer"),
+            "{line}"
+        );
     }
 
     #[test]
-    fn a_call_that_succeeds_or_finds_nothing_is_not_warned() {
-        let quiet = warned(|| {
-            uploaded(
-                None,
-                Ok(UploadResponse::Ok {
-                    etag: None,
-                    size: 1,
-                }),
-            );
-            headed(Ok(HeadResponse::NotFound));
+    fn a_call_the_deadline_cut_is_warned_and_answered_as_a_timeout() {
+        let (answered, line) = warned(|| {
+            unstored(
+                "head",
+                HostIoError::TimedOut(std::time::Duration::from_secs(30)),
+            )
         });
+        assert_eq!(answered.kind, StorageErrorKind::Timeout);
+        assert_eq!(answered.message, "host call timed out after 30s");
+        assert!(line.contains("op=\"head\" kind=\"timeout\""), "{line}");
+        assert!(
+            line.contains("error=host call timed out after 30s"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_store_that_is_missing_or_failed_is_warned_and_a_refusal_is_not() {
+        let (denied, quiet) = warned(|| {
+            unserved(
+                "upload",
+                Unserved::Denied(crate::policy::Denied {
+                    key: crate::policy::PolicyKey::StorageScope,
+                    code: "outside_scope",
+                }),
+            )
+        });
+        assert_eq!(denied.kind, StorageErrorKind::Denied);
         assert_eq!(quiet, "");
+        let (missing, line) = warned(|| unserved("head", Unserved::NotConfigured("no store")));
+        assert_eq!(missing.kind, StorageErrorKind::NotConfigured);
+        assert!(
+            line.contains("op=\"head\" kind=\"not_configured\" error=no store"),
+            "{line}"
+        );
+        let failed = eyre::eyre!("credentials unreadable").wrap_err("the bucket's store");
+        let (backend, line) = warned(|| unserved("upload", Unserved::Backend(failed)));
+        assert_eq!(backend.kind, StorageErrorKind::Backend);
+        assert_eq!(backend.message, "the bucket's store");
+        assert!(
+            line.contains("error=the bucket's store: credentials unreadable"),
+            "{line}"
+        );
     }
 
     #[test]
