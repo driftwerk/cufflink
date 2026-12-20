@@ -60,7 +60,8 @@ platform or worker past its container's limit.
   requests and responses are charged to the budget. On glibc startup sets
   `M_MMAP_THRESHOLD` to 1 MiB unless the mode is `off`, so freed buffers of
   a mebibyte or more go back to the kernel; a decimal `MALLOC_MMAP_THRESHOLD_`,
-  or `glibc.malloc.mmap_threshold` in `GLIBC_TUNABLES`, still overrides it.
+  or `glibc.malloc.mmap_threshold` in `GLIBC_TUNABLES`, of at most 32 MiB
+  (glibc ignores a larger one) still overrides it.
 - **Two allocator arenas.** On glibc the platform and every worker also set
   `M_ARENA_MAX` to 2 at startup, in every mode. glibc otherwise gives each
   new thread an arena of its own, up to eight per core, and memory freed in
