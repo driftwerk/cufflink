@@ -1149,7 +1149,10 @@ threshold. Every host buffer of a mebibyte or more is then `mmap`ed and
 returned to the kernel when freed, so the ledger's credits for large host
 buffers are real reductions of resident memory. Smaller blocks fragment as
 they do today, inside the reserve. `MALLOC_MMAP_THRESHOLD_` in the
-environment still overrides it.
+environment still overrides it. Startup also calls `mallopt(M_ARENA_MAX, 2)`
+in every mode, so what a burst over many threads frees stays in two arenas
+that later work reuses, rather than in an arena for each thread;
+`MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` overrides it.
 
 ### 5.3 Variables
 

@@ -69,8 +69,8 @@ platform or worker past its container's limit.
   in arenas that later work never reuses, and the process's resident memory
   steps up with each burst instead of returning to its baseline. Two arenas
   keep what one burst frees for the next, at the cost of more threads
-  sharing each arena's lock. `MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max`
-  in `GLIBC_TUNABLES`, overrides it.
+  sharing each arena's lock. A positive `MALLOC_ARENA_MAX`, or
+  `glibc.malloc.arena_max` in `GLIBC_TUNABLES`, overrides it.
 - **Event streams.** An open stream holds share for its life, about what
   it retains, usually under a KiB and under `enforce` at most 1 MiB: an
   opening past that, or with `state` past 64 KiB of text, is refused. Open

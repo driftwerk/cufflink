@@ -736,8 +736,15 @@ impl Budget {
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
-fn operator_sets(var: &impl Fn(&str) -> Option<String>, variable: &str, tunable: &str) -> bool {
-    var(variable).is_some()
+fn operator_sets(
+    var: &impl Fn(&str) -> Option<String>,
+    variable: &str,
+    least: u64,
+    tunable: &str,
+) -> bool {
+    var(variable)
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|value| value >= least)
         || var("GLIBC_TUNABLES").is_some_and(|tunables| tunables.contains(tunable))
 }
 
@@ -751,35 +758,31 @@ fn sets_mmap_threshold(var: impl Fn(&str) -> Option<String>) -> bool {
         && !operator_sets(
             &var,
             "MALLOC_MMAP_THRESHOLD_",
+            0,
             "glibc.malloc.mmap_threshold",
         )
 }
 
 #[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
 fn sets_arena_max(var: impl Fn(&str) -> Option<String>) -> bool {
-    !operator_sets(&var, "MALLOC_ARENA_MAX", "glibc.malloc.arena_max")
+    !operator_sets(&var, "MALLOC_ARENA_MAX", 1, "glibc.malloc.arena_max")
 }
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn allocator_parameter(name: &str, parameter: libc::c_int, value: libc::c_int) {
-    // SAFETY: mallopt only sets an allocator parameter, and runs before the runtime starts.
-    if unsafe { libc::mallopt(parameter, value) } == 0 {
-        tracing::warn!(target: "cufflink::wasm::budget", "mallopt({name}) was refused");
-    }
-}
-
-/// Returns freed blocks of a mebibyte or more to the kernel, and keeps every
-/// thread's allocations in two arenas: with an arena for each busy thread,
-/// what a burst of compiles frees stays in arenas no later thread reuses.
+/// glibc: return large frees to the kernel and cap the arenas at two.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 fn configure_allocator() {
     const ONE_MIB: libc::c_int = 1024 * 1024;
     const ARENAS: libc::c_int = 2;
-    if sets_mmap_threshold(cufflink_settings::process_var) {
-        allocator_parameter("M_MMAP_THRESHOLD", libc::M_MMAP_THRESHOLD, ONE_MIB);
-    }
-    if sets_arena_max(cufflink_settings::process_var) {
-        allocator_parameter("M_ARENA_MAX", libc::M_ARENA_MAX, ARENAS);
+    // SAFETY: mallopt only sets allocator parameters, and runs before the runtime starts a
+    // thread. glibc accepts both values (a threshold up to half its largest heap, any arena
+    // count above zero), so the results carry nothing to act on.
+    unsafe {
+        if sets_mmap_threshold(cufflink_settings::process_var) {
+            libc::mallopt(libc::M_MMAP_THRESHOLD, ONE_MIB);
+        }
+        if sets_arena_max(cufflink_settings::process_var) {
+            libc::mallopt(libc::M_ARENA_MAX, ARENAS);
+        }
     }
 }
 
@@ -876,6 +879,9 @@ mod tests {
         assert!(with(&[("WASM_MEMORY_BUDGET_MODE", "enforce")]));
         assert!(!with(&[("WASM_MEMORY_BUDGET_MODE", "off")]));
         assert!(!with(&[("MALLOC_MMAP_THRESHOLD_", "4194304")]));
+        assert!(!with(&[("MALLOC_MMAP_THRESHOLD_", "0")]));
+        assert!(with(&[("MALLOC_MMAP_THRESHOLD_", "")]));
+        assert!(with(&[("MALLOC_MMAP_THRESHOLD_", "1MiB")]));
         assert!(!with(&[(
             "GLIBC_TUNABLES",
             "glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=4194304"
@@ -891,6 +897,10 @@ mod tests {
         assert!(with(&[]));
         assert!(with(&[("WASM_MEMORY_BUDGET_MODE", "off")]));
         assert!(!with(&[("MALLOC_ARENA_MAX", "8")]));
+        assert!(!with(&[("MALLOC_ARENA_MAX", "1")]));
+        assert!(with(&[("MALLOC_ARENA_MAX", "")]));
+        assert!(with(&[("MALLOC_ARENA_MAX", "0")]));
+        assert!(with(&[("MALLOC_ARENA_MAX", "two")]));
         assert!(!with(&[(
             "GLIBC_TUNABLES",
             "glibc.malloc.mmap_threshold=4194304:glibc.malloc.arena_max=4"

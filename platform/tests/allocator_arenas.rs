@@ -24,6 +24,12 @@ fn arenas() -> usize {
 
 #[test]
 fn threads_that_allocate_at_once_share_two_arenas() {
+    assert!(
+        std::env::var_os("MALLOC_ARENA_MAX").is_none()
+            && !std::env::var("GLIBC_TUNABLES")
+                .is_ok_and(|tunables| tunables.contains("arena_max")),
+        "run without MALLOC_ARENA_MAX or an arena_max tunable, which glibc reads at exec"
+    );
     let runtime = budget::runtime().expect("runtime");
     let barrier = Arc::new(Barrier::new(THREADS));
     let sizes = runtime.block_on(futures_util::future::join_all((0..THREADS).map(|_| {
