@@ -16,6 +16,7 @@ use cufflink_types::host::storage::{
 };
 use reqwest::header::HeaderValue;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use wasmtime::{Caller, Linker};
 
@@ -47,7 +48,7 @@ pub(super) fn register(
                 key_len
             ));
 
-            let Some(storage) = caller.data().guest_store("s3_download", &bucket, &[&key]) else {
+            let Some(storage) = caller.data().counted_store("download", &bucket, &[&key]) else {
                 return -1;
             };
 
@@ -55,18 +56,21 @@ pub(super) fn register(
             let limits = Arc::clone(&caller.data().limits);
             let mut hold = caller.data().hold();
 
-            let result = block_on_bounded(&caller.data().bounds(), async {
-                let bytes = fetch_object(
-                    &storage,
-                    &bucket,
-                    &key,
-                    &mut hold,
-                    &limits.budget.caps,
-                    "s3_download",
-                )
-                .await?;
-                Ok::<String, Fetch>(general_purpose::STANDARD.encode(bytes))
-            });
+            let result = read(
+                "download",
+                block_on_bounded(&caller.data().bounds(), async {
+                    let bytes = fetch_object(
+                        &storage,
+                        &bucket,
+                        &key,
+                        &mut hold,
+                        &limits.budget.caps,
+                        "s3_download",
+                    )
+                    .await?;
+                    Ok::<String, Fetch>(general_purpose::STANDARD.encode(bytes))
+                }),
+            );
 
             match result {
                 Ok(b64) => {
@@ -77,10 +81,7 @@ pub(super) fn register(
                 Err(HostIoError::Failed(Fetch::Refused(refused))) => {
                     caller.data_mut().refused(refused)
                 }
-                Err(e) => {
-                    tracing::error!("[wasm] s3_download error: {}", e);
-                    -1
-                }
+                Err(_) => -1,
             }
         },
     )?;
@@ -115,10 +116,16 @@ pub(super) fn register(
                     let store = caller
                         .data()
                         .storage_for(&item.bucket, &[&item.key], None)
-                        .map_err(|refused| item_refusal(&refused));
+                        .map_err(|refused| {
+                            count("download", refusal_kind("download", &refused).as_str());
+                            item_refusal(&refused)
+                        });
                     (item, store, parsed.sibling())
                 })
                 .collect();
+            let fetching = items.iter().filter(|(_, store, _)| store.is_ok()).count();
+            let finished = AtomicUsize::new(0);
+            let finished = &finished;
             caller.data_mut().clear_host_response();
             let mut hold = caller.data().hold();
 
@@ -128,9 +135,14 @@ pub(super) fn register(
                         Ok(storage) => storage,
                         Err(refused) => return Ok((BatchResult::err(&refused), held)),
                     };
-                    match fetch_object(&storage, &item.bucket, &item.key, &mut held, caps, PATH)
-                        .await
-                    {
+                    let fetched = read(
+                        "download",
+                        fetch_object(&storage, &item.bucket, &item.key, &mut held, caps, PATH)
+                            .await
+                            .map_err(HostIoError::Failed),
+                    );
+                    finished.fetch_add(1, Ordering::Relaxed);
+                    match fetched {
                         Ok(bytes) => {
                             let b64 = general_purpose::STANDARD.encode(bytes);
                             Ok((
@@ -138,8 +150,8 @@ pub(super) fn register(
                                 held,
                             ))
                         }
-                        Err(Fetch::Failed(e)) => Ok((BatchResult::err(&e.to_string()), held)),
-                        Err(Fetch::Refused(refused)) => Err(refused),
+                        Err(HostIoError::Failed(Fetch::Refused(refused))) => Err(refused),
+                        Err(ended) => Ok((BatchResult::err(&ended.to_string()), held)),
                     }
                 });
                 let mut text = ResponseText::new(&mut hold, caps, PATH);
@@ -157,8 +169,19 @@ pub(super) fn register(
                 Err(HostIoError::Failed(ChargedJsonError::Capacity(refused))) => {
                     caller.data_mut().refused(refused)
                 }
-                Err(e) => {
+                Err(HostIoError::Failed(ChargedJsonError::Syntax(e))) => {
                     tracing::error!("[wasm] s3_download_many error: {}", e);
+                    -1
+                }
+                Err(cut) => {
+                    let unsettled = fetching - finished.load(Ordering::Relaxed);
+                    if unsettled > 0 {
+                        counted(
+                            "download",
+                            ended_kind("download", &cut).as_str(),
+                            unsettled as u64,
+                        );
+                    }
                     -1
                 }
             }
@@ -199,24 +222,27 @@ pub(super) fn register(
 
             let Some(storage) = caller
                 .data()
-                .guest_store("s3_presign_upload", &bucket, &[&key])
+                .counted_store("presign_upload", &bucket, &[&key])
             else {
                 return -1;
             };
 
-            let result = block_on_bounded(&caller.data().bounds(), async {
-                let url = storage
-                    .presign_upload_to_bucket(&bucket, &key, &content_type, expires_secs as u64)
-                    .await?;
-                Ok::<String, eyre::Report>(url)
-            });
+            let signed = settled(
+                "presign_upload",
+                block_on_bounded(
+                    &caller.data().bounds(),
+                    storage.presign_upload_to_bucket(
+                        &bucket,
+                        &key,
+                        &content_type,
+                        expires_secs as u64,
+                    ),
+                ),
+            );
 
-            match result {
-                Ok(url) => caller.data_mut().respond("s3_presign_upload", url),
-                Err(e) => {
-                    tracing::error!("[wasm] s3_presign_upload error: {}", e);
-                    -1
-                }
+            match signed {
+                Some(url) => caller.data_mut().respond("s3_presign_upload", url),
+                None => -1,
             }
         },
     )?;
@@ -247,24 +273,22 @@ pub(super) fn register(
 
             let Some(storage) = caller
                 .data()
-                .guest_store("s3_presign_download", &bucket, &[&key])
+                .counted_store("presign_download", &bucket, &[&key])
             else {
                 return -1;
             };
 
-            let result = block_on_bounded(&caller.data().bounds(), async {
-                let url = storage
-                    .presign_download_to_bucket(&bucket, &key, expires_secs as u64)
-                    .await?;
-                Ok::<String, eyre::Report>(url)
-            });
+            let signed = settled(
+                "presign_download",
+                block_on_bounded(
+                    &caller.data().bounds(),
+                    storage.presign_download_to_bucket(&bucket, &key, expires_secs as u64),
+                ),
+            );
 
-            match result {
-                Ok(url) => caller.data_mut().respond("s3_presign_download", url),
-                Err(e) => {
-                    tracing::error!("[wasm] s3_presign_download error: {}", e);
-                    -1
-                }
+            match signed {
+                Some(url) => caller.data_mut().respond("s3_presign_download", url),
+                None => -1,
             }
         },
     )?;
@@ -292,22 +316,18 @@ pub(super) fn register(
                 key_len
             ));
 
-            let Some(storage) = caller.data().guest_store("s3_delete", &bucket, &[&key]) else {
+            let Some(storage) = caller.data().counted_store("delete", &bucket, &[&key]) else {
                 return -1;
             };
 
-            let result = block_on_bounded(&caller.data().bounds(), async {
-                storage.delete_from_bucket(&bucket, &key).await?;
-                Ok::<(), eyre::Report>(())
-            });
-
-            match result {
-                Ok(()) => 0,
-                Err(e) => {
-                    tracing::error!("[wasm] s3_delete error: {}", e);
-                    -1
-                }
-            }
+            settled(
+                "delete",
+                block_on_bounded(
+                    &caller.data().bounds(),
+                    storage.delete_from_bucket(&bucket, &key),
+                ),
+            )
+            .map_or(-1, |()| 0)
         },
     )?;
 
@@ -316,6 +336,7 @@ pub(super) fn register(
 
 pub(crate) enum Fetch {
     Refused(Refused),
+    Missing(eyre::Report),
     Failed(eyre::Report),
 }
 
@@ -323,7 +344,7 @@ impl std::fmt::Display for Fetch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(refused) => refused.fmt(f),
-            Self::Failed(e) => e.fmt(f),
+            Self::Missing(e) | Self::Failed(e) => e.fmt(f),
         }
     }
 }
@@ -361,13 +382,13 @@ pub(crate) async fn read_object(
     };
     let size = match storage.head_in_bucket(bucket, key).await {
         Ok(Some(meta)) => meta.size,
-        Ok(None) => return Err(Fetch::Failed(failed())),
+        Ok(None) => return Err(Fetch::Missing(failed())),
         Err(e) => return Err(Fetch::Failed(e.wrap_err(failed()))),
     };
     reserve(size).map_err(Fetch::Refused)?;
     let reader = match storage.open_read(bucket, key).await {
         Ok(Some(reader)) => reader,
-        Ok(None) => return Err(Fetch::Failed(failed())),
+        Ok(None) => return Err(Fetch::Missing(failed())),
         Err(e) => return Err(Fetch::Failed(e.wrap_err(failed()))),
     };
     read_within(reader.stream, size)
@@ -436,6 +457,14 @@ impl HostState {
             .ok()
     }
 
+    /// The store for a call that answers only success or `-1`, its refusal
+    /// counted under `op`.
+    fn counted_store(&self, op: &'static str, bucket: &str, keys: &[&str]) -> Option<S3Storage> {
+        self.storage_for(bucket, keys, None)
+            .map_err(|refused| count(op, refusal_kind(op, &refused).as_str()))
+            .ok()
+    }
+
     fn guest_storage(
         &self,
         op: &'static str,
@@ -447,7 +476,7 @@ impl HostState {
             return Err(error(StorageErrorKind::Denied, "the key is empty"));
         }
         self.storage_for(bucket, &[key], acl)
-            .map_err(|refused| unserved(op, refused))
+            .map_err(|refused| unserved(op, &refused))
     }
 
     fn stored<T>(
@@ -459,11 +488,16 @@ impl HostState {
     }
 }
 
-/// The guest's answer to a call no store was resolved for. A refusal is the
-/// guest's own and is not warned; a store that is missing or failed is, with
-/// its whole error.
-fn unserved(op: &'static str, refused: Unserved) -> StorageErrorEnvelope {
-    let (kind, cause) = match &refused {
+/// The guest's answer to a call no store was resolved for.
+fn unserved(op: &'static str, refused: &Unserved) -> StorageErrorEnvelope {
+    error(refusal_kind(op, refused), refused.to_string())
+}
+
+/// The kind of a call no store was resolved for. A refusal is the guest's own
+/// and is not warned; a store that is missing or failed is, with its whole
+/// error.
+fn refusal_kind(op: &'static str, refused: &Unserved) -> StorageErrorKind {
+    let (kind, cause) = match refused {
         Unserved::Denied(_) => (StorageErrorKind::Denied, None),
         Unserved::NotConfigured(why) => (StorageErrorKind::NotConfigured, Some(why.to_string())),
         Unserved::Backend(e) => (StorageErrorKind::Backend, Some(format!("{e:#}"))),
@@ -471,7 +505,7 @@ fn unserved(op: &'static str, refused: Unserved) -> StorageErrorEnvelope {
     if let Some(cause) = cause {
         warn_failed(op, kind, &cause);
     }
-    error(kind, refused.to_string())
+    kind
 }
 
 /// The guest's answer to a store call that ended without a result: the
@@ -479,14 +513,47 @@ fn unserved(op: &'static str, refused: Unserved) -> StorageErrorEnvelope {
 /// which can name the bucket, key and host, while the guest is told only its
 /// outermost text.
 fn unstored(op: &'static str, ended: HostIoError<eyre::Report>) -> StorageErrorEnvelope {
-    let (kind, cause) = match &ended {
-        HostIoError::Failed(e) => (StorageErrorKind::Backend, format!("{e:#}")),
-        HostIoError::TimedOut(_) | HostIoError::Cancelled => {
-            (StorageErrorKind::Timeout, ended.to_string())
-        }
+    error(ended_kind(op, &ended), ended.to_string())
+}
+
+fn ended_kind<E: std::fmt::Display>(op: &'static str, ended: &HostIoError<E>) -> StorageErrorKind {
+    let kind = match ended {
+        HostIoError::Failed(_) => StorageErrorKind::Backend,
+        HostIoError::TimedOut(_) | HostIoError::Cancelled => StorageErrorKind::Timeout,
     };
-    warn_failed(op, kind, &cause);
-    error(kind, ended.to_string())
+    warn_failed(op, kind, &format!("{ended:#}"));
+    kind
+}
+
+/// Counts a call that answers only its result or nothing, warning one that
+/// failed or was cut.
+fn settled<T>(op: &'static str, outcome: Result<T, HostIoError<eyre::Report>>) -> Option<T> {
+    count(
+        op,
+        outcome
+            .as_ref()
+            .map_or_else(|ended| ended_kind(op, ended).as_str(), |_| "ok"),
+    );
+    outcome.ok()
+}
+
+/// Counts a guest's read by how it ended. A missing object is the guest's to
+/// expect and an object past its caps the guest's own refusal, so neither is
+/// warned; a read the store failed or the deadline cut is.
+fn read<T>(
+    op: &'static str,
+    outcome: Result<T, HostIoError<Fetch>>,
+) -> Result<T, HostIoError<Fetch>> {
+    count(
+        op,
+        match &outcome {
+            Ok(_) => "ok",
+            Err(HostIoError::Failed(Fetch::Missing(_))) => "not_found",
+            Err(HostIoError::Failed(Fetch::Refused(_))) => StorageErrorKind::TooLarge.as_str(),
+            Err(ended) => ended_kind(op, ended).as_str(),
+        },
+    );
+    outcome
 }
 
 fn warn_failed(op: &'static str, kind: StorageErrorKind, cause: &str) {
@@ -541,8 +608,12 @@ fn error(kind: StorageErrorKind, message: impl Into<String>) -> StorageErrorEnve
 }
 
 fn count(op: &'static str, result: &'static str) {
+    counted(op, result, 1);
+}
+
+fn counted(op: &'static str, result: &'static str, calls: u64) {
     metrics::counter!("cufflink_host_storage_v2_total", "op" => op, "result" => result)
-        .increment(1);
+        .increment(calls);
 }
 
 fn uploaded(
@@ -759,7 +830,7 @@ mod v2_tests {
         let (denied, quiet) = warned(|| {
             unserved(
                 "upload",
-                Unserved::Denied(crate::policy::Denied {
+                &Unserved::Denied(crate::policy::Denied {
                     key: crate::policy::PolicyKey::StorageScope,
                     code: "outside_scope",
                 }),
@@ -767,18 +838,93 @@ mod v2_tests {
         });
         assert_eq!(denied.kind, StorageErrorKind::Denied);
         assert_eq!(quiet, "");
-        let (missing, line) = warned(|| unserved("head", Unserved::NotConfigured("no store")));
+        let (missing, line) = warned(|| unserved("head", &Unserved::NotConfigured("no store")));
         assert_eq!(missing.kind, StorageErrorKind::NotConfigured);
         assert!(
             line.contains("op=\"head\" kind=\"not_configured\" error=no store"),
             "{line}"
         );
         let failed = eyre::eyre!("credentials unreadable").wrap_err("the bucket's store");
-        let (backend, line) = warned(|| unserved("upload", Unserved::Backend(failed)));
+        let (backend, line) = warned(|| unserved("upload", &Unserved::Backend(failed)));
         assert_eq!(backend.kind, StorageErrorKind::Backend);
         assert_eq!(backend.message, "the bucket's store");
         assert!(
             line.contains("error=the bucket's store: credentials unreadable"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_refused_read_is_not_warned_and_a_failed_or_cut_one_is() {
+        let (missing, quiet) = warned(|| {
+            read::<()>(
+                "download",
+                Err(HostIoError::Failed(Fetch::Missing(eyre::eyre!(
+                    "s3 download failed for a/b"
+                )))),
+            )
+        });
+        assert!(matches!(
+            missing,
+            Err(HostIoError::Failed(Fetch::Missing(_)))
+        ));
+        assert_eq!(quiet, "");
+        let over = HostCaps {
+            mode: crate::policy::PolicyMode::Enforce,
+            response: 1,
+            ..HostCaps::default()
+        }
+        .response("s3_download", 2)
+        .expect_err("over the cap");
+        let (_, quiet) = warned(|| {
+            read::<()>(
+                "download",
+                Err(HostIoError::Failed(Fetch::Refused(Refused::Cap(over)))),
+            )
+        });
+        assert_eq!(quiet, "");
+        let failed = eyre::eyre!("connection reset by peer").wrap_err("s3 download failed for a/b");
+        let (failed, line) =
+            warned(|| read::<()>("download", Err(HostIoError::Failed(Fetch::Failed(failed)))));
+        assert_eq!(
+            failed
+                .map_err(|ended| ended.to_string())
+                .expect_err("failed"),
+            "s3 download failed for a/b"
+        );
+        assert!(line.contains("op=\"download\" kind=\"backend\""), "{line}");
+        assert!(
+            line.contains("error=s3 download failed for a/b: connection reset by peer"),
+            "{line}"
+        );
+        let (_, line) = warned(|| read::<()>("download", Err(HostIoError::Cancelled)));
+        assert!(line.contains("op=\"download\" kind=\"timeout\""), "{line}");
+    }
+
+    #[test]
+    fn a_call_that_answers_only_its_result_is_warned_when_it_fails_and_quiet_when_it_succeeds() {
+        let (deleted, quiet) = warned(|| settled("delete", Ok::<(), _>(())));
+        assert_eq!(deleted, Some(()));
+        assert_eq!(quiet, "");
+        let failed = eyre::eyre!("access denied by the store").wrap_err("s3 delete failed");
+        let (deleted, line) = warned(|| settled::<()>("delete", Err(HostIoError::Failed(failed))));
+        assert_eq!(deleted, None);
+        assert!(line.contains("op=\"delete\" kind=\"backend\""), "{line}");
+        assert!(
+            line.contains("error=s3 delete failed: access denied by the store"),
+            "{line}"
+        );
+        let (signed, line) = warned(|| {
+            settled::<String>(
+                "presign_download",
+                Err(HostIoError::TimedOut(std::time::Duration::from_secs(9))),
+            )
+        });
+        assert_eq!(signed, None);
+        assert!(
+            line.contains(
+                "op=\"presign_download\" kind=\"timeout\" error=host call timed out after 9s"
+            ),
             "{line}"
         );
     }
@@ -918,7 +1064,7 @@ mod bounded_tests {
     }
 
     #[tokio::test]
-    async fn an_object_is_read_under_its_reservation_and_a_missing_one_fails_as_before() {
+    async fn an_object_is_read_under_its_reservation_and_a_missing_one_is_told_apart() {
         let storage = stored(&[("a.bin", vec![7; 3 * MIB])]).await;
         let (ledger, mut hold) = testing::hold(64 * MIB);
         let bytes = fetch_object(
@@ -952,7 +1098,7 @@ mod bounded_tests {
         )
         .await
         {
-            Err(Fetch::Failed(e)) => assert_eq!(e.to_string(), before),
+            Err(Fetch::Missing(e)) => assert_eq!(e.to_string(), before),
             other => panic!(
                 "{}",
                 other.map_or_else(|e| e.to_string(), |_| "read".into())
