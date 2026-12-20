@@ -1607,6 +1607,10 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   digest, and `docker-compose.yml` pins the current digests of its images
   (Prometheus 3.17, Grafana 13.4, the OpenTelemetry collector 0.167), now
   Tempo's and Loki's too (2.10 and 3.7).
+- wasmtime 36.0.25, for RUSTSEC-2026-0691 (a nested Wasm entry on an async
+  fiber got a fresh stack limit, so a guest could abort the host) and
+  RUSTSEC-2026-0693 (a collection on another thread could miss Wasm stack
+  roots and corrupt the GC heap).
 
 **Upgrading (operators):** nothing to set. An install that already sets
 `MALLOC_ARENA_MAX` keeps its own value. Alerts on
