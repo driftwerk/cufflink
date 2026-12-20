@@ -1148,11 +1148,13 @@ and the shares once, at `info`.
 threshold. Every host buffer of a mebibyte or more is then `mmap`ed and
 returned to the kernel when freed, so the ledger's credits for large host
 buffers are real reductions of resident memory. Smaller blocks fragment as
-they do today, inside the reserve. `MALLOC_MMAP_THRESHOLD_` in the
-environment still overrides it. Startup also calls `mallopt(M_ARENA_MAX, 2)`
+they do today, inside the reserve. `MALLOC_MMAP_THRESHOLD_` or
+`glibc.malloc.mmap_threshold` still overrides it. Startup also calls `mallopt(M_ARENA_MAX, 2)`
 in every mode, so what a burst over many threads frees stays in two arenas
 that later work reuses, rather than in an arena for each thread;
-`MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` overrides it.
+`MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` overrides it. For both, the
+variable set at all, or a `GLIBC_TUNABLES` entry naming exactly its tunable,
+is the operator's whatever its value, and glibc interprets it.
 
 ### 5.3 Variables
 

@@ -771,12 +771,14 @@ fn sets_arena_max(var: impl Fn(&str) -> Option<String>) -> bool {
 fn configure_allocator() {
     const ONE_MIB: libc::c_int = 1024 * 1024;
     const ARENAS: libc::c_int = 2;
-    // SAFETY (both calls): mallopt only sets an allocator parameter, and runs before the runtime
-    // starts a thread. glibc accepts both values, so the results carry nothing to act on.
-    if sets_mmap_threshold(cufflink_settings::process_var) {
+    let var = |name: &str| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned());
+    // Before the runtime starts a thread, as glibc fixes its arena limit once arenas multiply.
+    // SAFETY (both calls): mallopt only sets an allocator parameter; glibc accepts both values,
+    // so the results carry nothing to act on.
+    if sets_mmap_threshold(var) {
         unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, ONE_MIB) };
     }
-    if sets_arena_max(cufflink_settings::process_var) {
+    if sets_arena_max(var) {
         unsafe { libc::mallopt(libc::M_ARENA_MAX, ARENAS) };
     }
 }
@@ -905,6 +907,8 @@ mod tests {
             "glibc.malloc.mmap_threshold=4194304"
         )]));
         assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_test=4")]));
+        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_maxx=4")]));
+        assert!(with(&[("GLIBC_TUNABLES", "glibc.malloc.arena_max")]));
     }
 
     #[test]

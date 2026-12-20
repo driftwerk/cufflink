@@ -59,8 +59,8 @@ platform or worker past its container's limit.
   core threads' stacks and fragmentation. The host buffers of host calls,
   requests and responses are charged to the budget. On glibc startup sets
   `M_MMAP_THRESHOLD` to 1 MiB unless the mode is `off`, so freed buffers of
-  a mebibyte or more go back to the kernel; `MALLOC_MMAP_THRESHOLD_` or
-  `GLIBC_TUNABLES` still overrides it.
+  a mebibyte or more go back to the kernel; `MALLOC_MMAP_THRESHOLD_`, or
+  `glibc.malloc.mmap_threshold` in `GLIBC_TUNABLES`, still overrides it.
 - **Two allocator arenas.** On glibc the platform and every worker also set
   `M_ARENA_MAX` to 2 at startup, in every mode. glibc otherwise gives each
   new thread an arena of its own, up to eight per core, and memory freed in
@@ -70,8 +70,9 @@ platform or worker past its container's limit.
   steps up with each burst instead of returning to its baseline. Two arenas
   keep what one burst frees for the next, at the cost of more threads
   sharing each arena's lock. `MALLOC_ARENA_MAX`, or `glibc.malloc.arena_max`
-  in `GLIBC_TUNABLES`, overrides it: the platform leaves any value set there,
-  even an empty one, to glibc.
+  in `GLIBC_TUNABLES`, overrides it. For both settings, the variable set at
+  all, or a `GLIBC_TUNABLES` entry naming exactly its tunable, is the
+  operator's whatever its value, even an empty one, and glibc interprets it.
 - **Event streams.** An open stream holds share for its life, about what
   it retains, usually under a KiB and under `enforce` at most 1 MiB: an
   opening past that, or with `state` past 64 KiB of text, is refused. Open
