@@ -1601,16 +1601,22 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   values. The trade-off is that more threads share each arena's lock
   ([two allocator arenas](deployment.md#guest-memory-budget)).
 
+**Security.**
+
+- The lockfile takes wasmtime 36.0.25, patched for RUSTSEC-2026-0691 (a
+  nested Wasm entry on an async fiber got a fresh stack limit, so a guest
+  could abort the host) and RUSTSEC-2026-0693 (a collection on another
+  thread could miss Wasm stack roots and corrupt the GC heap, panicking the
+  host). The platform's engine runs core modules synchronously, with
+  neither the component model nor GC, so neither path is reachable; its
+  images take the patched release, and `cargo audit` passes again.
+
 **Dependencies.**
 
 - The web runner's image is built on the current `node:26.15.0-slim`
   digest, and `docker-compose.yml` pins the current digests of its images
   (Prometheus 3.17, Grafana 13.4, the OpenTelemetry collector 0.167), now
   Tempo's and Loki's too (2.10 and 3.7).
-- wasmtime 36.0.25, for RUSTSEC-2026-0691 (a nested Wasm entry on an async
-  fiber got a fresh stack limit, so a guest could abort the host) and
-  RUSTSEC-2026-0693 (a collection on another thread could miss Wasm stack
-  roots and corrupt the GC heap).
 
 **Upgrading (operators):** nothing to set. An install that already sets
 `MALLOC_ARENA_MAX` keeps its own value. Alerts on
