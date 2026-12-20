@@ -777,6 +777,16 @@ mod v2_tests {
         admit(&request, MAX).expect_err("refused").kind
     }
 
+    fn over_the_response_cap(path: &'static str) -> crate::wasm_runtime::budget::CapExceeded {
+        HostCaps {
+            mode: crate::policy::PolicyMode::Enforce,
+            response: 1,
+            ..HostCaps::default()
+        }
+        .response(path, 2)
+        .expect_err("over the cap")
+    }
+
     fn warned<T>(call: impl FnOnce() -> T) -> (T, String) {
         undecided();
         let lines = Lines::default();
@@ -881,13 +891,7 @@ mod v2_tests {
             Err(HostIoError::Failed(Fetch::Missing(_)))
         ));
         assert_eq!(quiet, "");
-        let over = HostCaps {
-            mode: crate::policy::PolicyMode::Enforce,
-            response: 1,
-            ..HostCaps::default()
-        }
-        .response("s3_download", 2)
-        .expect_err("over the cap");
+        let over = over_the_response_cap("s3_download");
         let (_, quiet) = warned(|| {
             read::<()>(
                 "download",
@@ -943,13 +947,7 @@ mod v2_tests {
 
     #[test]
     fn a_batch_its_response_cap_ended_is_too_large_and_quiet_and_one_cut_or_unwritten_is_warned() {
-        let over = HostCaps {
-            mode: crate::policy::PolicyMode::Enforce,
-            response: 1,
-            ..HostCaps::default()
-        }
-        .response("s3_download_many", 2)
-        .expect_err("over the cap");
+        let over = over_the_response_cap("s3_download_many");
         let (kind, quiet) = warned(|| {
             batch_ended(&HostIoError::Failed(ChargedJsonError::Capacity(
                 Refused::Cap(over),
