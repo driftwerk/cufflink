@@ -513,11 +513,29 @@ fn count(op: &'static str, result: &'static str) {
         .increment(1);
 }
 
+/// One warn line for a call that failed, so the store's own error, which the
+/// guest may drop, is kept with the run's trace.
+fn warn_failed(op: &'static str, failed: &StorageErrorEnvelope) {
+    tracing::warn!(
+        target: "cufflink_storage",
+        op,
+        kind = failed.kind.as_str(),
+        error = %failed.message,
+        "object storage call failed"
+    );
+}
+
 fn uploaded(
     acl: Option<CannedAcl>,
     outcome: Result<UploadResponse, StorageErrorEnvelope>,
 ) -> UploadResponse {
-    let result = outcome.as_ref().map_or_else(|e| e.kind.as_str(), |_| "ok");
+    let result = outcome.as_ref().map_or_else(
+        |e| {
+            warn_failed("upload", e);
+            e.kind.as_str()
+        },
+        |_| "ok",
+    );
     count("upload", result);
     if let Some(acl) = acl {
         metrics::counter!("cufflink_host_storage_acl_total", "acl" => acl.as_str(), "result" => result)
@@ -532,7 +550,10 @@ fn headed(outcome: Result<HeadResponse, StorageErrorEnvelope>) -> HeadResponse {
         match &outcome {
             Ok(HeadResponse::NotFound) => "not_found",
             Ok(_) => "ok",
-            Err(e) => e.kind.as_str(),
+            Err(e) => {
+                warn_failed("head", e);
+                e.kind.as_str()
+            }
         },
     );
     outcome.unwrap_or_else(HeadResponse::Error)
@@ -653,6 +674,72 @@ mod v2_tests {
 
     fn refused(request: UploadRequest) -> StorageErrorKind {
         admit(&request, MAX).expect_err("refused").kind
+    }
+
+    fn warned(call: impl FnOnce()) -> String {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lines").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, call);
+        let bytes = lines.0.lock().expect("lines").clone();
+        String::from_utf8(bytes).expect("utf-8")
+    }
+
+    #[test]
+    fn a_failed_call_is_warned_with_its_kind_and_the_store_s_error() {
+        let upload = warned(|| {
+            uploaded(
+                None,
+                Err(error(
+                    StorageErrorKind::Timeout,
+                    "host call timed out after 9s",
+                )),
+            );
+        });
+        assert!(upload.contains("WARN"), "{upload}");
+        assert!(upload.contains("cufflink_storage"), "{upload}");
+        assert!(upload.contains("object storage call failed"), "{upload}");
+        assert!(upload.contains("op=\"upload\""), "{upload}");
+        assert!(upload.contains("kind=\"timeout\""), "{upload}");
+        assert!(
+            upload.contains("error=host call timed out after 9s"),
+            "{upload}"
+        );
+        let head = warned(|| {
+            headed(Err(error(StorageErrorKind::Backend, "connection reset")));
+        });
+        assert!(head.contains("op=\"head\""), "{head}");
+        assert!(head.contains("kind=\"backend\""), "{head}");
+        assert!(head.contains("error=connection reset"), "{head}");
+    }
+
+    #[test]
+    fn a_call_that_succeeds_or_finds_nothing_is_not_warned() {
+        let quiet = warned(|| {
+            uploaded(
+                None,
+                Ok(UploadResponse::Ok {
+                    etag: None,
+                    size: 1,
+                }),
+            );
+            headed(Ok(HeadResponse::NotFound));
+        });
+        assert_eq!(quiet, "");
     }
 
     #[test]
