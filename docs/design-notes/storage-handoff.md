@@ -236,8 +236,8 @@ No test is left partial and no behaviour is left as a todo.
   its message, `storage` given twice is refused.
 - `deployer/validator`: a deploy naming itself, a malformed or repeated
   name, too many names, or `storage` on a web or native service is refused.
-- `tenant_catalog`: an entry holds its tenant's senders; an unknown
-  tenant answers none.
+- `tenant_catalog`: an entry holds its tenant's senders and no other
+  tenant's.
 - Integration (`platform/tests/storage_v2_upload_head.rs`): the
   `storage-v2` guest deployed twice in one tenant, as `intake` and
   `archive`, under `strict` with an allowlist:

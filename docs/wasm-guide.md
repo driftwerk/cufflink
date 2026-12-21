@@ -2265,6 +2265,55 @@ handler!(upload_url, |req: Request| {
 });
 ```
 
+#### Handing a file to another service
+
+Under `storage_scope` `strict` a guest reaches only
+`tenants/<tenant>/<service>/`. A service that receives files from another
+service of its tenant names it in its manifest (feature `storage_handoff`,
+derived from the block):
+
+```rust,ignore
+cufflink::service! {
+    name: "archive",
+    tables: [],
+    storage: { handoff_from: ["intake"] },
+}
+```
+
+`intake` may then `storage::upload` (or `upload_with`) under
+`tenants/<tenant>/archive/handoff/intake/`, in a bucket the tenant's
+allowlist names, and nowhere else in `archive`'s prefix:
+
+```rust,ignore
+let key = format!("tenants/{}/archive/handoff/intake/{message_id}/{name}", context::tenant());
+storage::upload("harbor-data", &key, "application/pdf", &pdf)?;
+```
+
+- Only an upload is admitted, creating or replacing the object. A download,
+  `download_many`, head, presign, delete or image transform of a hand-off
+  key is refused (`handoff_write_only`), and so is the streamed response.
+- A key under another sender's path is refused (`handoff_wrong_sender`),
+  as is any other key in the receiver's prefix (`handoff_outside_path`), a
+  receiver that is not deployed, is inactive or does not name the sender
+  (`handoff_not_declared`), and another tenant's path
+  (`handoff_foreign_tenant`). A `..` segment is refused everywhere
+  (`path_traversal`).
+- `archive` reads, moves and deletes everything under its prefix,
+  `handoff/` included, as before.
+- `handoff_from` names at most 16 services of the tenant, each a service
+  name, none twice and not the receiver itself; a web app or native service
+  declares none. The senders are those of the receiver's active,
+  deployed version: a deploy, rollback, status change or delete takes
+  effect on the replica that made it at once, on every other replica and
+  worker when it reloads its tenant catalog on the change notice, and
+  within the catalog's 60 s reload should a notice be lost.
+- The hand-off applies to the `storage_scope` route only: `legacy` scope
+  already admits every key, and a [tenant bucket](tenant-isolation.md#tenant-buckets)
+  keeps its own key prefixes.
+
+[Guide 9](guides.md#handing-a-file-to-another-service) shows the whole
+exchange.
+
 ### image module
 
 Image transforms run on the host: download from object storage, decode (EXIF orientation honoured), optionally downscale the longest edge to `max_dim` (`0` = no resize), encode at `quality` (1–100) and write back to the same bucket. Returns bytes written, or `None` on failure.
