@@ -9,17 +9,18 @@ pub struct HandoffRow {
     pub sender: String,
 }
 
-impl HandoffRow {
-    pub fn declared(self) -> (String, String) {
-        (self.receiver, self.sender)
-    }
-}
-
-const DECLARED: &str = "SELECT s.tenant_id, s.name, sender.name
+macro_rules! declared {
+    () => {
+        "SELECT s.tenant_id, s.name, sender.name
      FROM services s
      JOIN deployments d ON d.service_id = s.id AND d.version = s.current_version
      CROSS JOIN LATERAL jsonb_array_elements_text(d.manifest->'storage'->'handoff_from') AS sender(name)
-     WHERE s.status = 'active'";
+     WHERE s.status = 'active'"
+    };
+}
+
+const DECLARED: &str = declared!();
+const DECLARED_FOR_TENANT: &str = concat!(declared!(), " AND s.tenant_id = $1");
 
 fn rows_to_handoffs(rows: &[tokio_postgres::Row]) -> Vec<HandoffRow> {
     rows.iter()
@@ -40,8 +41,6 @@ pub async fn list_for_tenant(
     tenant_id: Uuid,
 ) -> PlatformResult<Vec<HandoffRow>> {
     Ok(rows_to_handoffs(
-        &client
-            .query(&format!("{DECLARED} AND s.tenant_id = $1"), &[&tenant_id])
-            .await?,
+        &client.query(DECLARED_FOR_TENANT, &[&tenant_id]).await?,
     ))
 }

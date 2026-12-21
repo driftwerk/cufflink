@@ -37,17 +37,20 @@ impl Handoffs {
             .get(receiver)
             .is_some_and(|senders| senders.contains(sender))
     }
+
+    pub fn insert(&mut self, receiver: String, sender: String) {
+        self.0.entry(receiver).or_default().insert(sender);
+    }
 }
 
 impl FromIterator<(String, String)> for Handoffs {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(declared: I) -> Self {
-        Self(declared.into_iter().fold(
-            BTreeMap::<String, BTreeSet<String>>::new(),
-            |mut by_receiver, (receiver, sender)| {
-                by_receiver.entry(receiver).or_default().insert(sender);
-                by_receiver
-            },
-        ))
+        declared
+            .into_iter()
+            .fold(Self::default(), |mut handoffs, (receiver, sender)| {
+                handoffs.insert(receiver, sender);
+                handoffs
+            })
     }
 }
 

@@ -16,10 +16,13 @@ const SERVICE: &str = "receipts";
 const PLATFORM_BUCKET: &str = "platform-objects";
 const PDF: &[u8] = &[0x25, 0x50, 0x44, 0x46, 0x2d, 0x00, 0xff, 0xfe, 0x0d, 0x0a];
 const UPLOAD_CAP: usize = 1024;
-const ROUTES: [(&str, &str); 6] = [
+const ROUTES: [(&str, &str); 9] = [
     ("upload", "/upload"),
     ("head", "/head"),
     ("download", "/download"),
+    ("delete", "/delete"),
+    ("presign_download", "/presign-download"),
+    ("presign_upload", "/presign-upload"),
     ("download_many", "/download-many"),
     ("receipt_pdf", "/receipt-pdf"),
     ("send_receipts", "/send-receipts"),
@@ -562,7 +565,7 @@ async fn a_receipt_pdf_goes_from_the_renderer_to_storage_to_a_mail_attachment() 
     );
 }
 
-async fn receiving(
+async fn deploy_with_senders(
     platform: &PlatformProcess,
     tenant: &Tenant,
     wasm: &[u8],
@@ -587,21 +590,23 @@ async fn a_declared_sender_uploads_only_into_its_receivers_handoff_path() {
     let platform =
         PlatformProcess::start(&db.url, infra.nats_url(), &[("S3_BUCKET", PLATFORM_BUCKET)]).await;
     platform.wait_ready().await;
-    let tenant = db.mint_tenant().await;
+    let (tenant, other) = (db.mint_tenant().await, db.mint_tenant().await);
     let admin = format!("ApiKey {}", db.mint_admin_key().await);
-    let (status, body) = platform
-        .send(
-            Method::PUT,
-            &format!("/api/tenants/{}/policies", tenant.slug),
-            &admin,
-            Some(
-                &json!({"policies": {"storage_scope": {"mode": "enforce", "config": {
-                    "scope": "strict", "allowed_buckets": ["documents"]
-                }}}}),
-            ),
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
+    for strict in [&tenant, &other] {
+        let (status, body) = platform
+            .send(
+                Method::PUT,
+                &format!("/api/tenants/{}/policies", strict.slug),
+                &admin,
+                Some(
+                    &json!({"policies": {"storage_scope": {"mode": "enforce", "config": {
+                        "scope": "strict", "allowed_buckets": ["documents"]
+                    }}}}),
+                ),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
     let (intake, archive) = (
         Guest {
             platform: &platform,
@@ -618,20 +623,20 @@ async fn a_declared_sender_uploads_only_into_its_receivers_handoff_path() {
     let handoff = format!("tenants/{slug}/archive/handoff/intake/7/Café façade.pdf");
     let at = json!({"bucket": "documents", "key": handoff});
 
-    receiving(&platform, &tenant, &wasm, "intake", &[]).await;
+    deploy_with_senders(&platform, &tenant, &wasm, "intake", &[]).await;
     assert_eq!(
         intake.refused("documents", &handoff, PDF).await,
         "denied",
         "no receiver is deployed"
     );
-    receiving(&platform, &tenant, &wasm, "archive", &[]).await;
+    deploy_with_senders(&platform, &tenant, &wasm, "archive", &[]).await;
     assert_eq!(
         intake.refused("documents", &handoff, PDF).await,
         "denied",
         "the receiver declares no sender"
     );
 
-    receiving(&platform, &tenant, &wasm, "archive", &["intake"]).await;
+    deploy_with_senders(&platform, &tenant, &wasm, "archive", &["intake"]).await;
     assert_eq!(
         intake.upload("documents", &handoff, PDF).await["size"],
         PDF.len()
@@ -642,7 +647,6 @@ async fn a_declared_sender_uploads_only_into_its_receivers_handoff_path() {
         format!("tenants/{slug}/archive/handoff/mail-relay/a.pdf"),
         format!("tenants/{slug}/archive/a.pdf"),
         format!("tenants/{slug}/archive/handoff/intake/../a.pdf"),
-        "tenants/globex/archive/handoff/intake/a.pdf".to_string(),
     ] {
         assert_eq!(
             intake.refused("documents", &key, PDF).await,
@@ -655,13 +659,43 @@ async fn a_declared_sender_uploads_only_into_its_receivers_handoff_path() {
         intake.call("download", at.clone()).await,
         json!({"base64": null})
     );
+    assert_eq!(
+        intake.call("delete", at.clone()).await,
+        json!({"deleted": false})
+    );
+    for presign in ["presign_download", "presign_upload"] {
+        assert_eq!(
+            intake.call(presign, at.clone()).await,
+            json!({"url": null}),
+            "{presign}"
+        );
+    }
     assert_eq!(archive.call("head", at.clone()).await["found"]["size"], 8);
     assert_eq!(
         archive.call("download", at.clone()).await,
         json!({"base64": STANDARD.encode(b"%PDF-1.7")})
     );
 
-    receiving(&platform, &tenant, &wasm, "archive", &[]).await;
+    deploy_with_senders(&platform, &other, &wasm, "archive", &["intake"]).await;
+    let foreign = format!("tenants/{}/archive/handoff/intake/a.pdf", other.slug);
+    assert_eq!(
+        intake.refused("documents", &foreign, PDF).await,
+        "denied",
+        "another tenant's receiver declares a service of its own tenant"
+    );
+    let other_archive = Guest {
+        platform: &platform,
+        tenant: &other,
+        service: "archive",
+    };
+    assert_eq!(
+        other_archive
+            .call("head", json!({"bucket": "documents", "key": foreign}))
+            .await,
+        json!({"found": null})
+    );
+
+    deploy_with_senders(&platform, &tenant, &wasm, "archive", &[]).await;
     assert_eq!(
         intake.refused("documents", &handoff, PDF).await,
         "denied",

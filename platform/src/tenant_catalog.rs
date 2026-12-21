@@ -214,16 +214,13 @@ fn by_tenant(rows: Vec<ExtensionRow>) -> HashMap<Uuid, BTreeMap<String, Registra
 
 fn handoffs_by_tenant(rows: Vec<HandoffRow>) -> HashMap<Uuid, Handoffs> {
     rows.into_iter()
-        .fold(HashMap::<_, Vec<_>>::new(), |mut by_tenant, row| {
+        .fold(HashMap::<_, Handoffs>::new(), |mut by_tenant, row| {
             by_tenant
                 .entry(row.tenant_id)
                 .or_default()
-                .push(row.declared());
+                .insert(row.receiver, row.sender);
             by_tenant
         })
-        .into_iter()
-        .map(|(tenant_id, declared)| (tenant_id, declared.into_iter().collect()))
-        .collect()
 }
 
 fn entry(
@@ -402,11 +399,10 @@ impl TenantCatalog {
         let rows = tenant_policies::list_for_tenant(&client, tenant.id).await?;
         let claims = nats_claims::list_for_tenant(&client, tenant.id).await?;
         let extensions = extensions::registrations(&client, tenant.id).await?;
-        let handoffs = storage_handoffs::list_for_tenant(&client, tenant.id)
-            .await?
-            .into_iter()
-            .map(HandoffRow::declared)
-            .collect();
+        let handoffs =
+            handoffs_by_tenant(storage_handoffs::list_for_tenant(&client, tenant.id).await?)
+                .remove(&tenant.id)
+                .unwrap_or_default();
         Ok(Some(self.insert_if_absent(entry(
             tenant,
             &rows,

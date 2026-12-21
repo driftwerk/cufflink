@@ -22,6 +22,24 @@ fn failed(reason: &str) -> PlatformError {
     PlatformError::Internal(format!("WASM execution error: {reason}"))
 }
 
+impl GuestBodies<'_> {
+    fn unserved(&self, spec: &S3Spec, refused: Unserved) -> PlatformError {
+        match refused {
+            Unserved::Denied(_) => failed("storage access denied"),
+            Unserved::NotConfigured(why) => failed(why),
+            Unserved::Backend(e) => {
+                tracing::error!(
+                    service = %self.service.name,
+                    bucket = %spec.bucket,
+                    error = %e,
+                    "Opening a tenant bucket failed"
+                );
+                failed("storage read failed")
+            }
+        }
+    }
+}
+
 impl Bodies for GuestBodies<'_> {
     fn sse(&mut self, spec: SseSpec) -> PlatformResult<Response> {
         self.sse
@@ -37,24 +55,15 @@ impl Bodies for GuestBodies<'_> {
             service_name: &self.service.name,
             policies: &self.tenant.policies,
         };
-        let storage =
-            storage_scope::resolve(
-                self.state,
-                &guest,
-                Operation::Read,
-                &spec.bucket,
-                &[&spec.key],
-                None,
-            ).map_err(
-                |refused| match refused {
-                    Unserved::Denied(_) => failed("storage access denied"),
-                    Unserved::NotConfigured(why) => failed(why),
-                    Unserved::Backend(e) => {
-                        tracing::error!(service = %self.service.name, bucket = %spec.bucket, error = %e, "Opening a tenant bucket failed");
-                        failed("storage read failed")
-                    }
-                },
-            )?;
+        let storage = storage_scope::resolve(
+            self.state,
+            &guest,
+            Operation::Read,
+            &spec.bucket,
+            &[&spec.key],
+            None,
+        )
+        .map_err(|refused| self.unserved(spec, refused))?;
         tokio::time::timeout(OPEN_TIMEOUT, storage.open_read(&spec.bucket, &spec.key))
             .await
             .map_err(|_| failed("storage read timed out"))?
