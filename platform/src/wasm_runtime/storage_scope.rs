@@ -5,6 +5,7 @@ use crate::tenant_buckets::{Access, State, TenantBucket};
 use crate::tenant_catalog::StaleBuckets;
 use crate::AppState;
 use cufflink_storage::CannedAcl;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub const PLATFORM_KEY_PREFIXES: [&str; 5] = ["wasm/", "backups/", "files/", "web/", "native/"];
@@ -15,12 +16,52 @@ pub struct BucketClaims {
     pub by_other: bool,
 }
 
+/// What a call does to its keys. Only a write may reach another service's
+/// hand-off path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operation {
+    Write,
+    Read,
+    Presign,
+    Delete,
+}
+
+/// The services each receiver of a tenant admits under its
+/// `handoff/<sender>/` path, as its deployed manifest declares them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Handoffs(BTreeMap<String, BTreeSet<String>>);
+
+impl Handoffs {
+    pub fn admits(&self, receiver: &str, sender: &str) -> bool {
+        self.0
+            .get(receiver)
+            .is_some_and(|senders| senders.contains(sender))
+    }
+
+    pub fn insert(&mut self, receiver: String, sender: String) {
+        self.0.entry(receiver).or_default().insert(sender);
+    }
+}
+
+impl FromIterator<(String, String)> for Handoffs {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(declared: I) -> Self {
+        declared
+            .into_iter()
+            .fold(Self::default(), |mut handoffs, (receiver, sender)| {
+                handoffs.insert(receiver, sender);
+                handoffs
+            })
+    }
+}
+
 pub struct StorageContext<'a> {
     pub tenant_slug: &'a str,
     pub service_name: &'a str,
     pub platform_bucket: Option<&'a str>,
     pub claims: BucketClaims,
     pub config: &'a StorageScopeConfig,
+    pub operation: Operation,
+    pub handoffs: &'a Handoffs,
 }
 
 impl StorageContext<'_> {
@@ -41,6 +82,58 @@ impl StorageContext<'_> {
 
 pub fn strict_prefix(tenant_slug: &str, service_name: &str) -> String {
     format!("tenants/{tenant_slug}/{service_name}/")
+}
+
+struct HandoffKey<'a> {
+    tenant: &'a str,
+    receiver: &'a str,
+    sender: &'a str,
+}
+
+/// `tenants/<tenant>/<receiver>/handoff/<sender>/<name>`, each segment and
+/// the name non-empty.
+fn handoff_key(key: &str) -> Option<HandoffKey<'_>> {
+    let segments: Vec<&str> = key.splitn(6, '/').collect();
+    match segments.as_slice() {
+        &["tenants", tenant, receiver, "handoff", sender, name]
+            if [tenant, receiver, sender, name]
+                .iter()
+                .all(|segment| !segment.is_empty()) =>
+        {
+            Some(HandoffKey {
+                tenant,
+                receiver,
+                sender,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The service whose prefix `key` falls in, within the tenant.
+fn service_of<'a>(tenant_slug: &str, key: &'a str) -> Option<&'a str> {
+    key.strip_prefix("tenants/")?
+        .strip_prefix(tenant_slug)?
+        .strip_prefix('/')?
+        .split('/')
+        .next()
+}
+
+/// Why a strict-scoped key outside the caller's own prefix is refused, or
+/// `None` for a write the receiver's declaration admits.
+fn handoff_refusal(ctx: &StorageContext, key: &str) -> Option<&'static str> {
+    let declares = |receiver: &str| ctx.handoffs.admits(receiver, ctx.service_name);
+    match handoff_key(key) {
+        Some(handoff) if handoff.tenant != ctx.tenant_slug => Some("handoff_foreign_tenant"),
+        Some(handoff) if handoff.sender != ctx.service_name => Some("handoff_wrong_sender"),
+        Some(handoff) if !declares(handoff.receiver) => Some("handoff_not_declared"),
+        Some(_) if ctx.operation != Operation::Write => Some("handoff_write_only"),
+        Some(_) => None,
+        None if service_of(ctx.tenant_slug, key).is_some_and(declares) => {
+            Some("handoff_outside_path")
+        }
+        None => Some("key_outside_prefix"),
+    }
 }
 
 fn has_traversal(key: &str) -> bool {
@@ -175,17 +268,21 @@ impl std::fmt::Display for Unserved {
 pub fn resolve(
     app_state: &AppState,
     guest: &Guest,
+    operation: Operation,
     bucket: &str,
     keys: &[&str],
     acl: Option<CannedAcl>,
 ) -> Result<S3Storage, Unserved> {
     let platform = app_state.storage.as_ref();
+    let handoffs = app_state.tenants.handoffs(guest.tenant_id);
     let context = StorageContext {
         tenant_slug: guest.tenant_slug,
         service_name: guest.service_name,
         platform_bucket: platform.map(|s| s.primary_bucket()),
         claims: app_state.tenants.bucket_claims(guest.tenant_id, bucket),
         config: guest.policies.config::<StorageScopeConfig>(),
+        operation,
+        handoffs: &handoffs,
     };
     let owned = app_state.tenants.tenant_bucket(bucket);
     let routed = route(
@@ -234,11 +331,10 @@ pub fn violation(ctx: &StorageContext, bucket: &str, keys: &[&str]) -> Option<Vi
         }
         StorageScopeKind::Strict => {
             let prefix = strict_prefix(ctx.tenant_slug, ctx.service_name);
-            if keys.iter().all(|key| key.starts_with(&prefix)) {
-                None
-            } else {
-                ctx.denied("key_outside_prefix", bucket, keys)
-            }
+            keys.iter()
+                .filter(|key| !key.starts_with(&prefix))
+                .find_map(|key| handoff_refusal(ctx, key))
+                .and_then(|code| ctx.denied(code, bucket, keys))
         }
     }
 }
@@ -274,6 +370,8 @@ mod tests {
         )
     }
 
+    static NO_HANDOFFS: Handoffs = Handoffs(BTreeMap::new());
+
     fn claims_ctx(config: &StorageScopeConfig, claims: BucketClaims) -> StorageContext<'_> {
         StorageContext {
             tenant_slug: "harbor",
@@ -281,6 +379,8 @@ mod tests {
             platform_bucket: Some("cufflink-platform"),
             claims,
             config,
+            operation: Operation::Write,
+            handoffs: &NO_HANDOFFS,
         }
     }
 
@@ -473,6 +573,8 @@ mod tests {
             platform_bucket: Some("example-platform"),
             claims: BucketClaims::default(),
             config: &legacy,
+            operation: Operation::Write,
+            handoffs: &NO_HANDOFFS,
         };
         for key in [
             "items/42/photo.jpg",
@@ -905,6 +1007,298 @@ mod tests {
             assert_eq!(
                 call("example-other", "../a.pdf", None),
                 Err("path_traversal"),
+                "{mode:?}"
+            );
+        }
+    }
+
+    fn handoffs(declared: &[(&str, &str)]) -> Handoffs {
+        declared
+            .iter()
+            .map(|(receiver, sender)| (receiver.to_string(), sender.to_string()))
+            .collect()
+    }
+
+    fn as_service<'a>(
+        service_name: &'a str,
+        config: &'a StorageScopeConfig,
+        handoffs: &'a Handoffs,
+        operation: Operation,
+    ) -> StorageContext<'a> {
+        StorageContext {
+            service_name,
+            operation,
+            handoffs,
+            ..claims_ctx(config, BucketClaims::default())
+        }
+    }
+
+    const HANDOFF: &str = "tenants/harbor/archive/handoff/intake/7/Café façade.pdf";
+
+    fn declared() -> Handoffs {
+        handoffs(&[
+            ("archive", "intake"),
+            ("archive", "mail-relay"),
+            ("ledger", "mail-relay"),
+        ])
+    }
+
+    #[test]
+    fn handoffs_admit_only_what_each_receiver_declares() {
+        let declared = handoffs(&[
+            ("archive", "intake"),
+            ("archive", "intake"),
+            ("ledger", "mail-relay"),
+        ]);
+        assert!(declared.admits("archive", "intake"));
+        assert!(declared.admits("ledger", "mail-relay"));
+        assert!(!declared.admits("archive", "mail-relay"));
+        assert!(!declared.admits("intake", "archive"));
+        assert!(!Handoffs::default().admits("archive", "intake"));
+    }
+
+    #[test]
+    fn a_declared_sender_writes_only_under_its_own_handoff_path() {
+        let strict = config(
+            StorageScopeKind::Strict,
+            &["harbor-data", "cufflink-platform"],
+        );
+        let declared = declared();
+        let sender = |operation| as_service("intake", &strict, &declared, operation);
+        for bucket in ["harbor-data", "cufflink-platform"] {
+            assert_eq!(code(&sender(Operation::Write), bucket, &[HANDOFF]), None);
+            assert_eq!(
+                code(
+                    &sender(Operation::Write),
+                    bucket,
+                    &["tenants/harbor/intake/a.pdf", HANDOFF]
+                ),
+                None
+            );
+        }
+        for (operation, keys, refusal) in [
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/handoff/mail-relay/a.pdf"],
+                "handoff_wrong_sender",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/ledger/handoff/intake/a.pdf"],
+                "handoff_not_declared",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/orders/handoff/intake/a.pdf"],
+                "handoff_not_declared",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/globex/archive/handoff/intake/a.pdf"],
+                "handoff_foreign_tenant",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/a.pdf"],
+                "handoff_outside_path",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/handoff/a.pdf"],
+                "handoff_outside_path",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/handoff//a.pdf"],
+                "handoff_outside_path",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/handoff/intake"],
+                "handoff_outside_path",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/handoff/intake/"],
+                "handoff_outside_path",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive"],
+                "handoff_outside_path",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor/archive/handoff/intake/../../ledger/a.pdf"],
+                "path_traversal",
+            ),
+            (Operation::Read, vec![HANDOFF], "handoff_write_only"),
+            (Operation::Presign, vec![HANDOFF], "handoff_write_only"),
+            (Operation::Delete, vec![HANDOFF], "handoff_write_only"),
+            (
+                Operation::Read,
+                vec!["tenants/harbor/intake/in.png", HANDOFF],
+                "handoff_write_only",
+            ),
+            (
+                Operation::Write,
+                vec![HANDOFF, "tenants/harbor/ledger/a.pdf"],
+                "key_outside_prefix",
+            ),
+            (
+                Operation::Write,
+                vec!["tenants/harbor//archive/handoff/intake/a.pdf"],
+                "key_outside_prefix",
+            ),
+            (Operation::Write, vec!["photo.jpg"], "key_outside_prefix"),
+        ] {
+            assert_eq!(
+                code(&sender(operation), "harbor-data", &keys),
+                Some(refusal),
+                "{operation:?} {keys:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_scope_is_unchanged_for_every_other_key_and_the_receiver() {
+        let strict = config(StorageScopeKind::Strict, &["harbor-data"]);
+        let declared = declared();
+        let books = as_service("books", &strict, &declared, Operation::Write);
+        for key in [
+            "tenants/harbor/archive/a.pdf",
+            "tenants/harbor/intake/a.pdf",
+            "tenants/harbor/archive/handoff",
+        ] {
+            assert_eq!(
+                code(&books, "harbor-data", &[key]),
+                Some("key_outside_prefix"),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            code(
+                &books,
+                "harbor-data",
+                &["tenants/harbor/archive/handoff/books/a.pdf"]
+            ),
+            Some("handoff_not_declared")
+        );
+        for operation in [
+            Operation::Write,
+            Operation::Read,
+            Operation::Presign,
+            Operation::Delete,
+        ] {
+            let archive = as_service("archive", &strict, &declared, operation);
+            for key in [HANDOFF, "tenants/harbor/archive/kept/a.pdf"] {
+                assert_eq!(code(&archive, "harbor-data", &[key]), None, "{operation:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_handoff_never_widens_legacy_scope_an_allowlist_or_a_tenant_bucket() {
+        let declared = declared();
+        let legacy = config(StorageScopeKind::Legacy, &[]);
+        let unlisted = config(StorageScopeKind::Strict, &[]);
+        let listed = config(StorageScopeKind::Strict, &["harbor-data"]);
+        for operation in [Operation::Write, Operation::Read] {
+            assert_eq!(
+                code(
+                    &as_service("intake", &legacy, &NO_HANDOFFS, operation),
+                    "app-data",
+                    &[HANDOFF]
+                ),
+                None,
+                "legacy scope admits every key, as before"
+            );
+            assert_eq!(
+                code(
+                    &as_service("intake", &unlisted, &declared, operation),
+                    "app-data",
+                    &[HANDOFF]
+                ),
+                Some("strict_requires_allowlist")
+            );
+            assert_eq!(
+                code(
+                    &as_service("intake", &listed, &declared, operation),
+                    "other-data",
+                    &[HANDOFF]
+                ),
+                Some("bucket_not_allowed")
+            );
+        }
+        let documents = registered(HARBOR, "example-documents", &["leads/"], &[]);
+        for mode in PolicyMode::ALL {
+            let config = config(StorageScopeKind::Strict, &["example-documents"]);
+            let policies = policies(mode, &config);
+            let context = as_service(
+                "intake",
+                policies.config::<StorageScopeConfig>(),
+                &declared,
+                Operation::Write,
+            );
+            assert_eq!(
+                routed_code(route(
+                    &context,
+                    &policies,
+                    HARBOR,
+                    Ok(Some(&documents)),
+                    "example-documents",
+                    &[HANDOFF],
+                    None
+                )),
+                Err("key_outside_prefix"),
+                "{mode:?}: a tenant bucket keeps its own prefixes"
+            );
+        }
+    }
+
+    #[test]
+    fn handoff_refusals_follow_the_policy_mode() {
+        let declared = declared();
+        let config = config(StorageScopeKind::Strict, &["harbor-data"]);
+        for (mode, refused) in [
+            (PolicyMode::Off, false),
+            (PolicyMode::Warn, false),
+            (PolicyMode::Enforce, true),
+        ] {
+            let policies = policies(mode, &config);
+            let call = |operation, key| {
+                routed_code(route(
+                    &as_service(
+                        "intake",
+                        policies.config::<StorageScopeConfig>(),
+                        &declared,
+                        operation,
+                    ),
+                    &policies,
+                    HARBOR,
+                    Ok(None),
+                    "harbor-data",
+                    &[key],
+                    None,
+                ))
+            };
+            assert_eq!(
+                call(Operation::Write, HANDOFF),
+                Ok(Route::Scope),
+                "{mode:?}"
+            );
+            let expected = |code| if refused { Err(code) } else { Ok(Route::Scope) };
+            assert_eq!(
+                call(Operation::Read, HANDOFF),
+                expected("handoff_write_only"),
+                "{mode:?}"
+            );
+            assert_eq!(
+                call(
+                    Operation::Write,
+                    "tenants/harbor/archive/handoff/mail-relay/a.pdf"
+                ),
+                expected("handoff_wrong_sender"),
                 "{mode:?}"
             );
         }

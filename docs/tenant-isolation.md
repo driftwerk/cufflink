@@ -100,6 +100,16 @@ prefixes, both keep tenants apart. Move a tenant's existing objects under
 `tenants/{tenant}/{service}/` before `strict`, and give its previews the
 same row.
 
+Under `strict`, a service hands a file to another service of its tenant
+only where the receiver's deployed manifest names it in
+`storage.handoff_from`: the sender may then upload, and only upload, under
+`tenants/{tenant}/{receiver}/handoff/{sender}/`. It cannot read, head,
+presign or delete there, write under another sender's path or elsewhere in
+the receiver's prefix, or reach another tenant's services
+([hand-off](wasm-guide.md#handing-a-file-to-another-service)). No
+`storage_scope` setting is needed beyond the allowlist that names the
+bucket.
+
 #### Tenant buckets
 
 A bucket a tenant keeps with keys of its own choosing (a bucket it brings

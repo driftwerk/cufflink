@@ -365,7 +365,7 @@ mod cross_cutting {
 
     fn storage_allowed(bucket: &str, key: &str) -> bool {
         use crate::policy::config::StorageScopeConfig;
-        use crate::wasm_runtime::storage_scope::{authorize, StorageContext};
+        use crate::wasm_runtime::storage_scope::{authorize, Handoffs, Operation, StorageContext};
         let t = tenants();
         let default = entry(&t.default, &[]);
         let context = StorageContext {
@@ -374,6 +374,8 @@ mod cross_cutting {
             platform_bucket: Some("example-platform"),
             claims: Default::default(),
             config: default.config::<StorageScopeConfig>(),
+            operation: Operation::Read,
+            handoffs: &Handoffs::default(),
         };
         authorize(&context, &default.policies, bucket, &[key]).is_ok()
     }

@@ -154,6 +154,7 @@ mod tests {
             GUEST_MEMORY_BUDGET,
             RESPONSE_RAW_JSON,
             PUBLIC_DOCS,
+            STORAGE_HANDOFF,
         ] {
             assert!(supports.contains(&finished), "{finished}");
         }

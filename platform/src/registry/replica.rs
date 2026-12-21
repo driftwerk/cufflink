@@ -341,8 +341,8 @@ async fn g9_a_failed_refresh_leaves_a_committed_deploy() {
     assert_eq!(failed_refreshes(), 2.0);
     assert_eq!(
         replica.published().await,
-        published + 1,
-        "the other replicas are told of the status that was written"
+        published + 2,
+        "the other replicas are told of the status that was written, and to reload the tenant catalog that holds its hand-off senders"
     );
     assert_eq!(
         replica.state.reconciler.trigger(),

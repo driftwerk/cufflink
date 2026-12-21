@@ -981,6 +981,42 @@ The supported backend is S3-compatible object storage, configured on the platfor
 
 If no object storage is configured, uploads fall back to the local filesystem at `$CUFFLINK_STORAGE_DIR/<service_id>/<file_id>.<ext>` (default `./data/files/`). This fallback is for quick local experiments only: the stored path is not the same as the upload path, so download and delete may not find the file, and nothing else on the platform (WASM modules, backups) works without object storage.
 
+### Handing a file to another service
+
+Events carry keys, never bytes: a NATS message is capped at the server's `max_payload`, and a presigned link in an event would put a bearer credential in a stored stream. Under `storage_scope` `strict` (tenant `harbor`, allowlist `["harbor-data"]`), a service that receives files names its senders, and each sender writes into the receiver's hand-off path, a claim check:
+
+```rust,ignore
+// archive
+cufflink::service! {
+    name: "archive",
+    mode: wasm,
+    tables: [],
+    storage: { handoff_from: ["intake"] },
+    subscriptions: [("dw.{tenant}.intake.attachment_received", "on_attachment", wasm)],
+}
+```
+
+1. `intake` uploads the file under `tenants/harbor/archive/handoff/intake/`:
+
+   ```rust,ignore
+   let key = format!("tenants/{}/archive/handoff/intake/{message_id}/{name}", context::tenant());
+   storage::upload("harbor-data", &key, content_type, &bytes)?;
+   ```
+
+2. `intake` publishes an event carrying the bucket and key only.
+3. `archive` reads the object, stores it under its own keys and deletes the hand-off object:
+
+   ```rust,ignore
+   let Some(Ok(bytes)) = storage::download_many(&[("harbor-data", key.as_str())]).pop() else {
+       return Response::error("the hand-off object cannot be read");
+   };
+   let kept = format!("tenants/{}/archive/kept/{message_id}/{name}", context::tenant());
+   storage::upload("harbor-data", &kept, content_type, &bytes)?;
+   storage::delete("harbor-data", &key);
+   ```
+
+The sender may only upload there: it cannot read, list, presign or delete what it handed over, so a hand-off object the receiver never moved (an event it dropped, a handler that failed after the copy) is the receiver's to sweep, for example from a schedule. A sender that uploads the same key twice replaces the object, so a retried publish never leaves two copies.
+
 ---
 
 ## Guide 10: Configuration & Secrets

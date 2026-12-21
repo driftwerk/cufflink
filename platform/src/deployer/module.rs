@@ -273,6 +273,7 @@ pub(crate) async fn announce(state: &Arc<AppState>, service_id: Uuid, ready: Opt
         );
     }
     state.registry.notify_change().await;
+    state.tenants.refresh().await;
     if let Some(ready) = ready {
         publish_deploy_ready(&state.nats, &ready).await;
     }

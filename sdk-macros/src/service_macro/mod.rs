@@ -16,6 +16,7 @@ use cufflink_types::manifest::validate::refused_extension;
 use cufflink_types::route_path::RoutePattern;
 use cufflink_types::{
     ConsumerNaming, ErrorProfile, MigrationHistory, Observability, RoutingMode, SchemaOwnership,
+    StorageOptions,
 };
 use proc_macro2::TokenStream;
 use routes::{Posture, RouteEntry};
@@ -49,6 +50,7 @@ struct ServiceDef {
     migrations: Vec<MigrationFile>,
     migration_history: Option<MigrationHistory>,
     claims: Vec<LitStr>,
+    handoff_from: Vec<LitStr>,
 }
 
 impl Parse for ServiceDef {
@@ -75,6 +77,7 @@ impl Parse for ServiceDef {
         let mut migrations: Option<Vec<MigrationFile>> = None;
         let mut migration_history: Option<MigrationHistory> = None;
         let mut claims: Option<Vec<LitStr>> = None;
+        let mut storage: Option<(Ident, Vec<LitStr>)> = None;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -154,13 +157,14 @@ impl Parse for ServiceDef {
                 "observability" => {
                     crate::keywords::once(&mut claims, &key, parse_observability(input)?)?
                 }
+                "storage" => crate::keywords::once(&mut storage, &key, parse_storage(input)?)?,
                 other => {
                     return Err(syn::Error::new(
                         key.span(),
                         format!(
                             "Unknown service field: '{}'; expected one of name, tables, private_tables, mode, \
                              custom_routes, subscriptions, authorization, on_migrate, publishes, extensions, graphql, routing, errors, openapi, \
-                             consumers, streams, schedules, schema, schema_name, migrations, migration_history, observability",
+                             consumers, streams, schedules, schema, schema_name, migrations, migration_history, observability, storage",
                             other
                         ),
                     ));
@@ -183,6 +187,7 @@ impl Parse for ServiceDef {
         streams::validate_streams(&streams)?;
         let schedules = schedules.unwrap_or_default();
         schedules::validate_schedules(&schedules)?;
+        let handoff_from = checked_storage(&name, storage)?;
 
         Ok(ServiceDef {
             name,
@@ -207,8 +212,47 @@ impl Parse for ServiceDef {
             migrations: migrations.unwrap_or_default(),
             migration_history,
             claims: claims.unwrap_or_default(),
+            handoff_from,
         })
     }
+}
+
+/// `storage: { handoff_from: ["intake"] }`: the services that may upload
+/// under the service's `handoff/<sender>/` path.
+fn parse_storage(input: ParseStream) -> syn::Result<(Ident, Vec<LitStr>)> {
+    let content;
+    syn::braced!(content in input);
+    let field: Ident = content.parse()?;
+    if field != "handoff_from" {
+        return Err(syn::Error::new(
+            field.span(),
+            format!("unknown storage field '{field}'; expected handoff_from"),
+        ));
+    }
+    content.parse::<Token![:]>()?;
+    let senders = crate::keywords::strings(&content)?;
+    if content.peek(Token![,]) {
+        content.parse::<Token![,]>()?;
+    }
+    if !content.is_empty() {
+        return Err(content.error("storage takes only handoff_from"));
+    }
+    Ok((field, senders))
+}
+
+fn checked_storage(
+    name: &LitStr,
+    storage: Option<(Ident, Vec<LitStr>)>,
+) -> syn::Result<Vec<LitStr>> {
+    let Some((field, senders)) = storage else {
+        return Ok(Vec::new());
+    };
+    StorageOptions {
+        handoff_from: senders.iter().map(LitStr::value).collect(),
+    }
+    .check(&name.value())
+    .map_err(|e| syn::Error::new(field.span(), e))?;
+    Ok(senders)
 }
 
 /// `[Loan, Book]`: the `#[derive(Table)]` structs of a table list.
@@ -621,6 +665,61 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), message);
         }
+    }
+
+    #[test]
+    fn handoff_senders_are_emitted_and_checked() {
+        let none = expand(quote! { name: "archive", tables: [] }).expect("expands");
+        assert!(
+            none.contains("StorageOptions { handoff_from : vec ! [] }"),
+            "{none}"
+        );
+        let receiving = expand(quote! {
+            storage: { handoff_from: ["intake", "mail-relay"] },
+            name: "archive",
+            tables: [],
+        })
+        .expect("expands");
+        assert!(
+            receiving.contains(
+                "handoff_from : vec ! [\"intake\" . to_string () , \"mail-relay\" . to_string ()]"
+            ),
+            "{receiving}"
+        );
+        for (storage, message) in [
+            (
+                quote! { { handoff_from: ["archive"] } },
+                "storage.handoff_from: 'archive' is this service, which owns its whole prefix",
+            ),
+            (
+                quote! { { handoff_from: ["intake", "intake"] } },
+                "storage.handoff_from: 'intake' is listed twice",
+            ),
+            (
+                quote! { { handoff_from: ["in take"] } },
+                "storage.handoff_from: 'in take' is not a service name",
+            ),
+            (
+                quote! { { handoff_to: [] } },
+                "unknown storage field 'handoff_to'; expected handoff_from",
+            ),
+            (
+                quote! { { handoff_from: [], extra: 1 } },
+                "storage takes only handoff_from",
+            ),
+        ] {
+            let err =
+                expand(quote! { name: "archive", tables: [], storage: #storage }).unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+        let twice = expand(quote! {
+            name: "archive",
+            tables: [],
+            storage: { handoff_from: ["intake"] },
+            storage: { handoff_from: ["intake"] },
+        })
+        .unwrap_err();
+        assert_eq!(twice.to_string(), "duplicate storage keyword");
     }
 
     #[test]

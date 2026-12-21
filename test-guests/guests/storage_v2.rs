@@ -79,6 +79,29 @@ cufflink_fn::handler!(download, |req: Request| {
     }))
 });
 
+cufflink_fn::handler!(delete, |req: Request| {
+    Response::json(&json!({
+        "deleted": storage::delete(text(&req, "bucket"), text(&req, "key")),
+    }))
+});
+
+cufflink_fn::handler!(presign_download, |req: Request| {
+    Response::json(&json!({
+        "url": storage::presign_download(text(&req, "bucket"), text(&req, "key"), 60),
+    }))
+});
+
+cufflink_fn::handler!(presign_upload, |req: Request| {
+    Response::json(&json!({
+        "url": storage::presign_upload(
+            text(&req, "bucket"),
+            text(&req, "key"),
+            "application/pdf",
+            60,
+        ),
+    }))
+});
+
 cufflink_fn::handler!(download_many, |req: Request| {
     let items: Vec<(&str, &str)> = req.body()["keys"]
         .as_array()

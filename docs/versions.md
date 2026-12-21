@@ -379,6 +379,12 @@ Workers are upgraded with the platform, before any module that uses
 `wide-events` is deployed: a worker links the host functions of its own
 release, and the deploy check reads only the platform's features.
 
+## Features added in the next release
+
+| Feature | Needed when | Provides |
+|---------|-------------|----------|
+| `storage_handoff` | the manifest names `storage.handoff_from` | under `storage_scope` `strict`, each named service of the tenant may upload, and only upload, under the receiver's `tenants/<tenant>/<receiver>/handoff/<sender>/` ([hand-off](wasm-guide.md#handing-a-file-to-another-service), [design](design-notes/storage-handoff.md)) |
+
 ## Changes in v0.33.0
 
 No new module-declared feature. Spec and client changes:
@@ -657,6 +663,13 @@ the platform and the worker again let glibc open up to eight arenas per
 core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them; and
 the mmap threshold check again counts any `GLIBC_TUNABLES` holding the
 tunable's name.
+
+Rolling a platform back from the next release to v0.43.1:
+
+| What the next release changed | Before rolling the platform back |
+|-------------------------------|----------------------------------|
+| Manifests that name `storage.handoff_from` (`cufflink services list --features` names them, as `storage_handoff`) | Nothing must be done first, but every hand-off stops: v0.43.1 drops the key it does not know, and refuses each sender's upload under the receiver's prefix (`key_outside_prefix`). Such a service cannot be deployed there (422, naming the feature). Redeploy it once the platform is back, if it was deployed or had its module re-uploaded on v0.43.1, which stores the version without the key |
+| The database | Nothing: the next release has no migration |
 
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
@@ -1551,6 +1564,32 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in the next release
+
+- **Storage hand-off.** Under `storage_scope` `strict`, a service whose
+  manifest names others in `storage: { handoff_from: [...] }` lets each of
+  them upload, and only upload, under its
+  `tenants/<tenant>/<service>/handoff/<sender>/` path, in a bucket the
+  tenant's allowlist names, so one service can hand another a file with an
+  event carrying only its key
+  ([hand-off](wasm-guide.md#handing-a-file-to-another-service)).
+  - A sender's download, head, presign, delete or image transform there is
+    refused (`handoff_write_only`), as is a key under another sender's path
+    (`handoff_wrong_sender`), any other key in the receiver's prefix
+    (`handoff_outside_path`), a receiver that is not deployed and active or
+    does not name the sender (`handoff_not_declared`) and another tenant's
+    path (`handoff_foreign_tenant`). Every other key is refused as before
+    (`key_outside_prefix`).
+  - `legacy` scope, tenant buckets, the reserved checks and the receiver's
+    own access are unchanged.
+  - A manifest naming `storage` demands `storage_handoff`; one without it is
+    byte for byte what it was. `handoff_from` names at most 16 services,
+    each a service name, none twice and not the receiver; a web app or
+    native service names none.
+  - Every activation, status change and delete of a service now refreshes
+    the tenant catalog, so a change of senders reaches every replica and
+    worker on the change notice.
 
 ## Changes in v0.43.1
 

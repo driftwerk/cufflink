@@ -5,13 +5,14 @@ use crate::policy::config::{KeyConfig, StorageScopeConfig};
 use crate::policy::{Correction, Denied, PolicyKey, PolicyMode, PolicySet, Violation};
 use crate::repo::extensions::{self, ExtensionRow};
 use crate::repo::nats_claims::{self, ClaimRow};
+use crate::repo::storage_handoffs::{self, HandoffRow};
 use crate::repo::tenant_buckets::{self, BucketRow};
 use crate::repo::tenant_policies::{self, PolicyRow};
 use crate::repo::tenants::{self, Tenant};
 use crate::secrets::SecretBox;
 use crate::shutdown::Shutdown;
 use crate::tenant_buckets::TenantBucket;
-use crate::wasm_runtime::storage_scope::BucketClaims;
+use crate::wasm_runtime::storage_scope::{BucketClaims, Handoffs};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ pub struct TenantEntry {
     pub policies: Arc<PolicySet>,
     pub namespace: Namespace,
     pub extensions: BTreeMap<String, Registration>,
+    pub handoffs: Arc<Handoffs>,
 }
 
 impl TenantEntry {
@@ -49,6 +51,14 @@ impl TenantEntry {
             tenant,
             policies,
             extensions,
+            handoffs: Arc::default(),
+        }
+    }
+
+    pub fn with_handoffs(self, handoffs: Handoffs) -> Self {
+        Self {
+            handoffs: Arc::new(handoffs),
+            ..self
         }
     }
 
@@ -85,6 +95,7 @@ impl Snapshot {
         rows: &[PolicyRow],
         claims: Vec<ClaimRow>,
         extensions: Vec<ExtensionRow>,
+        handoffs: Vec<HandoffRow>,
         defaults: &PolicySet,
     ) -> Self {
         let mut rows_by_tenant: HashMap<Uuid, Vec<PolicyRow>> = HashMap::new();
@@ -102,13 +113,15 @@ impl Snapshot {
                 .push(row.claim);
         }
         let mut extensions_by_tenant = by_tenant(extensions);
+        let mut handoffs_by_tenant = handoffs_by_tenant(handoffs);
         tenants
             .into_iter()
             .map(|tenant| {
                 let rows = rows_by_tenant.remove(&tenant.id).unwrap_or_default();
                 let claims = claims_by_tenant.remove(&tenant.id).unwrap_or_default();
                 let extensions = extensions_by_tenant.remove(&tenant.id).unwrap_or_default();
-                entry(tenant, &rows, claims, extensions, defaults)
+                let handoffs = handoffs_by_tenant.remove(&tenant.id).unwrap_or_default();
+                entry(tenant, &rows, claims, extensions, handoffs, defaults)
             })
             .fold(Snapshot::default(), Snapshot::with_entry)
     }
@@ -199,19 +212,34 @@ fn by_tenant(rows: Vec<ExtensionRow>) -> HashMap<Uuid, BTreeMap<String, Registra
         })
 }
 
+fn handoffs_by_tenant(rows: Vec<HandoffRow>) -> HashMap<Uuid, Handoffs> {
+    rows.into_iter()
+        .fold(HashMap::<_, Handoffs>::new(), |mut by_tenant, row| {
+            by_tenant
+                .entry(row.tenant_id)
+                .or_default()
+                .insert(row.receiver, row.sender);
+            by_tenant
+        })
+}
+
 fn entry(
     tenant: Tenant,
     rows: &[PolicyRow],
     claims: Vec<Claim>,
     extensions: BTreeMap<String, Registration>,
+    handoffs: Handoffs,
     defaults: &PolicySet,
 ) -> Arc<TenantEntry> {
-    Arc::new(TenantEntry::new(
-        tenant,
-        Arc::new(defaults.with_tenant_rows(rows)),
-        claims,
-        extensions,
-    ))
+    Arc::new(
+        TenantEntry::new(
+            tenant,
+            Arc::new(defaults.with_tenant_rows(rows)),
+            claims,
+            extensions,
+        )
+        .with_handoffs(handoffs),
+    )
 }
 
 #[derive(Clone)]
@@ -274,9 +302,10 @@ impl TenantCatalog {
             let client = self.db.get().await?;
             let claims = nats_claims::list_all(&client).await?;
             let extensions = extensions::list_all(&client).await?;
+            let handoffs = storage_handoffs::list_all(&client).await?;
             let buckets = self.tenant_buckets(&client).await?;
             PlatformResult::Ok(
-                Snapshot::build(tenants, &rows, claims, extensions, &self.defaults)
+                Snapshot::build(tenants, &rows, claims, extensions, handoffs, &self.defaults)
                     .with_tenant_buckets(buckets, started),
             )
         }
@@ -305,6 +334,12 @@ impl TenantCatalog {
 
     pub fn bucket_claims(&self, tenant_id: Uuid, bucket: &str) -> BucketClaims {
         self.current().bucket_claims(tenant_id, bucket)
+    }
+
+    pub fn handoffs(&self, tenant_id: Uuid) -> Arc<Handoffs> {
+        self.current()
+            .get(tenant_id)
+            .map_or_else(Arc::default, |entry| Arc::clone(&entry.handoffs))
     }
 
     /// The bucket's registration, refused while the catalog's tenant buckets
@@ -364,11 +399,16 @@ impl TenantCatalog {
         let rows = tenant_policies::list_for_tenant(&client, tenant.id).await?;
         let claims = nats_claims::list_for_tenant(&client, tenant.id).await?;
         let extensions = extensions::registrations(&client, tenant.id).await?;
+        let handoffs =
+            handoffs_by_tenant(storage_handoffs::list_for_tenant(&client, tenant.id).await?)
+                .remove(&tenant.id)
+                .unwrap_or_default();
         Ok(Some(self.insert_if_absent(entry(
             tenant,
             &rows,
             claims,
             extensions,
+            handoffs,
             &self.defaults,
         ))))
     }
@@ -431,6 +471,7 @@ impl TenantCatalog {
             rows,
             Vec::new(),
             BTreeMap::new(),
+            Handoffs::default(),
             &self.defaults,
         ));
         let mut current = self
@@ -488,6 +529,7 @@ pub(crate) mod tests {
                 claim(&acme, Claim::subject("orders.>")),
             ],
             Vec::new(),
+            Vec::new(),
             &PolicySet::builtin_defaults(),
         );
         let namespace = |tenant: &Tenant| snapshot.get(tenant.id).expect("entry").namespace.clone();
@@ -530,6 +572,7 @@ pub(crate) mod tests {
                 registered(&harbor, "pdf.render", &["*"]),
                 registered(&acme, "google.token", &["billing"]),
             ],
+            Vec::new(),
             &PolicySet::builtin_defaults(),
         );
         let extensions = |tenant: &Tenant| {
@@ -552,6 +595,36 @@ pub(crate) mod tests {
             extensions(&acme),
             [("google.token".to_string(), vec!["billing".to_string()])]
         );
+    }
+
+    #[test]
+    fn an_entry_holds_the_handoff_senders_its_tenants_services_declare() {
+        let (harbor, acme) = (tenant("harbor", None), tenant("acme", None));
+        let declared = |tenant: &Tenant, receiver: &str, sender: &str| HandoffRow {
+            tenant_id: tenant.id,
+            receiver: receiver.into(),
+            sender: sender.into(),
+        };
+        let snapshot = Snapshot::build(
+            vec![harbor.clone(), acme.clone()],
+            &[],
+            Vec::new(),
+            Vec::new(),
+            vec![
+                declared(&harbor, "archive", "intake"),
+                declared(&harbor, "archive", "mail-relay"),
+                declared(&acme, "ledger", "intake"),
+            ],
+            &PolicySet::builtin_defaults(),
+        );
+        let catalog =
+            |tenant: &Tenant| Arc::clone(&snapshot.get(tenant.id).expect("entry").handoffs);
+        assert!(catalog(&harbor).admits("archive", "intake"));
+        assert!(catalog(&harbor).admits("archive", "mail-relay"));
+        assert!(!catalog(&harbor).admits("ledger", "intake"));
+        assert!(!catalog(&harbor).admits("intake", "archive"));
+        assert!(catalog(&acme).admits("ledger", "intake"));
+        assert!(!catalog(&acme).admits("archive", "intake"));
     }
 
     pub(crate) fn policy_row(tenant_id: Uuid, key: PolicyKey, mode: PolicyMode) -> PolicyRow {
@@ -578,6 +651,7 @@ pub(crate) mod tests {
         let snapshot = Snapshot::build(
             vec![orchard, harbor],
             &rows,
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             &PolicySet::builtin_defaults(),
@@ -611,6 +685,7 @@ pub(crate) mod tests {
         let snapshot = Snapshot::build(
             vec![harbor, orchard],
             &[storage_row(m_id, &["harbor-data"])],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             &PolicySet::builtin_defaults(),
@@ -650,6 +725,7 @@ pub(crate) mod tests {
                 storage_row(src, &["app", "added-later"]),
                 storage_row(cloned, &["app", "preview-scratch"]),
             ],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             &PolicySet::builtin_defaults(),
@@ -717,6 +793,7 @@ pub(crate) mod tests {
         let snapshot = Snapshot::build(
             vec![t],
             &[],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             &PolicySet::builtin_defaults(),
