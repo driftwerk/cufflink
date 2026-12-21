@@ -1593,22 +1593,27 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
 
 **Dependencies.**
 
-- The platform, worker and ext-runner images are built on the current
-  `rust:1.100.1-slim-bookworm` and `debian:bookworm-slim` digests, the web
-  runner's on `node:26.15.1-slim`, and `docker-compose.yml` pins the current
-  digests of its images.
+- All four images are built on the current `rust:1.100.1-slim-bookworm`
+  digest, the platform, worker and ext-runner on the current
+  `debian:bookworm-slim`, and the web runner on `node:26.15.1-slim` (from
+  26.15.0); `docker-compose.yml` pins the current digests of its images.
 
 **Upgrading (operators):** nothing to set. A service hands another a file
-only once both run on v0.44.0: deploy the receiver naming its senders, then
-the senders that upload into its hand-off path. The receiver's hand-off
+only once the platform runs v0.44.0: deploy the receiver, built with
+`cufflink` 0.28 and naming its senders, then the senders, which upload into
+its hand-off path with any SDK. The receiver's hand-off
 objects are its own to delete, and Cufflink storage cannot list a bucket, so
 give the receiver's `handoff/` prefix a lifecycle rule that removes what is
 never collected.
 
-Crates: a minor release of the crate set: cufflink-types,
-cufflink-sdk-macros, cufflink-migrate, cufflink-pgcodec and cufflink
-0.28.0, cufflink-fn 0.44.0, cufflink-cli 0.35.0, cufflink-native 0.16.0,
-cufflink-sql-parse 0.8.0, cufflink-nats 0.9.19 and cufflink-model 0.1.21.
+Crates: a minor release, as `ServiceManifest` gains the public field
+`storage`, which breaks a struct literal, and cufflink-sdk-macros 0.28.0
+emits it, so 0.28 and 0.27 crates cannot be mixed. cufflink-types 0.28.0,
+with cufflink-migrate, cufflink-pgcodec, cufflink-sdk-macros and cufflink at
+0.28.0 beside it; cufflink-cli 0.35.0, built on
+them; cufflink-fn 0.44.0, cufflink-native 0.16.0 and cufflink-sql-parse
+0.8.0, unchanged but exposing cufflink-types items in their public API;
+cufflink-nats 0.9.19 and cufflink-model 0.1.21, unchanged.
 `cufflink init` scaffolds `cufflink = "0.28"` and `cufflink-fn = "0.44"`.
 
 Rolling a platform back from v0.44.0 to v0.43.1 drops every hand-off

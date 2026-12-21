@@ -1015,7 +1015,7 @@ cufflink::service! {
    storage::delete("harbor-data", &key);
    ```
 
-The sender may only upload there: it cannot read, list, presign or delete what it handed over, so a hand-off object the receiver never moved (an event it dropped, a handler that failed after the copy) is the receiver's to sweep, for example from a schedule. A sender that uploads the same key twice replaces the object, so a retried publish never leaves two copies.
+The sender may only upload there: it cannot read, list, presign or delete what it handed over, so a hand-off object the receiver never moved (an event it dropped, a handler that failed after the copy) is the receiver's to clear. Storage cannot list a bucket, so give the receiver's `handoff/` prefix a lifecycle rule in the bucket that expires what is never collected, beside the receiver's own deletes. A sender that uploads the same key twice replaces the object, so a retried publish never leaves two copies.
 
 ---
 
