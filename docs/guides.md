@@ -1015,7 +1015,7 @@ cufflink::service! {
    storage::delete("harbor-data", &key);
    ```
 
-The sender may only upload there: it cannot read, list, presign or delete what it handed over, so a hand-off object the receiver never moved (an event it dropped, a handler that failed after the copy) is the receiver's to sweep, for example from a schedule. A sender that uploads the same key twice replaces the object, so a retried publish never leaves two copies.
+The sender may only upload there: it cannot read, list, presign or delete what it handed over, so a hand-off object the receiver never moved (an event it dropped, a handler that failed after the copy) is the receiver's to clear. Storage cannot list a bucket, so give the receiver's `handoff/` prefix a lifecycle rule in the bucket that expires what is never collected, beside the receiver's own deletes. A sender that uploads the same key twice replaces the object, so a retried publish never leaves two copies.
 
 ---
 
@@ -1957,7 +1957,7 @@ Move beyond auto-generated CRUD by writing custom handlers in Rust that compile 
 
 The `cufflink-fn` crate provides a clean Rust SDK for writing WASM handlers. You write normal Rust code with access to database queries, NATS messaging, and structured logging — no raw pointer manipulation required.
 
-`cufflink init <name> --mode wasm` scaffolds a project with the right dependencies (`cufflink = "0.27"` for the manifest in `src/main.rs`, `cufflink-fn = "0.43"` for the handlers in `src/lib.rs`, plus a `[lib] crate-type = ["cdylib", "rlib"]` section) and the `wasm32-unknown-unknown` target is used by `cufflink deploy`.
+`cufflink init <name> --mode wasm` scaffolds a project with the right dependencies (`cufflink = "0.28"` for the manifest in `src/main.rs`, `cufflink-fn = "0.44"` for the handlers in `src/lib.rs`, plus a `[lib] crate-type = ["cdylib", "rlib"]` section) and the `wasm32-unknown-unknown` target is used by `cufflink deploy`.
 
 ```rust
 use cufflink_fn::handler;
