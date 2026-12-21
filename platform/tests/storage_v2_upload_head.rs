@@ -28,6 +28,7 @@ const ROUTES: [(&str, &str); 6] = [
 struct Guest<'a> {
     platform: &'a PlatformProcess,
     tenant: &'a Tenant,
+    service: &'a str,
 }
 
 impl Guest<'_> {
@@ -35,7 +36,7 @@ impl Guest<'_> {
         let response = self
             .platform
             .http
-            .post(self.platform.fn_url(self.tenant, SERVICE, handler))
+            .post(self.platform.fn_url(self.tenant, self.service, handler))
             .json(&body)
             .send()
             .await
@@ -100,6 +101,7 @@ async fn storage_v2_upload_head() {
     let guest = Guest {
         platform: &platform,
         tenant: &tenant,
+        service: SERVICE,
     };
 
     let key = "0b5c7a9e/7d1f3c2a_Riverside.pdf";
@@ -307,6 +309,7 @@ async fn an_upload_is_held_to_what_its_envelope_can_carry() {
     let guest = Guest {
         platform: &platform,
         tenant: &tenant,
+        service: SERVICE,
     };
     let sized = |len: usize| {
         guest.call(
@@ -376,6 +379,7 @@ async fn a_download_many_counts_each_object_it_names() {
     let guest = Guest {
         platform: &platform,
         tenant: &tenant,
+        service: SERVICE,
     };
     assert_eq!(
         guest.upload("receipts", "a.pdf", PDF).await["size"],
@@ -478,6 +482,7 @@ async fn a_receipt_pdf_goes_from_the_renderer_to_storage_to_a_mail_attachment() 
     let guest = Guest {
         platform: &platform,
         tenant: &tenant,
+        service: SERVICE,
     };
     let (base, mut emails) = upstream().await;
     let (book_id, receipt_id) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
@@ -555,4 +560,112 @@ async fn a_receipt_pdf_goes_from_the_renderer_to_storage_to_a_mail_attachment() 
         emails.try_recv().is_err(),
         "nothing was sent without its PDF"
     );
+}
+
+async fn receiving(
+    platform: &PlatformProcess,
+    tenant: &Tenant,
+    wasm: &[u8],
+    name: &str,
+    senders: &[&str],
+) {
+    let mut manifest = common::wasm_manifest(name, &ROUTES);
+    manifest["storage"] = json!({ "handoff_from": senders });
+    let (status, body) = platform.deploy_module(tenant, &manifest, wasm).await;
+    assert_eq!(status, 200, "deploy of {name} failed: {body}");
+}
+
+#[tokio::test]
+async fn a_declared_sender_uploads_only_into_its_receivers_handoff_path() {
+    let Some(wasm) = common::sdk::sdk_guest("storage-v2", Profile::Debug) else {
+        return;
+    };
+    let Some(infra) = common::infra().await else {
+        return;
+    };
+    let mut db = infra.create_database().await;
+    let platform =
+        PlatformProcess::start(&db.url, infra.nats_url(), &[("S3_BUCKET", PLATFORM_BUCKET)]).await;
+    platform.wait_ready().await;
+    let tenant = db.mint_tenant().await;
+    let admin = format!("ApiKey {}", db.mint_admin_key().await);
+    let (status, body) = platform
+        .send(
+            Method::PUT,
+            &format!("/api/tenants/{}/policies", tenant.slug),
+            &admin,
+            Some(
+                &json!({"policies": {"storage_scope": {"mode": "enforce", "config": {
+                    "scope": "strict", "allowed_buckets": ["documents"]
+                }}}}),
+            ),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (intake, archive) = (
+        Guest {
+            platform: &platform,
+            tenant: &tenant,
+            service: "intake",
+        },
+        Guest {
+            platform: &platform,
+            tenant: &tenant,
+            service: "archive",
+        },
+    );
+    let slug = &tenant.slug;
+    let handoff = format!("tenants/{slug}/archive/handoff/intake/7/Café façade.pdf");
+    let at = json!({"bucket": "documents", "key": handoff});
+
+    receiving(&platform, &tenant, &wasm, "intake", &[]).await;
+    assert_eq!(
+        intake.refused("documents", &handoff, PDF).await,
+        "denied",
+        "no receiver is deployed"
+    );
+    receiving(&platform, &tenant, &wasm, "archive", &[]).await;
+    assert_eq!(
+        intake.refused("documents", &handoff, PDF).await,
+        "denied",
+        "the receiver declares no sender"
+    );
+
+    receiving(&platform, &tenant, &wasm, "archive", &["intake"]).await;
+    assert_eq!(
+        intake.upload("documents", &handoff, PDF).await["size"],
+        PDF.len()
+    );
+    let replaced = intake.upload("documents", &handoff, b"%PDF-1.7").await;
+    assert_eq!(replaced["size"], 8, "{replaced}");
+    for key in [
+        format!("tenants/{slug}/archive/handoff/mail-relay/a.pdf"),
+        format!("tenants/{slug}/archive/a.pdf"),
+        format!("tenants/{slug}/archive/handoff/intake/../a.pdf"),
+        "tenants/globex/archive/handoff/intake/a.pdf".to_string(),
+    ] {
+        assert_eq!(
+            intake.refused("documents", &key, PDF).await,
+            "denied",
+            "{key}"
+        );
+    }
+    assert_eq!(intake.call("head", at.clone()).await["error"], "denied");
+    assert_eq!(
+        intake.call("download", at.clone()).await,
+        json!({"base64": null})
+    );
+    assert_eq!(archive.call("head", at.clone()).await["found"]["size"], 8);
+    assert_eq!(
+        archive.call("download", at.clone()).await,
+        json!({"base64": STANDARD.encode(b"%PDF-1.7")})
+    );
+
+    receiving(&platform, &tenant, &wasm, "archive", &[]).await;
+    assert_eq!(
+        intake.refused("documents", &handoff, PDF).await,
+        "denied",
+        "the receiver no longer declares the sender"
+    );
+    assert_eq!(archive.call("head", at).await["found"]["size"], 8);
 }

@@ -1,6 +1,7 @@
 use super::{block_on_bounded, read_guest_string, wrap, Fetch, HostIoError, HostState};
 use crate::wasm_runtime::budget::Refused;
 use crate::wasm_runtime::image::{transform, transform_multi, ImageBudget, Source};
+use crate::wasm_runtime::storage_scope::Operation;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -85,7 +86,10 @@ pub(super) fn register(
             let keys: Vec<&str> = std::iter::once(in_key.as_str())
                 .chain(parsed.iter().map(|(out_key, ..)| out_key.as_str()))
                 .collect();
-            let Some(storage) = caller.data().guest_store(FN, &bucket, &keys) else {
+            let Some(storage) = caller
+                .data()
+                .guest_store(FN, Operation::Read, &bucket, &keys)
+            else {
                 return -1;
             };
             drop(keys);
@@ -165,9 +169,10 @@ fn register_image_transform(
                 );
                 return -1;
             }
-            let Some(storage) = caller
-                .data()
-                .guest_store(name, &bucket, &[&in_key, &out_key])
+            let Some(storage) =
+                caller
+                    .data()
+                    .guest_store(name, Operation::Read, &bucket, &[&in_key, &out_key])
             else {
                 return -1;
             };

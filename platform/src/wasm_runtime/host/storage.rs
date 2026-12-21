@@ -7,7 +7,7 @@ use crate::storage::S3Storage;
 use crate::wasm_runtime::budget::{
     base64_len, s3_host_bytes, ChargedJsonError, Hold, HostCaps, Refused,
 };
-use crate::wasm_runtime::storage_scope::{self, Unserved};
+use crate::wasm_runtime::storage_scope::{self, Operation, Unserved};
 use base64::{engine::general_purpose, Engine};
 use cufflink_storage::{CannedAcl, UploadOptions};
 use cufflink_types::host::storage::{
@@ -48,7 +48,11 @@ pub(super) fn register(
                 key_len
             ));
 
-            let Some(storage) = caller.data().counted_store("download", &bucket, &[&key]) else {
+            let Some(storage) =
+                caller
+                    .data()
+                    .counted_store("download", Operation::Read, &bucket, &[&key])
+            else {
                 return -1;
             };
 
@@ -116,7 +120,7 @@ pub(super) fn register(
                 .map(|item| {
                     let store = caller
                         .data()
-                        .storage_for(&item.bucket, &[&item.key], None)
+                        .storage_for(Operation::Read, &item.bucket, &[&item.key], None)
                         .map_err(|refused| {
                             count("download", warn_refusal("download", &refused).as_str());
                             item_refusal(&refused)
@@ -216,9 +220,10 @@ pub(super) fn register(
                 content_type_len
             ));
 
-            let Some(storage) = caller
-                .data()
-                .counted_store("presign_upload", &bucket, &[&key])
+            let Some(storage) =
+                caller
+                    .data()
+                    .counted_store("presign_upload", Operation::Presign, &bucket, &[&key])
             else {
                 return -1;
             };
@@ -267,10 +272,12 @@ pub(super) fn register(
                 key_len
             ));
 
-            let Some(storage) = caller
-                .data()
-                .counted_store("presign_download", &bucket, &[&key])
-            else {
+            let Some(storage) = caller.data().counted_store(
+                "presign_download",
+                Operation::Presign,
+                &bucket,
+                &[&key],
+            ) else {
                 return -1;
             };
 
@@ -312,7 +319,11 @@ pub(super) fn register(
                 key_len
             ));
 
-            let Some(storage) = caller.data().counted_store("delete", &bucket, &[&key]) else {
+            let Some(storage) =
+                caller
+                    .data()
+                    .counted_store("delete", Operation::Delete, &bucket, &[&key])
+            else {
                 return -1;
             };
 
@@ -425,6 +436,7 @@ fn item_refusal(refused: &Unserved) -> String {
 impl HostState {
     pub(super) fn storage_for(
         &self,
+        operation: Operation,
         bucket: &str,
         keys: &[&str],
         acl: Option<CannedAcl>,
@@ -435,17 +447,18 @@ impl HostState {
             service_name: &self.identity.service_name,
             policies: &self.policies,
         };
-        storage_scope::resolve(&self.app_state, &guest, bucket, keys, acl)
+        storage_scope::resolve(&self.app_state, &guest, operation, bucket, keys, acl)
     }
 
     /// The store for a call that answers only success or `-1`.
     pub(super) fn guest_store(
         &self,
         path: &'static str,
+        operation: Operation,
         bucket: &str,
         keys: &[&str],
     ) -> Option<S3Storage> {
-        self.storage_for(bucket, keys, None)
+        self.storage_for(operation, bucket, keys, None)
             .map_err(|refused| match refused {
                 Unserved::Denied(_) => {}
                 refused => tracing::error!("[wasm] {path}: {refused}"),
@@ -455,8 +468,14 @@ impl HostState {
 
     /// The store for a call that answers only success or `-1`, its refusal
     /// counted under `op`.
-    fn counted_store(&self, op: &'static str, bucket: &str, keys: &[&str]) -> Option<S3Storage> {
-        self.storage_for(bucket, keys, None)
+    fn counted_store(
+        &self,
+        op: &'static str,
+        operation: Operation,
+        bucket: &str,
+        keys: &[&str],
+    ) -> Option<S3Storage> {
+        self.storage_for(operation, bucket, keys, None)
             .map_err(|refused| count(op, warn_refusal(op, &refused).as_str()))
             .ok()
     }
@@ -464,6 +483,7 @@ impl HostState {
     fn guest_storage(
         &self,
         op: &'static str,
+        operation: Operation,
         bucket: &str,
         key: &str,
         acl: Option<CannedAcl>,
@@ -471,7 +491,7 @@ impl HostState {
         if key.is_empty() {
             return Err(error(StorageErrorKind::Denied, "the key is empty"));
         }
-        self.storage_for(bucket, &[key], acl)
+        self.storage_for(operation, bucket, &[key], acl)
             .map_err(|refused| unserved(op, &refused))
     }
 
@@ -662,7 +682,13 @@ fn upload(
         state.limits.max_guest_len,
     );
     let options = admit(&request, cap)?;
-    let storage = state.guest_storage("upload", &request.bucket, &request.key, request.acl)?;
+    let storage = state.guest_storage(
+        "upload",
+        Operation::Write,
+        &request.bucket,
+        &request.key,
+        request.acl,
+    )?;
     let UploadRequest {
         bucket, key, body, ..
     } = request;
@@ -678,7 +704,8 @@ fn upload(
 }
 
 fn head(state: &HostState, request: &HeadRequest) -> Result<HeadResponse, StorageErrorEnvelope> {
-    let storage = state.guest_storage("head", &request.bucket, &request.key, None)?;
+    let storage =
+        state.guest_storage("head", Operation::Read, &request.bucket, &request.key, None)?;
     state
         .stored(
             "head",

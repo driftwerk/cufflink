@@ -82,6 +82,7 @@ pub(super) fn service(def: &ServiceDef) -> TokenStream {
         .collect();
     let extensions = &def.extensions;
     let claims = &def.claims;
+    let handoff_from = &def.handoff_from;
 
     quote! {
         fn __cufflink_manifest(
@@ -117,6 +118,9 @@ pub(super) fn service(def: &ServiceDef) -> TokenStream {
                 migration_history: #migration_history,
                 observability: ::cufflink::manifest::Observability {
                     claims: vec![#(#claims.to_string()),*]
+                },
+                storage: ::cufflink::manifest::StorageOptions {
+                    handoff_from: vec![#(#handoff_from.to_string()),*]
                 },
             };
             #components

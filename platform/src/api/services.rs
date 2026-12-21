@@ -202,6 +202,7 @@ pub async fn set_status(
     };
 
     state.registry.notify_change().await;
+    state.tenants.refresh().await;
 
     if let (Some(ServiceMode::Native), Some(deployment)) = (&mode, &current) {
         if new_status == Status::Active {
@@ -274,6 +275,7 @@ pub async fn delete_service(
     }
     leaving.complete(&state).await;
     state.registry.notify_change().await;
+    state.tenants.refresh().await;
 
     if is_web {
         let event_payload = json!({

@@ -35,6 +35,7 @@ pub fn validate_manifest(manifest: &ServiceManifest) -> Result<(), PlatformError
         .observability
         .check()
         .map_err(PlatformError::Validation)?;
+    validate_storage(manifest)?;
 
     match manifest.mode {
         ServiceMode::Native => native::validate(manifest),
@@ -48,6 +49,19 @@ pub fn validate_manifest(manifest: &ServiceManifest) -> Result<(), PlatformError
             validate_platform_run(manifest)
         }
     }
+}
+
+fn validate_storage(manifest: &ServiceManifest) -> Result<(), PlatformError> {
+    if !manifest.storage.is_empty() && !manifest.mode.runs_on_platform() {
+        return Err(PlatformError::Validation(format!(
+            "storage.handoff_from: a {} service runs no guest to read its prefix",
+            manifest.mode.as_str()
+        )));
+    }
+    manifest
+        .storage
+        .check(&manifest.name)
+        .map_err(PlatformError::Validation)
 }
 
 fn refuse_extensions(manifest: &ServiceManifest) -> Result<(), PlatformError> {
@@ -299,6 +313,46 @@ mod tests {
                 err.contains("extensions: extension 'pdf.render' is listed twice"),
                 "{err}"
             );
+        }
+    }
+
+    #[test]
+    fn a_deploy_naming_a_bad_handoff_sender_or_on_a_service_without_a_guest_is_refused() {
+        let receiving = |mode: ServiceMode, senders: &[&str]| {
+            let mut m = minimal_manifest();
+            m.mode = mode;
+            m.storage.handoff_from = senders.iter().map(|name| name.to_string()).collect();
+            validate_manifest(&m).map_err(|e| e.to_string())
+        };
+        assert!(receiving(ServiceMode::Wasm, &["intake", "mail-relay"]).is_ok());
+        let name = minimal_manifest().name;
+        let seventeen: Vec<String> = (0..17).map(|n| format!("intake-{n}")).collect();
+        let seventeen: Vec<&str> = seventeen.iter().map(String::as_str).collect();
+        for (mode, senders, refusal) in [
+            (ServiceMode::Wasm, vec![name.as_str()], "is this service"),
+            (
+                ServiceMode::Wasm,
+                vec!["intake", "intake"],
+                "'intake' is listed twice",
+            ),
+            (
+                ServiceMode::Wasm,
+                vec!["a/b"],
+                "'a/b' is not a service name",
+            ),
+            (
+                ServiceMode::Wasm,
+                seventeen,
+                "names 17 services; at most 16",
+            ),
+            (
+                ServiceMode::Web,
+                vec!["intake"],
+                "a web service runs no guest",
+            ),
+        ] {
+            let err = receiving(mode, &senders).expect_err(refusal);
+            assert!(err.contains(refusal), "{senders:?}: {err}");
         }
     }
 

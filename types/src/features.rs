@@ -61,6 +61,7 @@ pub const WEB_RELEASES: &str = "web_releases";
 pub const WEB_BUNDLE_PARTS: &str = "web_bundle_parts";
 pub const PUBLIC_DOCS: &str = "public_docs";
 pub const WIDE_EVENTS: &str = "wide_events";
+pub const STORAGE_HANDOFF: &str = "storage_handoff";
 
 impl ServiceManifest {
     /// Features this manifest's declared shape requires, sorted and
@@ -433,6 +434,16 @@ mod tests {
                     ..base()
                 },
                 vec![PRIVATE_TABLES, SCHEMA_ADOPTED],
+            ),
+            service(
+                "/storage/handoff_from",
+                ServiceManifest {
+                    storage: crate::StorageOptions {
+                        handoff_from: vec!["intake".into()],
+                    },
+                    ..base()
+                },
+                vec![STORAGE_HANDOFF],
             ),
         ]
     }

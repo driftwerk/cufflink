@@ -3,7 +3,7 @@ use crate::registry::RegisteredService;
 use crate::router::guest_response::{Bodies, S3Spec};
 use crate::router::sse_bridge::{Bridge, Reducer, SseSpec};
 use crate::tenant_catalog::TenantEntry;
-use crate::wasm_runtime::storage_scope::{self, Unserved};
+use crate::wasm_runtime::storage_scope::{self, Operation, Unserved};
 use crate::AppState;
 use axum::response::Response;
 use cufflink_storage::ObjectReader;
@@ -38,7 +38,14 @@ impl Bodies for GuestBodies<'_> {
             policies: &self.tenant.policies,
         };
         let storage =
-            storage_scope::resolve(self.state, &guest, &spec.bucket, &[&spec.key], None).map_err(
+            storage_scope::resolve(
+                self.state,
+                &guest,
+                Operation::Read,
+                &spec.bucket,
+                &[&spec.key],
+                None,
+            ).map_err(
                 |refused| match refused {
                     Unserved::Denied(_) => failed("storage access denied"),
                     Unserved::NotConfigured(why) => failed(why),

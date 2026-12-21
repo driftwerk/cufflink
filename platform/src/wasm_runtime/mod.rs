@@ -33,6 +33,7 @@ pub(crate) const FEATURES: &[&str] = &[
     "precompiled_modules",
     cufflink_types::features::GUEST_MEMORY_BUDGET,
     cufflink_types::features::TENANT_BUCKETS,
+    cufflink_types::features::STORAGE_HANDOFF,
 ];
 
 pub(super) fn wt(err: wasmtime::Error) -> eyre::Report {
