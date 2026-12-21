@@ -379,7 +379,7 @@ Workers are upgraded with the platform, before any module that uses
 `wide-events` is deployed: a worker links the host functions of its own
 release, and the deploy check reads only the platform's features.
 
-## Features added in the next release
+## Features added in v0.44.0
 
 | Feature | Needed when | Provides |
 |---------|-------------|----------|
@@ -664,12 +664,12 @@ core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them; and
 the mmap threshold check again counts any `GLIBC_TUNABLES` holding the
 tunable's name.
 
-Rolling a platform back from the next release to v0.43.1:
+Rolling a platform back from v0.44.0 to v0.43.1:
 
-| What the next release changed | Before rolling the platform back |
-|-------------------------------|----------------------------------|
+| What v0.44.0 changed | Before rolling the platform back |
+|----------------------|----------------------------------|
 | Manifests that name `storage.handoff_from` (`cufflink services list --features` names them, as `storage_handoff`) | Nothing must be done first, but every hand-off stops: v0.43.1 drops the key it does not know, and refuses each sender's upload under the receiver's prefix (`key_outside_prefix`). Such a service cannot be deployed there (422, naming the feature). Redeploy it once the platform is back, if it was deployed or had its module re-uploaded on v0.43.1, which stores the version without the key |
-| The database | Nothing: the next release has no migration |
+| The database | Nothing: v0.44.0 has no migration |
 
 Rolling a platform back from v0.40.6 to v0.40.5 needs nothing undone: a
 bundle the single upload streamed into storage reads back as any other,
@@ -1565,7 +1565,7 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
 
-## Changes in the next release
+## Changes in v0.44.0
 
 - **Storage hand-off.** Under `storage_scope` `strict`, a service whose
   manifest names others in `storage: { handoff_from: [...] }` lets each of
@@ -1590,6 +1590,29 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   - Every activation, status change and delete of a service now refreshes
     the tenant catalog, so a change of senders reaches every replica and
     worker on the change notice.
+
+**Dependencies.**
+
+- The platform, worker and ext-runner images are built on the current
+  `rust:1.100.1-slim-bookworm` and `debian:bookworm-slim` digests, the web
+  runner's on `node:26.15.1-slim`, and `docker-compose.yml` pins the current
+  digests of its images.
+
+**Upgrading (operators):** nothing to set. A service hands another a file
+only once both run on v0.44.0: deploy the receiver naming its senders, then
+the senders that upload into its hand-off path. The receiver's hand-off
+objects are its own to delete, and Cufflink storage cannot list a bucket, so
+give the receiver's `handoff/` prefix a lifecycle rule that removes what is
+never collected.
+
+Crates: a minor release of the crate set: cufflink-types,
+cufflink-sdk-macros, cufflink-migrate, cufflink-pgcodec and cufflink
+0.28.0, cufflink-fn 0.44.0, cufflink-cli 0.35.0, cufflink-native 0.16.0,
+cufflink-sql-parse 0.8.0, cufflink-nats 0.9.19 and cufflink-model 0.1.21.
+`cufflink init` scaffolds `cufflink = "0.28"` and `cufflink-fn = "0.44"`.
+
+Rolling a platform back from v0.44.0 to v0.43.1 drops every hand-off
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.43.1
 
