@@ -746,6 +746,9 @@ from the filesystem (`V3__r2` on v0.26.0, `V4__r3` on v0.27.0,
 v0.35.0, `V8__tenant_buckets` on v0.36.0, `V9__web_uploads` on v0.38.0, `V10__web_upload_parts` on v0.40.0, `V11__declared_db_roles` on v0.41.0): expected and harmless, as migrations are
 additive and the older binary does not abort on a newer schema. It serves `_fn`, CRUD and API keys as before.
 
+Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
+two are the same platform.
+
 ## Release checklist
 
 1. Bump the crate set: each crate's version, and the version of its
@@ -1564,6 +1567,43 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in v0.44.1
+
+- **A handler can tell an unreadable config value from an absent key.**
+  `config::get` answers `None` both for a key that does not exist and for
+  one whose value the platform could not read: its database did not answer,
+  or a sealed value does not open. `config::try_get` answers
+  `Result<Option<String>, ConfigError>`, with the failed read an `Err`, for a
+  setting whose absence means something
+  ([config module](wasm-guide.md#config-module)).
+  - `config::get` is unchanged.
+  - The host already answered the two differently, so a module that calls
+    `try_get` imports nothing new, demands no platform feature and runs on
+    the platforms already deployed.
+  - In a test, `ConfigMap::fail(key)` makes a key's reads fail until the key
+    is set or removed. `ConfigHost` gains `try_get` with a default, so an
+    implementation of it still compiles.
+- **The test host reads an empty config value as an absent key**, as the
+  platform does: `config::get` answered `Some("")` there and `None` on the
+  platform. A test that sets a key to `""` now sees what a deployed handler
+  sees.
+
+**Upgrading (operators):** nothing to set. The platform, the worker, the web
+runner and the extension runner are unchanged, so a service that calls
+`try_get` needs only cufflink-fn 0.44.1.
+
+Crates: a patch release of the crate set, so the tagged commit publishes
+every crate, each unchanged in its API but cufflink-fn, which only gains
+items: cufflink-types, cufflink-sdk-macros, cufflink-migrate,
+cufflink-pgcodec and cufflink 0.28.1, cufflink-fn 0.44.1, cufflink-cli
+0.35.1, cufflink-native 0.16.1, cufflink-sql-parse 0.8.1, cufflink-nats
+0.9.20 and cufflink-model 0.1.22. `cufflink init` still scaffolds
+`cufflink = "0.28"` and `cufflink-fn = "0.44"`.
+
+Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
+two are the same platform
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.44.0
 
