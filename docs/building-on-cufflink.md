@@ -470,6 +470,7 @@ fails the targets before it are already uploaded.
 
 ### `config` — service config & secrets
 `config::get(key)` reads values set via `cufflink config set KEY VALUE [--secret]`.
+`config::try_get(key)` tells a key that is absent from a value the platform could not read.
 
 ### `log` — structured logging
 `log::error`, `log::warn`, `log::info`, `log::debug`. Lines appear in platform logs prefixed

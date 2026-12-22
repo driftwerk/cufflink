@@ -119,6 +119,10 @@ impl Harness {
     }
 
     async fn guest_reads(&self, platform: &PlatformProcess, key: &str) -> Value {
+        self.guest_answers(platform, key).await["value"].clone()
+    }
+
+    async fn guest_answers(&self, platform: &PlatformProcess, key: &str) -> Value {
         let response = platform
             .http
             .post(platform.fn_url(&self.tenant, "cfg", "read"))
@@ -127,7 +131,7 @@ impl Harness {
             .await
             .expect("fn request");
         assert_eq!(response.status().as_u16(), 200);
-        response.json::<Value>().await.expect("json")["value"].clone()
+        response.json().await.expect("json")
     }
 
     async fn reseal(&self, platform: &PlatformProcess, operation: &str) -> Value {
@@ -251,8 +255,8 @@ async fn secrets_dual_mode_and_reseal() {
     assert_eq!(configs[1]["value"], "hello", "a value that is not is shown");
     assert_eq!(harness.guest_reads(&platform, "API_TOKEN").await, "tok-1");
     assert_eq!(
-        harness.guest_reads(&platform, "MISSING").await,
-        Value::Null,
+        harness.guest_answers(&platform, "MISSING").await,
+        json!({"value": null, "unreadable": false}),
         "a key the service has no value for"
     );
 
@@ -315,12 +319,15 @@ async fn secrets_dual_mode_and_reseal() {
     );
     assert!(!body.to_string().contains("hello"), "{body}");
     assert_eq!(
-        harness.guest_reads(&platform, "GREETING").await,
-        Value::Null,
-        "the guest reads nothing rather than the plaintext"
+        harness.guest_answers(&platform, "GREETING").await,
+        json!({"value": null, "unreadable": true}),
+        "the guest reads nothing rather than the plaintext, and can tell"
     );
     harness.set(&platform, "GREETING", "hello", false).await;
-    assert_eq!(harness.guest_reads(&platform, "GREETING").await, "hello");
+    assert_eq!(
+        harness.guest_answers(&platform, "GREETING").await,
+        json!({"value": "hello", "unreadable": false})
+    );
 
     let report = harness.reseal(&platform, "rotate_dek").await;
     assert_eq!(report["tenants_rotated"], 1, "{report}");
@@ -350,8 +357,8 @@ async fn secrets_dual_mode_and_reseal() {
 
     let only_b = harness.restart(&kek_env(&kek_b, "b")).await;
     assert_eq!(
-        harness.guest_reads(&only_b, "API_TOKEN").await,
-        Value::Null,
+        harness.guest_answers(&only_b, "API_TOKEN").await,
+        json!({"value": null, "unreadable": true}),
         "a key ring without the key the data keys are wrapped under opens nothing"
     );
     drop(only_b);

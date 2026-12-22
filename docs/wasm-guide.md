@@ -2370,12 +2370,23 @@ match redis::get_with_status(&key) {
 
 | Function | Returns | Description |
 |----------|---------|-------------|
-| `config::get(key)` | `Option<String>` | Read a value set with `cufflink config set KEY VALUE [--secret]`, scoped to this service |
+| `config::get(key)` | `Option<String>` | Read a value set with `cufflink config set KEY VALUE [--secret]`, scoped to this service. `None` when the key is absent or the platform could not read it |
+| `config::try_get(key)` | `Result<Option<String>, ConfigError>` | As `config::get`, with a value the platform could not read an `Err`, and `Ok(None)` an absent key or an empty value |
 
 ```rust
 let api_key = match config::get("ANTHROPIC_API_KEY") {
     Some(k) => k,
     None => return Response::error("ANTHROPIC_API_KEY is not configured"),
+};
+```
+
+Use `try_get` where an absent key has a meaning of its own, so that a failed read is not
+taken for it:
+
+```rust
+let reminders_paused = match config::try_get("REMINDERS_PAUSED") {
+    Ok(value) => value.as_deref() == Some("true"),
+    Err(error) => return Response::error(&error.to_string()),
 };
 ```
 

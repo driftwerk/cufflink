@@ -82,7 +82,7 @@ library's loans, tested this way.
 | `nats` | `NatsRecorder`: `published()`, `published_to(subject)`, `requests()`; `captures(stream, pattern)` declares streams, `reply(pattern, bytes)` scripts `nats::request` |
 | `storage` | `InMemoryStorage`: `put`, `object` (with the ACL it was stored with), `keys`, `deny`; `admit_acl(bucket, acl)` admits a canned ACL as a tenant bucket would, and an upload naming any other is refused `denied`; `calls()` lists every call in order |
 | `cache` | `InMemoryCache`, with the platform's key and size limits; `set_unavailable` |
-| `config` | `ConfigMap`: `set`, `remove` |
+| `config` | `ConfigMap`: `set`, `remove`; `fail(key)` makes its reads fail |
 | `clock` | `FakeClock`: `at`, `set`, `advance`; `util::sleep_ms` advances it (`slept_ms`) |
 | `jobs` | `JobRecorder`: `enqueued()`; `refuse(handler)` |
 | `images` | `ImageRecorder`: stores the source at each output key and records what was asked |
