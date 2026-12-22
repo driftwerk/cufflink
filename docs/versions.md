@@ -664,6 +664,9 @@ core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them; and
 the mmap threshold check again counts any `GLIBC_TUNABLES` holding the
 tunable's name.
 
+Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
+two are the same platform.
+
 Rolling a platform back from v0.44.0 to v0.43.1:
 
 | What v0.44.0 changed | Before rolling the platform back |
@@ -1564,6 +1567,43 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   and `scoped` postures, CRUD v2 (`?filter_mode=v2`, `?count=`, the
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
+
+## Changes in v0.44.1
+
+- **A handler can tell an unreadable config value from an absent key.**
+  `config::get` answers `None` both for a key that does not exist and for
+  one whose value the platform could not read: its database did not answer,
+  or a sealed value does not open. `config::try_get` answers
+  `Result<Option<String>, ConfigError>`, with the failed read an `Err`, for a
+  setting whose absence means something
+  ([config module](wasm-guide.md#config-module)).
+  - `config::get` is unchanged.
+  - The host already answered the two differently, so a module that calls
+    `try_get` imports nothing new, demands no platform feature and runs on
+    the platforms already deployed.
+  - In a test, `ConfigMap::fail(key)` makes a key's reads fail until the key
+    is set or removed. `ConfigHost` gains `try_get` with a default, so an
+    implementation of it still compiles.
+- **The test host reads an empty config value as an absent key**, as the
+  platform does: `config::get` answered `Some("")` there and `None` on the
+  platform. A test that sets a key to `""` now sees what a deployed handler
+  sees.
+
+**Upgrading (operators):** nothing to set. The platform, the worker, the web
+runner and the extension runner are unchanged, so a service that calls
+`try_get` needs only cufflink-fn 0.44.1.
+
+Crates: a patch release of the crate set, so the tagged commit publishes
+every crate, each unchanged in its API but cufflink-fn, which only gains
+items: cufflink-types, cufflink-sdk-macros, cufflink-migrate,
+cufflink-pgcodec and cufflink 0.28.1, cufflink-fn 0.44.1, cufflink-cli
+0.35.1, cufflink-native 0.16.1, cufflink-sql-parse 0.8.1, cufflink-nats
+0.9.20 and cufflink-model 0.1.22. `cufflink init` still scaffolds
+`cufflink = "0.28"` and `cufflink-fn = "0.44"`.
+
+Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
+two are the same platform
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.44.0
 
