@@ -664,6 +664,9 @@ core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them; and
 the mmap threshold check again counts any `GLIBC_TUNABLES` holding the
 tunable's name.
 
+Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
+two are the same platform.
+
 Rolling a platform back from v0.44.0 to v0.43.1:
 
 | What v0.44.0 changed | Before rolling the platform back |
@@ -745,9 +748,6 @@ from the filesystem (`V3__r2` on v0.26.0, `V4__r3` on v0.27.0,
 `V5__extensions` and `V6__runner_keys` on v0.28.0, `V7__capacity_deferrals` on
 v0.35.0, `V8__tenant_buckets` on v0.36.0, `V9__web_uploads` on v0.38.0, `V10__web_upload_parts` on v0.40.0, `V11__declared_db_roles` on v0.41.0): expected and harmless, as migrations are
 additive and the older binary does not abort on a newer schema. It serves `_fn`, CRUD and API keys as before.
-
-Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
-two are the same platform.
 
 ## Release checklist
 
