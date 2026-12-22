@@ -1896,7 +1896,7 @@ The hook runs on **every** deploy that is not skipped, including one that change
 
 ### Unit test your operations and repos natively
 
-To test handlers against a real Postgres, with HTTP, NATS, storage, the cache, config and the clock faked, use the test host ([Testing services](testing.md)). Without it, operations and repos that are plain Rust functions can still be tested on your normal machine (not in WASM), because on non-wasm targets every host call is inert: `db::query` returns `[]`, `db::execute` returns `0`, `db::execute_all` returns `Ok` with zero counts, `nats::publish` returns `true`, `http::*` and `storage::*` return `None`, `config::get` returns `None`, `context::tenant()` returns `""`, `util::generate_uuid()` returns a real v4 UUID. Test business logic that doesn't depend on database results, or structure your code so the SQL layer is separate from the logic layer.
+To test handlers against a real Postgres, with HTTP, NATS, storage, the cache, config and the clock faked, use the test host ([Testing services](testing.md)). Without it, operations and repos that are plain Rust functions can still be tested on your normal machine (not in WASM), because on non-wasm targets every host call is inert: `db::query` returns `[]`, `db::execute` returns `0`, `db::execute_all` returns `Ok` with zero counts, `nats::publish` returns `true`, `http::*` and `storage::*` return `None`, `config::get` returns `None` and `config::try_get` an `Err`, `context::tenant()` returns `""`, `util::generate_uuid()` returns a real v4 UUID. Test business logic that doesn't depend on database results, or structure your code so the SQL layer is separate from the logic layer.
 
 ```rust
 // src/operations/checkout.rs
@@ -2386,7 +2386,7 @@ taken for it:
 ```rust
 let reminders_paused = match config::try_get("REMINDERS_PAUSED") {
     Ok(value) => value.as_deref() == Some("true"),
-    Err(error) => return Response::error(&error.to_string()),
+    Err(error) => return Response::error(&error.to_string()).with_status(503),
 };
 ```
 

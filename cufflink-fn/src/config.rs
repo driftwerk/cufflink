@@ -9,7 +9,7 @@ use std::fmt;
 #[cfg(target_arch = "wasm32")]
 use crate::{ffi, host_buffer};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
     /// The platform could not read the value.
@@ -44,12 +44,13 @@ pub fn get(key: &str) -> Option<String> {
 ///
 /// * `Ok(Some(value))`: the key's value.
 /// * `Ok(None)`: the key doesn't exist, or its value is empty.
-/// * `Err(_)`: the platform could not say.
+/// * `Err(_)`: the platform could not say, or there is none: a native build
+///   outside the test host.
 ///
 /// ```rust,ignore
 /// let reminders_paused = match config::try_get("REMINDERS_PAUSED") {
 ///     Ok(value) => value.as_deref() == Some("true"),
-///     Err(error) => return Response::error(&error.to_string()),
+///     Err(error) => return Response::error(&error.to_string()).with_status(503),
 /// };
 /// ```
 pub fn try_get(key: &str) -> Result<Option<String>, ConfigError> {

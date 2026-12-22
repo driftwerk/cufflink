@@ -17,6 +17,7 @@ impl ConfigMap {
         Self::default()
     }
 
+    /// An empty value reads as an absent key, as on the platform.
     pub fn set(&self, key: &str, value: &str) {
         self.values
             .borrow_mut()
@@ -42,7 +43,12 @@ impl ConfigHost for ConfigMap {
     }
 
     fn try_get(&self, key: &str) -> Result<Option<String>, ConfigError> {
-        self.values.borrow().get(key).cloned().transpose()
+        self.values
+            .borrow()
+            .get(key)
+            .cloned()
+            .transpose()
+            .map(|value| value.filter(|value| !value.is_empty()))
     }
 }
 
@@ -89,6 +95,8 @@ mod tests {
                 Ok(Some("https://pdf.example.com".to_string()))
             );
             assert_eq!(config::try_get("CATALOG_URL"), Ok(None));
+            values.set("CATALOG_URL", "");
+            assert_eq!(config::try_get("CATALOG_URL"), Ok(None), "empty");
             assert_eq!(
                 config::try_get("MAIL_API_TOKEN"),
                 Err(ConfigError::Unavailable)
