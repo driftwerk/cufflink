@@ -1,35 +1,50 @@
 #!/usr/bin/env python3
-"""Scan container images and source trees for known vulnerabilities (Trivy) and end-of-life software (xeol).
+"""Scan container images and source trees for known vulnerabilities (Trivy) and end-of-life software.
+
+End of life is read from endoflife.date for the image's OS and the runtimes it ships (see EOL_PACKAGES), using
+the OS and package versions Trivy reports. When a lookup fails, the report says what wasn't checked, with a
+warning, and everything that was found still decides. An image whose OS isn't recognised counts as a failed
+scan; its vulnerabilities are still reported.
 
 Writes a Markdown report and exits 1 when anything needs action: a CRITICAL vulnerability with a fix
 available, or software already past its end-of-life date. HIGH findings and software reaching end of life
-within three months are reported without failing. When xeol cannot load its end-of-life database, the
-image's end-of-life scan is reported as not done, with a warning, and Trivy's result alone decides.
+within three months are reported without failing.
 """
 
 import argparse
 import datetime
+import http.client
 import json
 import os
+import re
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 
 TRIVY = "aquasec/trivy:0.69.3"
-XEOL = "noqcks/xeol:v0.10.8"
+EOL_API = "https://endoflife.date/api/v1/products"
+EOL_TRIES = 3
+EOL_RETRY_SECONDS = 2
+# "Reaching end of life soon": about three months.
+EOL_SOON = datetime.timedelta(days=91)
+# endoflife.date product for each OS family Trivy detects; the release is the version's leading parts. The
+# date compared is the release's eolFrom: for debian and ubuntu that is the end of all free security support
+# (Debian LTS, Ubuntu standard support), not the earlier end of regular support.
+EOL_OS = {"debian": ("debian", 1), "ubuntu": ("ubuntu", 2), "alpine": ("alpine", 2)}
+# Runtimes installed as OS packages: package name -> (endoflife.date product, version parts in a release).
+EOL_PACKAGES = {"nodejs": ("nodejs", 1), "python3": ("python", 2)}
 TRIVY_CACHE = os.path.expanduser("~/.cache/trivy")
 DOCKER_SOCKET = ["-v", "/var/run/docker.sock:/var/run/docker.sock"]
-TRACKING_ISSUE = 21
-EOL_DB_UNAVAILABLE = ("failed to load EOL db", "eol database is invalid")
 
 
-class EolDbUnavailable(RuntimeError):
-    pass
+class EolLookupFailed(RuntimeError):
+    """endoflife.date couldn't be read; `checked` and `found` are what the other lookups gave."""
 
-
-def tracking_issue_url():
-    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-    repository = os.environ.get("GITHUB_REPOSITORY", "driftwerk/cufflink")
-    return f"{server}/{repository}/issues/{TRACKING_ISSUE}"
+    def __init__(self, message, checked=(), found=()):
+        super().__init__(message)
+        self.checked, self.found = list(checked), list(found)
 
 
 def run_json(cmd):
@@ -39,13 +54,16 @@ def run_json(cmd):
     return json.loads(result.stdout)
 
 
-def trivy(target_args):
+def trivy(target_args, list_packages=False):
     os.makedirs(TRIVY_CACHE, exist_ok=True)
-    report = run_json([
+    return run_json([
         "docker", "run", "--rm", *DOCKER_SOCKET, "-v", f"{TRIVY_CACHE}:/root/.cache/trivy", *target_args[0],
         TRIVY, *target_args[1], "--quiet", "--scanners", "vuln", "--severity", "CRITICAL,HIGH",
-        "--format", "json", *target_args[2],
+        *(["--list-all-pkgs"] if list_packages else []), "--format", "json", *target_args[2],
     ])
+
+
+def vulnerabilities(report):
     findings = []
     for result in report.get("Results") or []:
         for vuln in result.get("Vulnerabilities") or []:
@@ -61,42 +79,136 @@ def trivy(target_args):
     return sorted(unique.values(), key=lambda f: (f["severity"] != "CRITICAL", f["package"], f["id"]))
 
 
-def xeol(image):
-    try:
-        report = run_json(["docker", "run", "--rm", *DOCKER_SOCKET, XEOL, "--platform", "linux/amd64", "-q", "-l", "3m", "-o", "json", image])
-    except RuntimeError as e:
-        if any(marker in str(e) for marker in EOL_DB_UNAVAILABLE):
-            raise EolDbUnavailable(str(e)) from e
-        raise
-    today = datetime.date.today().isoformat()
+def release_of(version, parts):
+    """The endoflife.date release a version belongs to: "24.11.1-1nodesource1" with 1 part is "24"."""
+    numbers = re.match(r"(?:\d+:)?(\d+(?:\.\d+)*)", version or "")
+    if not numbers:
+        raise RuntimeError(f"can't read a version from {version!r}")
+    return ".".join(numbers.group(1).split(".")[:parts])
+
+
+def eol_release(product, release, tries=EOL_TRIES, wait=EOL_RETRY_SECONDS):
+    """endoflife.date's record of one release, retried on network and server errors."""
+    url = f"{EOL_API}/{product}/releases/{release}"
+    for attempt in range(1, tries + 1):
+        try:
+            request = urllib.request.Request(url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(request, timeout=30) as r:
+                result = json.load(r).get("result")
+            if not isinstance(result, dict):
+                raise EolLookupFailed(f"end-of-life lookup {url} returned no release record")
+            return result
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == tries:
+                raise EolLookupFailed(f"end-of-life lookup {url} failed: {e}") from e
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+            if attempt == tries:
+                raise EolLookupFailed(f"end-of-life lookup {url} failed: {e}") from e
+        except (ValueError, AttributeError, TypeError) as e:
+            raise EolLookupFailed(f"end-of-life lookup {url} returned something unreadable: {e}") from e
+        time.sleep(wait)
+
+
+def os_of(report):
+    return (report.get("Metadata") or {}).get("OS") or {}
+
+
+def eol_candidates(report):
+    """(product, version, release) for the image's OS and for each runtime package in it."""
     found = []
-    for match in report.get("matches") or []:
-        cycle, artifact = match["Cycle"], match["artifact"]
-        found.append({
-            "product": cycle["ProductName"],
-            "version": artifact.get("version") or cycle["ReleaseCycle"],
-            "eol": cycle["Eol"],
-            "past": cycle["Eol"] <= today,
-        })
-    return found
+    os_info = os_of(report)
+    if os_info.get("Family") in EOL_OS:
+        product, parts = EOL_OS[os_info["Family"]]
+        name = os_info.get("Name", "")
+        found.append((product, name, release_of(name, parts)))
+    for result in report.get("Results") or []:
+        if result.get("Class") != "os-pkgs":
+            continue  # a node_modules or pip package named like a runtime isn't the runtime
+        for pkg in result.get("Packages") or []:
+            if pkg.get("Name") in EOL_PACKAGES:
+                product, parts = EOL_PACKAGES[pkg["Name"]]
+                version = pkg.get("Version", "")
+                found.append((product, version, release_of(version, parts)))
+    return sorted(set(found))
 
 
-def scan_image(image):
-    vulns = trivy(([], ["image", "--platform", "linux/amd64"], [image]))
+def eosl(report, found):
+    """Trivy's own end-of-service-life mark on the OS, counted as past end of life unless already found."""
+    os_info = os_of(report)
+    if not os_info.get("EOSL"):
+        return []
+    product = EOL_OS.get(os_info.get("Family"), (os_info.get("Family") or "OS",))[0]
+    if any(e["past"] and e["product"] == product for e in found):
+        return []
+    return [{"product": product, "version": os_info.get("Name", ""), "eol": "an unknown date", "past": True}]
+
+
+def release_findings(product, version, release, lookup, today):
+    """The release's end-of-life finding, as a list: empty when it is supported past EOL_SOON."""
+    info = lookup(product, release)
+    eol = info.get("eolFrom")
+    if eol is None and "isEol" not in info:
+        raise EolLookupFailed(f"endoflife.date's record of {product} {release} doesn't say whether it is supported")
+    if eol is None and not info.get("isEol"):
+        return []
     try:
-        return {"target": image, "vulns": vulns, "eol": xeol(image), "eol_skipped": None}
-    except EolDbUnavailable as e:
+        eol_day = datetime.date.fromisoformat(eol) if eol else today
+    except (TypeError, ValueError) as e:
+        raise EolLookupFailed(f"end-of-life date {eol!r} for {product} {release} can't be read") from e
+    if eol_day > today + EOL_SOON:
+        return []
+    return [{"product": product, "version": version, "eol": eol_day.isoformat(), "past": eol_day <= today}]
+
+
+def end_of_life(report, lookup=None, today=None):
+    """(what was checked, as "debian 13"; end-of-life findings), raising when the OS isn't recognised.
+
+    A failed lookup raises EolLookupFailed once the rest are done, carrying what they gave."""
+    lookup = lookup or eol_release
+    today = today or datetime.date.today()
+    candidates = eol_candidates(report)
+    os_info = os_of(report)
+    if os_info.get("Family") not in EOL_OS and not os_info.get("EOSL"):
+        family = os_info.get("Family") or "no OS"
+        raise RuntimeError(f"end of life can't be checked: Trivy found {family}, which isn't one of {sorted(EOL_OS)}")
+    checked, found, failed = [], [], []
+    for product, version, release in candidates:
+        try:
+            found += release_findings(product, version, release, lookup, today)
+            checked.append(f"{product} {release}")
+        except EolLookupFailed as e:
+            failed.append(str(e))
+    found += eosl(report, found)
+    if failed:
+        raise EolLookupFailed("; ".join(failed), checked, found)
+    return checked, found
+
+
+def scan_image(image, run=trivy):
+    """The image's scan, its vulns kept whatever becomes of its end-of-life check.
+
+    A failed lookup is carried as "eol_skipped", which is reported but fails nothing; any other failure of the
+    check is the scan's "error"."""
+    report = run(([], ["image", "--platform", "linux/amd64"], [image]), list_packages=True)
+    scan = {"target": image, "vulns": vulnerabilities(report), "eol": [], "checked": []}
+    try:
+        scan["checked"], scan["eol"] = end_of_life(report)
+    except EolLookupFailed as e:
+        scan["checked"], scan["eol"], scan["eol_skipped"] = e.checked, e.found, str(e)
         print(
-            f"::warning title=No end-of-life scan::{image} was not scanned for end-of-life software: "
-            f"xeol could not load its database. Trivy's scan still gates. See {tracking_issue_url()}",
+            f"::warning title=End of life not fully checked::{image} was not fully checked for end-of-life software: "
+            f"{e}. What was found still gates.".replace("\n", " "),
         )
-        return {"target": image, "vulns": vulns, "eol": [], "eol_skipped": str(e)}
+    except RuntimeError as e:
+        scan["eol"] = eosl(report, [])
+        scan["error"] = str(e)
+    return scan
 
 
-def scan_tree(path):
+def scan_tree(path, run=trivy):
     mount = os.path.abspath(path)
-    vulns = trivy((["-v", f"{mount}:/src:ro"], ["fs", "--skip-dirs", "**/node_modules,**/target"], ["/src"]))
-    return {"target": f"source: {path}", "vulns": vulns, "eol": [], "eol_skipped": None}
+    report = run((["-v", f"{mount}:/src:ro"], ["fs", "--skip-dirs", "**/node_modules,**/target"], ["/src"]))
+    return {"target": f"source: {path}", "vulns": vulnerabilities(report), "eol": [], "checked": []}
 
 
 def needs_action(scan):
@@ -107,23 +219,25 @@ def needs_action(scan):
 
 def render(title, scans, errors):
     lines = [f"# {title}", "", f"Scanned {datetime.date.today().isoformat()}: {len(scans)} targets.", ""]
+    for scan in scans:
+        if scan["checked"]:
+            lines.append(f"- `{scan['target']}`: end of life checked for {', '.join(scan['checked'])}")
+    if any(scan["checked"] for scan in scans):
+        lines.append("")
     flagged = 0
     for scan in scans:
         critical, past_eol = needs_action(scan)
         high = sum(1 for v in scan["vulns"] if v["severity"] == "HIGH")
         unfixed = sum(1 for v in scan["vulns"] if v["severity"] == "CRITICAL" and not v["fixed"])
         soon = [e for e in scan["eol"] if not e["past"]]
-        skipped = scan["eol_skipped"]
+        skipped = scan.get("eol_skipped")
         if not (critical or past_eol or high or unfixed or soon or skipped):
             continue
         flagged += 1
         status = "ACTION NEEDED" if critical or past_eol else "review"
         lines += [f"## `{scan['target']}` ({status})", ""]
         if skipped:
-            lines.append(
-                f"- **No end-of-life scan was done**: xeol could not load its database "
-                f"([tracking issue]({tracking_issue_url()})). Trivy's scan ran and still gates."
-            )
+            lines.append(f"- **End of life was not fully checked**: {skipped}. What was found still gates.")
         for e in past_eol:
             lines.append(f"- **End of life**: {e['product']} {e['version']} reached end of life on {e['eol']}")
         for e in soon:
@@ -161,9 +275,13 @@ def main():
     for target, scan in [(i, scan_image) for i in images] + [(t, scan_tree) for t in args.tree]:
         print(f"scanning {target}", file=sys.stderr)
         try:
-            scans.append(scan(target))
-        except (RuntimeError, json.JSONDecodeError) as e:
+            result = scan(target)
+        except (RuntimeError, ValueError, KeyError) as e:
             errors.append((target, str(e)))
+            continue
+        scans.append(result)
+        if "error" in result:
+            errors.append((target, result["error"]))
 
     with open(args.report, "w") as f:
         f.write(render(args.title, scans, errors))
