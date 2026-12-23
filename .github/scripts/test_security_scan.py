@@ -76,8 +76,9 @@ class EndOfLife(unittest.TestCase):
         self.assertEqual(self.check({"eolFrom": (TODAY + datetime.timedelta(days=92)).isoformat()})[1], [])
 
     def test_a_record_that_does_not_say_raises(self):
-        with self.assertRaises(RuntimeError):
-            self.check({})
+        for record in ({}, {"eolFrom": None, "isEol": None}):
+            with self.assertRaises(RuntimeError):
+                self.check(record)
 
     def test_unreadable_date_raises(self):
         with self.assertRaises(RuntimeError):
@@ -168,11 +169,33 @@ class Main(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("CVE-1", out)
 
+    def test_node_outside_the_os_packages_is_said_to_be_unchecked(self):
+        said = "end of life checked for debian 13; not for Node, which isn't installed as an OS package"
+        npm = {"Class": "lang-pkgs", "Type": "node-pkg", "Packages": [{"Name": "npm", "Version": "11.0.0"}]}
+        bundled = report()
+        bundled["Results"].append(npm)
+        code, out = self.main(bundled, lambda *a: NOT_EOL)
+        self.assertEqual(code, 0)
+        self.assertIn(said, out)
+        self.assertIn("\nNothing found.\n", out)
+        packaged = report(packages=[("nodejs", "24.1.0")])
+        packaged["Results"].append(npm)
+        for r in (report(), packaged):
+            self.assertNotIn("not for Node", self.main(r, lambda *a: NOT_EOL)[1])
+
     def test_an_unknown_os_fails_the_scan_and_reports_the_vulns(self):
         code, out = self.main(report(family="wolfi", name="1", vulns=[vuln("CVE-2", "HIGH")]), mock.Mock())
         self.assertEqual(code, 1)
         self.assertIn("- 1 HIGH", out)
         self.assertIn("scan failed", out)
+
+
+class Trivy(unittest.TestCase):
+    def test_an_image_scan_lists_its_packages_for_the_end_of_life_check(self):
+        with mock.patch.object(scan, "run_json", return_value=report()) as run, mock.patch.object(scan.os, "makedirs"), \
+                mock.patch.object(scan, "eol_release", return_value=NOT_EOL):
+            scan.scan_image("img")
+        self.assertIn("--list-all-pkgs", run.call_args[0][0])
 
 
 def finding(id, severity, fixed=""):

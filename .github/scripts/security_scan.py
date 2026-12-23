@@ -4,7 +4,8 @@
 End of life is read from endoflife.date for the image's OS and the runtimes it ships (see EOL_PACKAGES), using
 the OS and package versions Trivy reports. When a lookup fails, the report says what wasn't checked, with a
 warning, and everything that was found still decides. An image whose OS isn't recognised counts as a failed
-scan; its vulnerabilities are still reported.
+scan; its vulnerabilities are still reported. Node that wasn't installed as an OS package (a nodejs.org archive, or
+one bundled with a tool) isn't checked, and the report says so.
 
 Writes a Markdown report and exits 1 when anything needs action: a CRITICAL vulnerability with a fix
 available, or software already past its end-of-life date. HIGH findings and software reaching end of life
@@ -143,11 +144,18 @@ def eosl(report, found):
     return [{"product": product, "version": os_info.get("Name", ""), "eol": "an unknown date", "past": True}]
 
 
+def node_unchecked(report):
+    """Whether the image has npm packages but no nodejs OS package: any Node in it has no version to look up."""
+    results = report.get("Results") or []
+    os_packages = [p.get("Name") for r in results if r.get("Class") == "os-pkgs" for p in r.get("Packages") or []]
+    return any(r.get("Type") == "node-pkg" for r in results) and "nodejs" not in os_packages
+
+
 def release_findings(product, version, release, lookup, today):
     """The release's end-of-life finding, as a list: empty when it is supported past EOL_SOON."""
     info = lookup(product, release)
     eol = info.get("eolFrom")
-    if eol is None and "isEol" not in info:
+    if eol is None and info.get("isEol") is None:
         raise EolLookupFailed(f"endoflife.date's record of {product} {release} doesn't say whether it is supported")
     if eol is None and not info.get("isEol"):
         return []
@@ -190,7 +198,7 @@ def scan_image(image, run=trivy):
     A failed lookup is carried as "eol_skipped", which is reported but fails nothing; any other failure of the
     check is the scan's "error"."""
     report = run(([], ["image", "--platform", "linux/amd64"], [image]), list_packages=True)
-    scan = {"target": image, "vulns": vulnerabilities(report), "eol": [], "checked": []}
+    scan = {"target": image, "vulns": vulnerabilities(report), "eol": [], "checked": [], "node_unchecked": node_unchecked(report)}
     try:
         scan["checked"], scan["eol"] = end_of_life(report)
     except EolLookupFailed as e:
@@ -221,7 +229,8 @@ def render(title, scans, errors):
     lines = [f"# {title}", "", f"Scanned {datetime.date.today().isoformat()}: {len(scans)} targets.", ""]
     for scan in scans:
         if scan["checked"]:
-            lines.append(f"- `{scan['target']}`: end of life checked for {', '.join(scan['checked'])}")
+            node = "; not for Node, which isn't installed as an OS package" if scan.get("node_unchecked") else ""
+            lines.append(f"- `{scan['target']}`: end of life checked for {', '.join(scan['checked'])}{node}")
     if any(scan["checked"] for scan in scans):
         lines.append("")
     flagged = 0
