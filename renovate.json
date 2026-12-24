@@ -74,6 +74,22 @@
       "enabled": false
     },
     {
+      "description": "The published web runner stays on its Node major: apps run on it, so a new major is moved to by hand",
+      "matchManagers": [
+        "dockerfile"
+      ],
+      "matchFileNames": [
+        "Dockerfile.web-runner.ci"
+      ],
+      "matchPackageNames": [
+        "node"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
       "description": "Pin the workflows' service container images to digests",
       "matchManagers": [
         "github-actions"
