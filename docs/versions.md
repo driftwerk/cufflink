@@ -1585,8 +1585,12 @@ unchanged.
 - **The web-runner image has no npm or npx.** The runner starts an app with
   `node` alone, and `next start` runs npm only to read an app's
   `next.config.ts` when the compiler package for its operating system is
-  missing; a bundle the CLI packs never holds that file. Node itself is
-  unchanged.
+  missing; a bundle the CLI packs never holds that file.
+- **The web-runner image runs Node 24.24.0**, up from 24.22.1. Node 24.22.3
+  and 24.24.0 are security releases. Node now comes from the official
+  `node:24.24.0-slim` image, whose `node` is the one nodejs.org publishes;
+  the rest of the image is still Ubuntu. `xz-utils`, which only unpacked
+  Node's archive, is gone.
 - CI builds the four images on a pull request too, checks that each one's
   binary runs, serves a Next.js app from the web-runner image, and scans
   them. A push to `main` publishes the web-runner image only after that
