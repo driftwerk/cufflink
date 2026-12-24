@@ -664,6 +664,9 @@ core, unless `MALLOC_ARENA_MAX` or `glibc.malloc.arena_max` caps them; and
 the mmap threshold check again counts any `GLIBC_TUNABLES` holding the
 tunable's name.
 
+Rolling a platform back from v0.44.2 to v0.44.1 needs nothing undone: the
+two are the same platform, in images whose packages differ.
+
 Rolling a platform back from v0.44.1 to v0.44.0 needs nothing undone: the
 two are the same platform.
 
@@ -1570,8 +1573,6 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
 
 ## Changes in v0.44.2
 
-Unreleased.
-
 The packages the security scan reported as HIGH are upgraded in the published
 images, or gone from them. The platform, the worker and the runners are
 unchanged.
@@ -1599,6 +1600,18 @@ unchanged.
 **Upgrading (operators):** nothing to set. An app whose own code runs `npm`
 or `npx` in the web runner needs an image that adds them
 ([Docker images](setup.md#docker-images)).
+
+Crates: a patch release of the crate set, so the tagged commit publishes
+every crate, each unchanged but for its version: cufflink-types,
+cufflink-sdk-macros, cufflink-migrate, cufflink-pgcodec and cufflink 0.28.2,
+cufflink-fn 0.44.2, cufflink-cli 0.35.2, cufflink-native 0.16.2,
+cufflink-sql-parse 0.8.2, cufflink-nats 0.9.21 and cufflink-model 0.1.23.
+`cufflink init` still scaffolds `cufflink = "0.28"` and
+`cufflink-fn = "0.44"`.
+
+Rolling a platform back from v0.44.2 to v0.44.1 needs nothing undone: the
+two are the same platform, in images whose packages differ
+([rolling a platform back](#rolling-a-platform-back)).
 
 ## Changes in v0.44.1
 
