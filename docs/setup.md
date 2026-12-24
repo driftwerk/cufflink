@@ -739,6 +739,10 @@ docker build -f Dockerfile.ext-runner -t cufflink-ext-runner .
 
 (The `*.ci` variants are what `.github/workflows/ci.yml` builds.)
 
+The published web-runner image has Node without npm and npx: the runner starts
+an app with `node` alone. An app whose own code runs either needs an image
+built from this one that adds them.
+
 Every image runs its binary under `tini` as PID 1 (signals are forwarded and orphaned children reaped) as user `10001:10001`; the web-runner's `/apps`, and the ext-runner's `/apps` and `/tmp/cufflink-ext`, are owned by that user. Base images are tag-pinned in the Dockerfiles and Renovate pins them to digests on its next run. Set `stop_grace_period` (compose) or `terminationGracePeriodSeconds` (Kubernetes) above `SHUTDOWN_GRACE_SECS`, or the orchestrator kills the process mid-drain; the repository's compose sets `50s`.
 
 **Upgrading an install whose web-runner ran as root.** A named or bind volume mounted at `/apps` keeps the ownership it was created with, and a volume first used by a root-run image is `root:0755`, which the non-root runner cannot write. The runner checks `APPS_DIR` at startup and exits with an error naming the fix rather than failing every deploy. Before the first start of this version, chown the volume once, for example:

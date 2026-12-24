@@ -1,6 +1,17 @@
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini && rm -rf /var/lib/apt/lists/*
+# libc and passwd carry security updates the base image lacks. They come from Ubuntu's archive as it stood at the
+# snapshot's time, so every build installs the same versions of those packages, and --error-on=any fails the build
+# when the snapshot can't be read; without it apt only warns and the upgrade finds nothing. A base image that already
+# has them leaves nothing to upgrade. The other packages come from the live archive; ca-certificates is first because
+# the snapshot is served over HTTPS.
+# pebble is the base image's service manager, which nothing here starts: tini is PID 1.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tini && \
+    apt-get update --error-on=any --snapshot 20261224T060000Z && \
+    apt-get install -y --only-upgrade --snapshot 20261224T060000Z \
+        libc6 libc-bin libc-gconv-modules-extra login.defs passwd && \
+    rm /usr/bin/pebble && \
+    rm -rf /var/lib/apt/lists/*
 
 COPY cufflink-ext-runner /usr/local/bin/cufflink-ext-runner
 
