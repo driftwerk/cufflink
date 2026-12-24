@@ -1568,6 +1568,34 @@ them builds unchanged. `cufflink init` scaffolds `cufflink = "0.11"` and
   `strict_filters` policy), `CUFFLINK_HTTP_PROFILE=hardened`, scoped tables,
   partner keys, `db-v2`, the cache, service calls, `TENANT_DB_POOLER`.
 
+## Changes in v0.44.2
+
+Unreleased.
+
+The packages the security scan reported as HIGH are upgraded in the published
+images, or gone from them. The platform, the worker and the runners are
+unchanged.
+
+- **The Ubuntu packages are upgraded in the build.** `libc6`, `libc-bin`,
+  `libc-gconv-modules-extra`, `login.defs` and `passwd` come from Ubuntu's
+  archive as it stood at a fixed time, so two builds of one commit install the
+  same versions of them.
+- **`/usr/bin/pebble` is gone.** It is the Ubuntu base image's service
+  manager. The images start their binary under `tini` and never ran it.
+- **The web-runner image has no npm or npx.** The runner starts an app with
+  `node` alone, and `next start` runs npm only to read an app's
+  `next.config.ts` when the compiler package for its operating system is
+  missing; a bundle the CLI packs never holds that file. Node itself is
+  unchanged.
+- CI builds the four images on a pull request too, checks that each one's
+  binary runs, serves a Next.js app from the web-runner image, and scans
+  them. A push to `main` publishes the web-runner image only after that
+  passes.
+
+**Upgrading (operators):** nothing to set. An app whose own code runs `npm`
+or `npx` in the web runner needs an image that adds them
+([Docker images](setup.md#docker-images)).
+
 ## Changes in v0.44.1
 
 - **A handler can tell an unreadable config value from an absent key.**
