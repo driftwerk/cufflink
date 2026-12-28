@@ -45,7 +45,7 @@ services:
       retries: 5
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
+    image: quay.io/keycloak/keycloak:26.8@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
     command: start-dev --import-realm
     environment:
       KC_DB: postgres
@@ -86,7 +86,7 @@ services:
       - rustfsdata:/data
 
   bucket-init:
-    image: amazon/aws-cli:latest@sha256:ac9e777bb646806860458cb4f10d89301e3208f3c0e8d44dc20fc47af12d0835
+    image: amazon/aws-cli:latest@sha256:907b541299a1205cec6fb80ac7c4aec3c7bff7159b1cf5e2241a03fe253e60a1
     environment:
       AWS_ACCESS_KEY_ID: rustfsadmin
       AWS_SECRET_ACCESS_KEY: rustfsadmin
@@ -106,7 +106,7 @@ services:
     restart: "no"
 
   platform:
-    image: kingsleyh/cufflink-platform:latest@sha256:76f8b0fae475e3397f8d4d1170aa70a5767c39982a97cbb3faf67ac65a305016
+    image: kingsleyh/cufflink-platform:latest@sha256:fbd016b597cf24b5d90f34637feea9fb80a8cdf31c70c802250bd17491914588
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -145,7 +145,7 @@ services:
         condition: service_started
 
   wasm-worker:
-    image: kingsleyh/cufflink-worker:latest@sha256:60767f7b37ae35dbd9b5d62ce34e58fd55bb2cc9aec0a1de6654f89516cfb6fd
+    image: kingsleyh/cufflink-worker:latest@sha256:a57a0795551b206457c52db375ebbaf8934409c06fb808a74bad8d7472e43f75
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -235,7 +235,7 @@ services:
       - "9090:9090"
 
   grafana:
-    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
+    image: grafana/grafana:13.4.1@sha256:5733544633c2af3000acf7cb689848aaa9a87f8562d15e3f27b3f0f1341263a7
     volumes:
       - ./infra/monitoring/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
       - ./infra/monitoring/grafana-dashboards.yaml:/etc/grafana/provisioning/dashboards/dashboards.yaml:ro
@@ -252,7 +252,7 @@ services:
       - loki
 
   web-runner:
-    image: kingsleyh/cufflink-web-runner:latest@sha256:78d838ae52aaf68bf37c325169d28944c6e2904a8def61ad5b2387f554fae50d
+    image: kingsleyh/cufflink-web-runner:latest@sha256:6cf7366b3bd467ee3fd95effbe66496aabd7c6468381608205e36cac75abdc5c
     stop_grace_period: 50s
     platform: linux/amd64
     environment:
@@ -289,7 +289,7 @@ services:
         condition: service_started
 
   ext-runner:
-    image: kingsleyh/cufflink-ext-runner:latest@sha256:860510e230fe0bc4297fa61addda1aa000ac5dbf53597e356cd2c560320e0330
+    image: kingsleyh/cufflink-ext-runner:latest@sha256:b9ca8c52fc3a030ff692bd134520174d6d4970e0887c65a0b3215ea70d378d41
     profiles: ["ext-runner"]
     stop_grace_period: 50s
     platform: linux/amd64
